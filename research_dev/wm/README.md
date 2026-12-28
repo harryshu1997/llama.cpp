@@ -1015,3 +1015,33 @@ checks used small ones; same bytes, so the times stand). Large pictures are now 
 Run: `vae_export.py VAE.pth LATENTS.npy DIR`, DIR to the phone, `wm_vae DIR DIR/pics.f16`, `vae_check.py ref ..` and `cmp ..`.
 Checks: `WM_CHECK=10`, `11`, `12` 6 of 6, 10 of 10, 13 of 13. Memory 2.5 GB (2.2 GB pictures and caches).
 Not done: long runs, decoding next to the transformer in one process.
+
+## Step 26: where the Matrix-Game layer is stuck: the matrix unit's own rate; results stored 9 cycles faster (`htp/hmx-utils.h`)
+
+OnePlus 15, cold, 2,035 MHz. The matrix unit is busy for 12.7 - 13.0 of the layer's 14.2 - 14.4 ms. A probe with nothing but matrix
+products on addresses in fast memory gives its rate, cycles per pair of tiles (32 x 32 x 32 products) for D pairs per output tile:
+
+| D | 1 | 2 | 4 | 8 | 16 | 32 | 48 |
+|---|---|---|---|---|---|---|---|
+| clear, multiply, `mxmem(..):after.hf = acc` (before) | 18.2 | 10.8 | 7.69 | 6.12 | 5.63 | 5.23 | 5.12 |
+| multiply, `cvt.hf = acc(2)`, `mxmem(..) = cvt` (now) | 21.0 | 10.5 | 5.25 | 5.04 | 5.00 | 4.94 | 4.93 |
+| store of one output behind the next multiply | 20.0 | 10.0 | 5.13 | 5.05 | 5.00 | 4.94 | 4.93 |
+
+- 4.93 cycles is the floor, 27 TFLOP/s: two outputs per weight instruction (`:deep`) 5.1 - 5.4 from D = 4 on, other addresses no change.
+- The converting store gives the same bits as the old one. Rs must be 2: with 0 negative results become 0, with 258 half of the
+  values are one step off. In the kernels the gain is smaller than in the probe, the old attention job had no clear to save.
+- The vector threads slow the matrix unit: they share the bandwidth of the fast memory. Self-attention: Q K^T 6.0 and P V 5.5 cycles per
+  pair, without the softmax 5.45 and 5.02. It does not matter WHERE the data lies: loads, stores or copies in 7 different megabytes
+  cost the same (5.8 - 5.9 at D = 4, 5.2 - 5.4 at D = 42; one conflict case 6.3). So no data layout avoids it.
+- Block sizes of the down layer: 7 combinations within 1 %.
+
+| cold, 4 runs each, alternating (Waypoint before: 3) | before | now |
+|---|---|---|
+| Matrix-Game layer | 14.41 ms (14.29 - 14.45) | 14.16 (14.11 - 14.18), -1.8 % |
+| Waypoint layer (bound by the memory bus) | 1.629 | 1.627 |
+| decoder, latents 2 - 4 (3 runs) | 681 | 675, -1 % |
+
+What a layer needs at 4.93 cycles per pair with nothing in the way (derived): 11.5 ms. Of the 14.16 ms about 1.2 are the shared fast
+memory and 1.5 are times without a product to do (starts and ends of the 8 ops). Below 11.5 ms only fewer products help.
+
+Same bits as before: every step of both layers (`dumpsum.sh`), 21 decoded pictures. `WM_CHECK=9` 6 of 6, `10` 6 of 6, `11` 10 of 10, `12` 13 of 13.

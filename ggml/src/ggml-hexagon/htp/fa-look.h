@@ -88,7 +88,7 @@ static __attribute__((noinline)) void fa_look_qk_deep(const hmx_fa_qk_job_t * jo
     __builtin_assume(n_row_tiles > 0);
     __builtin_assume(n_col_tiles > 0);
     __builtin_assume(n_dot_tiles > 0);
-    Q6_bias_mxmem2_A((void *) job->hmx_scales);
+    hmx_job_begin(job->hmx_scales);
     for (size_t r = 0; r < n_row_tiles; ++r) {
         for (size_t c = 0; c < n_col_tiles; ++c) {
             const __fp16 * row_tiles = job->q_tiles + r * n_dot_tiles * HMX_FP16_TILE_N_ELMS;
@@ -101,7 +101,7 @@ static __attribute__((noinline)) void fa_look_qk_deep(const hmx_fa_qk_job_t * jo
                 row_tiles += kb * HMX_FP16_TILE_N_ELMS;
                 col_tiles += kb * HMX_FP16_TILE_N_ELMS;
             }
-            Q6_mxmem_AR_after_hf(job->s_tiles + (r * job->n_tiles_per_bc + c) * HMX_FP16_TILE_N_ELMS, 0);
+            hmx_store_hf(job->s_tiles + (r * job->n_tiles_per_bc + c) * HMX_FP16_TILE_N_ELMS);
         }
     }
 }
@@ -151,7 +151,7 @@ static __attribute__((noinline)) void fa_look_l_update(const fa_look_ou_job_t * 
             Q6_weight_hf_mxmem_RR((unsigned int) w, 2047);
             p_tile_in += HMX_FP16_TILE_N_ELMS;
         }
-        Q6_mxmem_AR_after_hf(l_r, 0);
+        hmx_store_hf(l_r);
     }
 }
 
@@ -162,7 +162,7 @@ static __attribute__((noinline)) void fa_look_ou_deep(const fa_look_ou_job_t * j
     __builtin_assume(n_row_tiles > 0);
     __builtin_assume(n_col_tiles > 0);
     __builtin_assume(DV_tiles > 0);
-    Q6_bias_mxmem2_A((void *) job->hmx_scales);
+    hmx_job_begin(job->hmx_scales);
     for (size_t r = 0; r < n_row_tiles; ++r) {
         for (size_t c = 0; c < DV_tiles; ++c) {
             const __fp16 * d_diag = job->d_tiles + r * HMX_FP16_TILE_N_ELMS;
@@ -182,7 +182,7 @@ static __attribute__((noinline)) void fa_look_ou_deep(const fa_look_ou_job_t * j
                 p_tile_in += kb * HMX_FP16_TILE_N_ELMS;
                 v_tile_in += kb * HMX_FP16_TILE_N_ELMS;
             }
-            Q6_mxmem_AR_after_hf(job->o_curr + (c * n_row_tiles_g_br + r) * HMX_FP16_TILE_N_ELMS, 0);
+            hmx_store_hf(job->o_curr + (c * n_row_tiles_g_br + r) * HMX_FP16_TILE_N_ELMS);
         }
     }
 }
@@ -205,7 +205,7 @@ static void fa_look_ou_worker(void * data) {
     __builtin_assume(n_col_tiles > 0);
     __builtin_assume(DV_tiles > 0);
 
-    Q6_bias_mxmem2_A((void *) job->hmx_scales);
+    hmx_job_begin(job->hmx_scales);
     for (size_t r = 0; r < n_row_tiles; ++r) {
         for (size_t c = 0; c < DV_tiles; ++c) {
             const __fp16 * d_diag = job->d_tiles + r * HMX_FP16_TILE_N_ELMS;
@@ -223,7 +223,7 @@ static void fa_look_ou_worker(void * data) {
                 p_tile_in += HMX_FP16_TILE_N_ELMS;
                 v_tile_in += HMX_FP16_TILE_N_ELMS;
             }
-            Q6_mxmem_AR_after_hf(job->o_curr + (c * n_row_tiles_g_br + r) * HMX_FP16_TILE_N_ELMS, 0);
+            hmx_store_hf(job->o_curr + (c * n_row_tiles_g_br + r) * HMX_FP16_TILE_N_ELMS);
         }
     }
     if (job->l_tiles) {
@@ -269,12 +269,12 @@ static void fa_look_on_worker(void * data) {
     __builtin_assume(n_row_tiles > 0);
     __builtin_assume(DV_tiles > 0);
 
-    Q6_bias_mxmem2_A((void *) job->hmx_scales);
+    hmx_job_begin(job->hmx_scales);
     for (size_t r = 0; r < n_row_tiles; ++r) {
         for (size_t c = 0; c < DV_tiles; ++c) {
             Q6_activation_hf_mxmem_RR((unsigned int) (job->d_tiles + r * HMX_FP16_TILE_N_ELMS), 2047);
             Q6_weight_hf_mxmem_RR((unsigned int) (job->o_prev + (c * n_row_tiles_g_br + r) * HMX_FP16_TILE_N_ELMS), 2047);
-            Q6_mxmem_AR_after_hf(job->o_curr + (r * DV_tiles + c) * HMX_FP16_TILE_N_ELMS, 0);
+            hmx_store_hf(job->o_curr + (r * DV_tiles + c) * HMX_FP16_TILE_N_ELMS);
         }
     }
 }

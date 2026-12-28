@@ -197,4 +197,18 @@ static inline void hmx_interleave_cols_to_tiles(__fp16 * restrict tiles_out,
     }
 }
 
+// Start of a matrix job: the scale table, both fp16 accumulators empty.
+static inline void hmx_job_begin(const void * scales) {
+    Q6_bias_mxmem2_A((void *) scales);
+    Q6_mxclracc_hf();
+}
+
+// An fp16 result tile out: convert the accumulator, then store. Same bits as mxmem(..):after.hf = acc in 9 cycles less per tile.
+// The convert (Rs bit 1: negative values are kept) also empties the accumulator and turns to the other one, so the next
+// output needs no clear. A builtin because the header redefines this store's name (Q6_mxmem_cvt_AR) to the fp8 form on v81.
+static inline void hmx_store_hf(void * dst) {
+    Q6_cvt_hf_acc_R(2);
+    __builtin_HEXAGON_M8_mxmem(dst, 0);
+}
+
 #endif // HMX_UTILS_H

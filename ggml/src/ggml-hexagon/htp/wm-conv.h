@@ -29,10 +29,9 @@ static void wc_job_fn(void * data) {
     const wc_job_t * job = (const wc_job_t *) data;
     const uint32_t   wt = job->wt, kt = job->kt, nt = job->nt, run = job->run;
     const uint64_t   t0 = hex_get_cycles();
-    Q6_bias_mxmem2_A((void *) job->scales);
+    hmx_job_begin(job->scales);
     for (uint32_t i = 0; i < wt; ++i) {
         for (uint32_t j = 0; j < nt; ++j) {
-            Q6_mxclracc_hf();
             const __fp16 * w = job->b + (size_t) j * kt * 3 * run * WM_ELMS;
             for (uint32_t t = 0; t < kt; ++t) {
                 for (uint32_t dy = 0; dy < 3; ++dy, w += (size_t) run * WM_ELMS) {
@@ -48,7 +47,7 @@ static void wc_job_fn(void * data) {
                     }
                 }
             }
-            Q6_mxmem_AR_after_hf(job->c + ((size_t) i * nt + j) * WM_ELMS, 0);
+            hmx_store_hf(job->c + ((size_t) i * nt + j) * WM_ELMS);
         }
     }
     g_wm_ph[1] += hex_get_cycles() - t0;
@@ -435,12 +434,11 @@ static void wx_job_fn(void * data) {
     const wx_job_t * job = (const wx_job_t *) data;
     const uint32_t   np = job->np, wb = job->wb, nt = job->nt, run = job->run;
     const uint64_t   t0 = hex_get_cycles();
-    Q6_bias_mxmem2_A((void *) job->scales);
+    hmx_job_begin(job->scales);
     for (uint32_t p = 0; p < np; ++p) {
         for (uint32_t x = 0; x < wb; ++x) {
             const size_t at = (size_t) (p * wb + x) * run * WM_ELMS;
             for (uint32_t j = 0; j < nt; ++j) {
-                Q6_mxclracc_hf();
                 for (uint32_t dy = 0; dy < 3; ++dy) {
                     if (!job->a[dy]) {
                         continue;
@@ -453,7 +451,7 @@ static void wx_job_fn(void * data) {
                         Q6_weight_hf_mxmem_RR((unsigned int) (w + (size_t) k * WM_ELMS), range);
                     }
                 }
-                Q6_mxmem_AR_after_hf(job->c + (size_t) ((p * wb + x) * nt + j) * WM_ELMS, 0);
+                hmx_store_hf(job->c + (size_t) ((p * wb + x) * nt + j) * WM_ELMS);
             }
         }
     }
@@ -644,11 +642,10 @@ typedef struct {
 static void w1_job_fn(void * data) {
     const w1_job_t * job = (const w1_job_t *) data;
     const uint32_t   ct = job->ct, range = 2048u * ct - 1;
-    Q6_bias_mxmem2_A((void *) job->scales);
+    hmx_job_begin(job->scales);
     for (uint32_t i = 0; i < job->wt; ++i) {
         const __fp16 * w = job->b;
         for (uint32_t j = 0; j < job->nt; ++j) {
-            Q6_mxclracc_hf();
             for (uint32_t t = 0; t < job->kt; ++t, w += (size_t) ct * WM_ELMS) {
                 Q6_activation_hf_mxmem_RR_deep((unsigned int) (job->a + (size_t) (t * job->wt + i) * ct * WM_ELMS), range);
                 Q6_weight_hf_mxmem_RR((unsigned int) w, range);
@@ -656,7 +653,7 @@ static void w1_job_fn(void * data) {
             Q6_activation_hf_mxmem_RR_deep((unsigned int) job->one, 2047);
             Q6_weight_hf_mxmem_RR((unsigned int) w, 2047);
             w += WM_ELMS;
-            Q6_mxmem_AR_after_hf(job->c + (size_t) (i * job->nt + j) * WM_ELMS, 0);
+            hmx_store_hf(job->c + (size_t) (i * job->nt + j) * WM_ELMS);
         }
     }
 }

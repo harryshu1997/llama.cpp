@@ -83,12 +83,11 @@ static void wm_job_fn(void * data) {
     }
     const uint64_t t0 = hex_get_cycles();
 
-    Q6_bias_mxmem2_A((void *) job->scales);
+    hmx_job_begin(job->scales);
     for (uint32_t i = 0; i < n_row_tiles; ++i) {
         const __fp16 * row_base = job->a + (size_t) i * job->a_stride * WM_ELMS;
         __fp16 *       res_base = job->c + (size_t) i * job->c_stride * WM_ELMS;
         for (uint32_t j = 0; j < n_col_tiles; ++j) {
-            Q6_mxclracc_hf();
             const __fp16 * col_tiles = job->b + (size_t) j * n_dot_tiles * WM_ELMS;
             const __fp16 * row_tiles = row_base;
             __fp16 *       acc       = res_base + (size_t) j * WM_ELMS;
@@ -107,7 +106,7 @@ static void wm_job_fn(void * data) {
                 row_tiles += kb * WM_ELMS;
                 col_tiles += kb * WM_ELMS;
             }
-            Q6_mxmem_AR_after_hf(acc, 0);
+            hmx_store_hf(acc);
         }
     }
     g_wm_ph[1] += hex_get_cycles() - t0;
