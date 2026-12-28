@@ -305,7 +305,13 @@ static inline bool dma_queue_push(dma_queue *q, dma_ptr dptr, size_t dst_stride,
 
 #else // HVX_ARCH >= 75
 
+// experiment 2026-12-15, per op (main.c resets and reports them): [0] bytes moved by the transfer engine, [1] bytes read
+// or written in main memory by the vector threads directly, [2] transfer descriptors
+extern uint64_t g_tb[3];
+
 static inline bool dma_queue_push(dma_queue *q, dma_ptr dptr, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows) {
+    g_tb[0] += (uint64_t) row_size * nrows;
+    g_tb[2]++;
     // On v75 and up we always use 2d 24-bit mode
     return dma_queue_push_single_2d(q, dptr, dst_stride, src_stride, row_size, nrows);
 }

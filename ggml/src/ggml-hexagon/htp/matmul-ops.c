@@ -2338,6 +2338,7 @@ static void transfer_output_chunk_threaded(struct htp_context *ctx, float *dst, 
     assert(n_cols % HTP_MM_HMX_TILE_N_COLS == 0);
 
     if (n_rows <= 0) return;
+    g_tb[1] += (uint64_t) n_rows * (uint64_t) hex_smin(n_cols, dst_cols) * sizeof(float);
 
     size_t n_tot_chunks      = n_rows;
     size_t n_chunks_per_task = (n_threads == 1) ? n_tot_chunks : hmx_ceil_div(n_rows, n_threads);
@@ -2427,6 +2428,115 @@ void htp_mm_f16_rows(float * dst, const void * tiles, uint32_t row, uint32_t row
     transfer_output_chunk_fp16_to_fp32(dst, tiles, row, rows, cols, cols, cols);
 }
 
+// --- Depth-split linear layer (experiment 2026-12-14, op_params[9] = number of depth slabs) ---
+// A wide input (k = 9,216 in the world model's MLP down-projection) leaves room for only 160-290 input rows in fast
+// memory, so the whole weight matrix is streamed from DDR once per row block: 42-76 times per call, and the matrix unit
+// waits for it. Here the depth is cut into slabs: fast memory holds one slab of a row block's inputs and the block's
+// whole output (fp16 tiles), each slab's products are added to the output tiles in the matrix unit
+// (core_mma_chunk_fp16), and the weights are streamed once per row block of 3-5x as many rows.
+// shortcut: F16 weights, k a multiple of 32 x slabs, pipelined path only; every other case uses the stock kernel.
+typedef struct {
+    __fp16 *       c;
+    const __fp16 * a;
+    const __fp16 * b;
+    const __fp16 * scales;
+    const __fp16 * eye;
+    uint32_t       n_row_tiles, n_col_tiles, n_dot_tiles;
+    bool           zero_init;
+} hmx_mma_job_t;
+
+static void hmx_mma_worker_fn(void * data) {
+    hmx_mma_job_t * j = (hmx_mma_job_t *) data;
+    core_mma_chunk_fp16(j->c, j->a, j->b, j->scales, j->eye, j->n_row_tiles, j->n_col_tiles, j->n_dot_tiles, j->zero_init);
+}
+
+static int hmx_mm_2d_f32_ksplit(struct htp_context * ctx, float * restrict dst, const float * activation, const uint8_t * weight,
+                                int m, int k, int n, int act_stride, int weight_stride, int dst_stride, int dst_cols,
+                                size_t mc, size_t nc, int n_slabs, int n_threads, int act_threads) {
+    const int                   ks           = k / n_slabs;
+    const int                   ks_tiles     = ks / HTP_MM_HMX_TILE_N_COLS;
+    const struct fastdiv_values ks_tiles_div = init_fastdiv_values(ks_tiles);
+    const size_t                row_stride   = (size_t) ks * sizeof(__fp16);
+    const int                   n_chunk_cnt  = hmx_ceil_div(n, nc);
+    const size_t w_size   = hex_align_up(nc * row_stride, HTP_MM_HMX_TILE_SIZE);
+    const size_t act_size = hex_align_up(mc * row_stride, HTP_MM_HMX_TILE_SIZE);
+    const size_t f32_size = hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * ks * sizeof(float), HTP_MM_HMX_TILE_SIZE);
+    const size_t out_size = hex_align_up(mc * nc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);  // one column chunk of a row block
+
+    uint8_t * p        = (uint8_t *) ctx->vtcm_base;
+    __fp16 *  w_raw[2];
+    void *    w_til[2];
+    w_raw[0]           = (__fp16 *) vtcm_seq_alloc(&p, w_size);
+    w_raw[1]           = (__fp16 *) vtcm_seq_alloc(&p, w_size);
+    __fp16 *  a16      = (__fp16 *) vtcm_seq_alloc(&p, act_size);
+    float *   a32      = (float *) vtcm_seq_alloc(&p, f32_size);
+    __fp16 *  out      = (__fp16 *) vtcm_seq_alloc(&p, (size_t) n_chunk_cnt * out_size);
+    w_til[0]           = vtcm_seq_alloc(&p, w_size);
+    w_til[1]           = vtcm_seq_alloc(&p, w_size);
+    __fp16 *  eye      = (__fp16 *) vtcm_seq_alloc(&p, HTP_MM_HMX_TILE_SIZE);
+    __fp16 *  scales   = (__fp16 *) vtcm_seq_alloc(&p, 256);
+    if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size) {
+        FARF(ERROR, "hmx-mm-ksplit: VTCM overflow: used %zu budget %zu, m %d k %d n %d mc %zu nc %zu slabs %d",
+             (size_t) (p - (uint8_t *) ctx->vtcm_base), (size_t) ctx->vtcm_size, m, k, n, mc, nc, n_slabs);
+        return -1;
+    }
+
+    // identity as a weight tile: 128-byte vector d / 2 holds depths d, d + 1 of the tile's 32 columns (4 bytes per column)
+    memset(eye, 0, HTP_MM_HMX_TILE_SIZE);
+    for (int d = 0; d < 32; d++) {
+        ((uint16_t *) eye)[(d / 2) * 64 + 2 * d + (d & 1)] = 0x3c00;
+    }
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+
+    const size_t  out_elems = out_size / sizeof(__fp16);
+    hmx_mma_job_t job[2];
+    for (size_t mr = 0; mr < (size_t) m; mr += mc) {
+        const size_t   n_rows      = hex_smin(m - mr, mc);
+        const uint32_t n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
+        for (int s = 0; s < n_slabs; ++s) {
+            const uint8_t * w_s = weight + (size_t) s * row_stride;  // slab s of every weight row
+            transfer_activation_chunk_threaded(ctx, a16, activation + mr * act_stride + (size_t) s * ks, n_rows, ks, act_stride, act_threads, ks, a32);
+
+            // same pipeline as the stock kernel: weight chunk i + 2 in flight, chunk i + 1 converted, chunk i in the matrix unit
+            const size_t cols0 = hex_smin(n, nc);
+            dma_queue_push(ctx->dma[0], dma_make_ptr(w_raw[0], w_s), row_stride, weight_stride, row_stride, cols0);
+            if (1 < n_chunk_cnt) {
+                dma_queue_push(ctx->dma[0], dma_make_ptr(w_raw[1], w_s + nc * weight_stride), row_stride, weight_stride, row_stride, hex_smin(n - nc, nc));
+            }
+            dma_queue_pop(ctx->dma[0]);
+            dequantize_tiled_weight_chunk_to_fp16_tiles(ctx, (__fp16 *) w_til[0], w_raw[0], cols0, ks, row_stride, HTP_TYPE_F16,
+                                                        ks_tiles, ks_tiles_div, convert_f16_worker_loop, n_threads);
+            job[0] = (hmx_mma_job_t) { out, a16, (const __fp16 *) w_til[0], scales, eye, n_row_tiles,
+                                       hmx_ceil_div(cols0, HTP_MM_HMX_TILE_N_COLS), ks_tiles, s == 0 };
+            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_mma_worker_fn, &job[0]));
+
+            for (int i = 0; i < n_chunk_cnt; ++i) {
+                const size_t c0 = (size_t) i * nc, c1 = c0 + nc, c2 = c1 + nc;
+                if (i + 1 < n_chunk_cnt) {
+                    const size_t cols1 = hex_smin(n - c1, nc);
+                    dma_queue_pop(ctx->dma[0]);
+                    dequantize_tiled_weight_chunk_to_fp16_tiles(ctx, (__fp16 *) w_til[(i + 1) % 2], w_raw[(i + 1) % 2], cols1, ks, row_stride,
+                                                                HTP_TYPE_F16, ks_tiles, ks_tiles_div, convert_f16_worker_loop, n_threads);
+                    if (i + 2 < n_chunk_cnt) {
+                        dma_queue_push(ctx->dma[0], dma_make_ptr(w_raw[(i + 2) % 2], w_s + c2 * weight_stride), row_stride, weight_stride,
+                                       row_stride, hex_smin(n - c2, nc));
+                    }
+                    job[(i + 1) % 2] = (hmx_mma_job_t) { out + (i + 1) * out_elems, a16, (const __fp16 *) w_til[(i + 1) % 2], scales, eye,
+                                                         n_row_tiles, hmx_ceil_div(cols1, HTP_MM_HMX_TILE_N_COLS), ks_tiles, s == 0 };
+                    hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_mma_worker_fn, &job[(i + 1) % 2]));
+                }
+                hmx_queue_pop(ctx->hmx_queue);
+                if (s == n_slabs - 1 && dst_cols > (int) c0) {
+                    transfer_output_chunk_threaded(ctx, dst + (mr * dst_stride + c0), out + i * out_elems, n_rows, hex_smin(n - c0, nc),
+                                                   dst_stride, dst_cols - (int) c0, n_threads);
+                }
+            }
+        }
+    }
+    hmx_queue_suspend(ctx->hmx_queue);
+    return 0;
+}
+
 static int hmx_mm_2d_f32(struct htp_context *ctx,
                                   float *restrict dst,
                                   const float *activation,
@@ -2474,9 +2584,16 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
     const size_t vec_dot_size = k * sizeof(__fp16);
     const size_t vtcm_budget  = ctx->vtcm_size;
 
-    size_t m_chunk_n_rows = m_chunk;
-    size_t n_chunk_n_cols = n_chunk;
+    extern int g_mm_mc, g_mm_nc, g_mm_abl, g_mm_ks;  // experiment 2026-12-14, see main.c
+    if (pipeline && g_mm_ks > 1 && weight_type == HTP_TYPE_F16 && k % (32 * g_mm_ks) == 0 && k_valid == k) {
+        return hmx_mm_2d_f32_ksplit(ctx, dst, activation, weight, m, k, n, act_stride, weight_stride, dst_stride, dst_cols,
+                                    g_mm_mc > 0 ? (size_t) g_mm_mc : (size_t) m_chunk, g_mm_nc > 0 ? (size_t) g_mm_nc : (size_t) n_chunk,
+                                    g_mm_ks, n_threads, act_threads);
+    }
+    size_t m_chunk_n_rows = g_mm_mc > 0 ? (size_t) g_mm_mc : (size_t) m_chunk;
+    size_t n_chunk_n_cols = g_mm_nc > 0 ? (size_t) g_mm_nc : (size_t) n_chunk;
     size_t vtcm_used      = vtcm_size;
+    const int abl         = g_mm_abl;
 
     const size_t qweight_row_stride = is_quant ? (size_t)(n_k_tiles * aligned_tile_size) / 32 : 0;
 
@@ -2535,17 +2652,21 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
             void *vtcm_weight_bufs[2] = { vtcm_scratch0, vtcm_scratch1 };
             void *vtcm_output_bufs[2] = { vtcm_output,   vtcm_scratch2 };
 
-            transfer_activation_chunk_threaded(ctx, vtcm_f16_act, activation + mr * act_stride, n_rows, k, act_stride, act_threads, k_valid, vtcm_f32_act);
+            const bool do_w = !(abl & 2) || mr == 0, do_hmx = !(abl & 1);
+            if (!(abl & 8) || mr == 0) {
+                transfer_activation_chunk_threaded(ctx, vtcm_f16_act, activation + mr * act_stride, n_rows, k, act_stride, act_threads, k_valid, vtcm_f32_act);
+            }
 
             // Prologue: push A0 and optionally A1 (if n_chunk_cnt > 1)
             const size_t n_cols_A0 = hex_smin(n - 0 * n_chunk_n_cols, n_chunk_n_cols);
-            if (is_quant) {
+            if (!do_w) {
+            } else if (is_quant) {
                 dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_weight_raw[0], weight), aligned_tile_size, tile_size, tile_size, (n_cols_A0 / 32) * n_k_tiles);
             } else {
                 dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_weight_raw[0], weight), row_stride, weight_stride, row_stride, n_cols_A0);
             }
 
-            if (1 < n_chunk_cnt) {
+            if (do_w && 1 < n_chunk_cnt) {
                 const size_t n_cols_A1 = hex_smin(n - 1 * n_chunk_n_cols, n_chunk_n_cols);
                 if (is_quant) {
                     dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_weight_raw[1], weight + n_chunk_n_cols * weight_stride), aligned_tile_size, tile_size, tile_size, (n_cols_A1 / 32) * n_k_tiles);
@@ -2555,17 +2676,21 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
             }
 
             // pop A0 -> dequantize A0 -> submit C0
-            dma_queue_pop(ctx->dma[0]);
-            dequantize_tiled_weight_chunk_to_fp16_tiles(
-                ctx, vtcm_weight_bufs[0], vtcm_weight_raw[0],
-                n_cols_A0, k, row_stride, weight_type,
-                n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_threads);
+            if (do_w) {
+                dma_queue_pop(ctx->dma[0]);
+                dequantize_tiled_weight_chunk_to_fp16_tiles(
+                    ctx, vtcm_weight_bufs[0], vtcm_weight_raw[0],
+                    n_cols_A0, k, row_stride, weight_type,
+                    n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_threads);
+            }
 
             hmx_matmul_job_init(&job_slots[0], (__fp16 *) vtcm_output_bufs[0], (__fp16 *) vtcm_f16_act,
                                 (__fp16 *) vtcm_weight_bufs[0], vtcm_scales,
                                 hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS),
                                 hmx_ceil_div(n_cols_A0, HTP_MM_HMX_TILE_N_COLS), k / HTP_MM_HMX_TILE_N_ROWS);
-            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job_slots[0]));
+            if (do_hmx) {
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job_slots[0]));
+            }
 
             // Main loop: pop/dequantize A_{i+1} -> push A_{i+2} -> submit C_{i+1} -> wait C_i and store D_i
             for (int i = 0; i < n_chunk_cnt; ++i) {
@@ -2578,7 +2703,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
                 const size_t n_cols_p2 = hex_smin(n - nc_p2, n_chunk_n_cols);
 
                 // 1. pop A_{i+1} and dequantize it (if i+1 < n_chunk_cnt)
-                if (i + 1 < n_chunk_cnt) {
+                if (do_w && i + 1 < n_chunk_cnt) {
                     dma_queue_pop(ctx->dma[0]);
                     dequantize_tiled_weight_chunk_to_fp16_tiles(
                         ctx, vtcm_weight_bufs[(i + 1) % 2], vtcm_weight_raw[(i + 1) % 2],
@@ -2587,7 +2712,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
                 }
 
                 // 2. push A_{i+2} (if i+2 < n_chunk_cnt)
-                if (i + 2 < n_chunk_cnt) {
+                if (do_w && i + 2 < n_chunk_cnt) {
                     if (is_quant) {
                         dma_queue_push(ctx->dma[0], dma_make_ptr(vtcm_weight_raw[(i + 2) % 2], weight + nc_p2 * weight_stride), aligned_tile_size, tile_size, tile_size, (n_cols_p2 / 32) * n_k_tiles);
                     } else {
@@ -2596,7 +2721,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
                 }
 
                 // 3. submit C_{i+1} (if i+1 < n_chunk_cnt)
-                if (i + 1 < n_chunk_cnt) {
+                if (do_hmx && i + 1 < n_chunk_cnt) {
                     hmx_matmul_job_init(&job_slots[(i + 1) % 2], (__fp16 *) vtcm_output_bufs[(i + 1) % 2],
                                         (__fp16 *) vtcm_f16_act, (__fp16 *) vtcm_weight_bufs[(i + 1) % 2],
                                         vtcm_scales, hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS),
@@ -2605,10 +2730,12 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
                 }
 
                 // 4. wait C_i and store D_i (multi-thread HVX, parallel with C_{i+1})
-                hmx_queue_pop(ctx->hmx_queue);
+                if (do_hmx) {
+                    hmx_queue_pop(ctx->hmx_queue);
+                }
                 float *output_chunk = dst + (mr * dst_stride + nc);
                 int chunk_dst_cols = dst_cols - (int)nc;
-                if (chunk_dst_cols > 0) {
+                if (chunk_dst_cols > 0 && !(abl & 4)) {
                     transfer_output_chunk_threaded(ctx, output_chunk, vtcm_output_bufs[i % 2], n_rows, n_cols, dst_stride, chunk_dst_cols, n_threads);
                 }
             }
@@ -3143,8 +3270,14 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     return HTP_STATUS_OK;
 }
 
+#include "wm-linear.h"
+
 int op_matmul(struct htp_ops_context * octx) {
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
+
+    if (octx->op_params[8]) {  // experiment 2026-12-15: tile-order weights / activations, fused MLP (wm-linear.h)
+        return wm_op(octx);
+    }
 
     if (kparams->n_hmx) {
         return hmx_mm_op_matmul(octx, kparams);

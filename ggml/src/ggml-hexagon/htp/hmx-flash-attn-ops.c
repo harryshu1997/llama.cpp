@@ -27,6 +27,15 @@
 #include "hvx-copy.h"
 #include "hvx-reduce.h"
 #include "hvx-utils.h"
+#include "fa-softmax-tile.h"
+
+// experiment 2026-12-11: softmax variants (op_params[8]) and phase timers read out through the profile record (main.c)
+#ifndef FA_VARIANT_DEFAULT
+#define FA_VARIANT_DEFAULT 0
+#endif
+extern int g_fa_corun_scratch, g_fa_corun_reps;  // set in main.c
+uint64_t g_fa_ph[8];  // cycles: 0 q load, 1 dma wait, 2 k pack, 3 v pack, 4 matrix-unit wait, 5 softmax, 6 finish, 7 config
+#define FA_LAP(slot) do { uint64_t _now = hex_get_cycles(); g_fa_ph[slot] += _now - fa_lap_t; fa_lap_t = _now; } while (0)
 #include "hvx-flash-attn.h"
 #include "vtcm-utils.h"
 #include "worker-pool.h"
@@ -71,7 +80,7 @@ static size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV,
            + v_dma_size  * 2               // V DMA x2
            + k_tile_size * 1               // K tiles
            + v_tile_size * (pipeline ? 2 : 1) // V tiles (double-buffered if pipelining)
-           + s_tile_size * 2               // S + P
+           + s_tile_size * (g_fa_corun_scratch ? 3 : 2)  // S + P (+ scratch S for the overlap test)
            + d_tile_size * 1               // D (diagonal matrix)
            + col_vec_size * 4              // m_vec, l_vec, s_rowmax, p_rowsum
            + row_vec_size * 2 * n_threads  // per-thread softmax row scratch
@@ -291,6 +300,7 @@ static const int16_t d_tile_scatter_offsets[64] __attribute__((aligned(128))) = 
 struct hmx_fa_context {
     const struct htp_ops_context * octx;
     bool         pipeline;  // true when n_kv_blocks >= FA_MIN_KV_BLOCKS && n_threads >= 2
+    int          variant;   // experiment: 0 baseline, 1 order-3 exp2, 2 tile layout, 3 lossy, 4 tile layout + integer exp2, 9 timing ceiling
     uint32_t     n_threads;
 
     // Op parameters
@@ -354,11 +364,49 @@ typedef struct {
     size_t                  buf_idx;
 } fa_k_int_args_t;
 
+// Variant 16: the K layout by word shuffles.  Same tiles as hmx_interleave_rows_to_tiles for k % 64 == 0: the weight
+// tiles hold K transposed, and with a pair of fp16 taken as one 32-bit word that is a 32 x 32 word transpose of 32 key
+// rows x 64 dims.  Five rounds of 16 word shuffles do it, in place of 32 scatters of 32 words.  Row ranges are whole
+// key tiles (start_row a multiple of 32); key rows past n_rows are written as zeros.
+static inline void fa_k_transpose_tiles(__fp16 * restrict vtcm_dst, const __fp16 * restrict vtcm_src, int n_rows, int k, int src_stride,
+                                        int start_row, int end_row) {
+    const int        n_k_tiles = k / HMX_FP16_TILE_N_COLS;
+    const HVX_Vector vzero     = Q6_V_vzero();
+    for (int r = start_row; r < end_row; r += 32) {
+        for (int c = 0; c < k; c += 64) {
+            HVX_Vector * d = (HVX_Vector *) (vtcm_dst + ((size_t) (r / 32) * n_k_tiles + c / 32) * HMX_FP16_TILE_N_ELMS);
+            HVX_Vector   t[32];
+#define FA_KT_ROW(j) ((r + (j)) < n_rows ? *(const HVX_Vector *) (vtcm_src + (size_t) (r + (j)) * src_stride + c) : vzero)
+#define FA_KT_ROUND(out, in_lo, in_hi)                                      \
+    for (int j = 0; j < 16; ++j) {                                          \
+        const HVX_VectorPair p_ = Q6_W_vshuff_VVR(in_hi, in_lo, -4);        \
+        (out)[2 * j]            = Q6_V_lo_W(p_);                            \
+        (out)[2 * j + 1]        = Q6_V_hi_W(p_);                            \
+    }
+            FA_KT_ROUND(d, FA_KT_ROW(j), FA_KT_ROW(j + 16));  // source -> tiles
+            FA_KT_ROUND(t, d[j], d[j + 16]);
+            FA_KT_ROUND(d, t[j], t[j + 16]);
+            FA_KT_ROUND(t, d[j], d[j + 16]);
+            FA_KT_ROUND(d, t[j], t[j + 16]);                  // fifth round ends in the tiles
+#undef FA_KT_ROW
+#undef FA_KT_ROUND
+        }
+    }
+}
+
 static void fa_k_interleave_thread(unsigned int n, unsigned int i, void * data) {
     fa_k_int_args_t *       args  = (fa_k_int_args_t *) data;
     struct hmx_fa_context * factx = args->factx;
 
     const int total_rows = args->kv_rows;
+    if (factx->variant == 16 && factx->DK % 64 == 0) {
+        const int rows_t = 32 * (int) hmx_ceil_div(hmx_ceil_div(total_rows, 32), n);
+        if ((int) i * rows_t < total_rows) {
+            fa_k_transpose_tiles(factx->vtcm_k_tiles, factx->vtcm_k_fp16[args->buf_idx], total_rows, (int) factx->DK, (int) args->src_stride,
+                                 (int) i * rows_t, hex_smin((int) (i + 1) * rows_t, total_rows));
+        }
+        return;
+    }
     const int rows_per_t = hex_align_up(hmx_ceil_div(total_rows, n), 2);  // ensure even (row pairs)
     const int start      = i * rows_per_t;
     const int end        = hex_smin(start + rows_per_t, total_rows);
@@ -535,6 +583,7 @@ static void fa_phase_q_load(struct hmx_fa_context *   factx,
                             size_t                    n_rows_g) {
     worker_pool_context_t wp = factx->octx->ctx->worker_pool;
     fa_q_load_args_t args = { factx, q, q_start, kv_head, ib3, n_rows_g };
+    g_tb[1] += (uint64_t) n_rows_g * factx->DK * (factx->is_q_fp32 ? 4 : 2);
     // Require >= 2 row pairs per thread so partitioning is worthwhile.
     if (factx->n_threads > 1 && n_rows_g >= (size_t) (factx->n_threads * 2)) {
         worker_pool_run_func(wp, fa_q_load_thread, &args, factx->n_threads);
@@ -636,6 +685,7 @@ static void fa_phase_o_store(struct hmx_fa_context *   factx,
                              size_t                    n_rows_g) {
     worker_pool_context_t wp = factx->octx->ctx->worker_pool;
     fa_o_store_args_t args = { factx, dst, o_tile_src, q_start, kv_head, ib3, n_rows_g };
+    g_tb[1] += (uint64_t) n_rows_g * factx->DV * (factx->is_dst_fp32 ? 4 : 2);
     if (factx->n_threads > 1 && n_rows_g >= (size_t) (factx->n_threads * 2)) {
         worker_pool_run_func(wp, fa_o_store_thread, &args, factx->n_threads);
     } else {
@@ -674,7 +724,7 @@ typedef struct {
     size_t                    mask_vtcm_row_stride;  // elements (__fp16) per row in VTCM mask buffer
 } fa_softmax_args_t;
 
-static void fa_softmax_thread(unsigned int n, unsigned int i, void * data) {
+FA_INLINE void fa_softmax_thread_impl(unsigned int n, unsigned int i, void * data, const int poly3) {
     fa_softmax_args_t *     args  = (fa_softmax_args_t *) data;
     struct hmx_fa_context * factx = args->factx;
 
@@ -910,8 +960,8 @@ static void fa_softmax_thread(unsigned int n, unsigned int i, void * data) {
                 HVX_Vector v_s_minus_m0 = Q6_Vqf16_vsub_VhfVhf(my_row_buf0[ci], v_dup_m0);
                 HVX_Vector v_s_minus_m1 = Q6_Vqf16_vsub_VhfVhf(my_row_buf1[ci], v_dup_m1);
 
-                HVX_Vector v_p_row0_hf  = hvx_exp2_hf(Q6_Vhf_equals_Vqf16(v_s_minus_m0));
-                HVX_Vector v_p_row1_hf  = hvx_exp2_hf(Q6_Vhf_equals_Vqf16(v_s_minus_m1));
+                HVX_Vector v_p_row0_hf  = poly3 ? fa_exp2_qf16(v_s_minus_m0, 3) : hvx_exp2_hf(Q6_Vhf_equals_Vqf16(v_s_minus_m0));
+                HVX_Vector v_p_row1_hf  = poly3 ? fa_exp2_qf16(v_s_minus_m1, 3) : hvx_exp2_hf(Q6_Vhf_equals_Vqf16(v_s_minus_m1));
 #else
             // F32 exp path: qf16 → f32 → exp → f32 → f16.  Higher precision,
             for (size_t c = 0; c < kv_rows; c += 64) {
@@ -969,6 +1019,99 @@ static void fa_softmax_thread(unsigned int n, unsigned int i, void * data) {
     }
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, vec_start);
 }
+
+static void fa_softmax_thread(unsigned int n, unsigned int i, void * data) { fa_softmax_thread_impl(n, i, data, 0); }
+
+#ifdef HMX_FA_USE_EXP2_HF
+static void fa_softmax_thread_p3(unsigned int n, unsigned int i, void * data) { fa_softmax_thread_impl(n, i, data, 1); }
+
+// Tile-layout softmax (no mask, no softcap): rows r, r+1 are processed where they lie in the S tiles.
+// grp > 0: strip-major order, grp row pairs at a time (fa_softmax_strip_tile; modes 5 and 9 only)
+FA_INLINE void fa_softmax_tile_impl(unsigned int n, unsigned int i, void * data, const int mode, const int grp) {
+    fa_softmax_args_t *     args  = (fa_softmax_args_t *) data;
+    struct hmx_fa_context * factx = args->factx;
+
+    const size_t n_rows_g      = args->n_rows_g;
+    const size_t kv_rows       = args->kv_rows;
+    const size_t Bc            = args->Bc;
+    const size_t n_row_vec_cnt = hmx_ceil_div(n_rows_g, 64);
+    const size_t vecs_per_t    = hmx_ceil_div(n_row_vec_cnt, n);
+    const size_t vec_start     = i * vecs_per_t;
+    const size_t vec_end       = hex_smin(vec_start + vecs_per_t, n_row_vec_cnt);
+    if (vec_start >= n_row_vec_cnt) {
+        return;
+    }
+
+    struct htp_thread_trace * tr = factx->octx->ctx ? &factx->octx->ctx->trace[i] : NULL;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, vec_start);
+
+    const size_t         n_ct   = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
+    const HVX_VectorPred q_tail = Q6_Q_vsetq2_R((kv_rows - (n_ct - 1) * HMX_FP16_TILE_N_COLS) * 2 * sizeof(__fp16));
+
+    for (size_t r_vec_idx = vec_start; r_vec_idx < vec_end; ++r_vec_idx) {
+        HVX_Vector       rowmax_acc_v = Q6_Vh_vsplat_R(0xfbff);
+        HVX_Vector       rowsum_acc_v = Q6_V_vzero();
+        const HVX_Vector m_prev_v     = factx->vtcm_m_vec[r_vec_idx];
+
+        for (int r_vec_off = 0; r_vec_off < 64; r_vec_off += 2) {
+            const int r = r_vec_idx * 64 + r_vec_off;
+            if (r >= (int) hex_align_up(n_rows_g, 2)) {
+                break;
+            }
+            const int r0 = r / HMX_FP16_TILE_N_ROWS;
+            const int r1 = r % HMX_FP16_TILE_N_ROWS;
+
+            const HVX_Vector * s = (const HVX_Vector *) (factx->vtcm_s_tiles + r0 * HMX_FP16_TILE_N_ROWS * Bc) + r1 / 2;
+            HVX_Vector *       p = (HVX_Vector *) (factx->vtcm_p_tiles + r0 * HMX_FP16_TILE_N_ROWS * Bc) + r1 / 2;
+
+            if (grp > 0 && r_vec_off % (2 * grp) == 0 && r + 2 * grp <= (int) n_rows_g) {  // a whole group of valid rows
+                HVX_Vector mp[16], mo[16];
+#pragma clang loop unroll(full)
+                for (int j = 0; j < grp; ++j) {
+                    mp[j] = fa_pair_splat(m_prev_v, r_vec_off + 2 * j);
+                }
+                HVX_Vector so[16];
+                fa_softmax_strip_tile(s, p, n_ct, q_tail, mp, mo, so, grp, mode);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < grp; ++j) {
+                    const int            off   = r_vec_off + 2 * j;
+                    const HVX_VectorPred q_ins = Q6_Q_and_QQn(Q6_Q_vsetq2_R((off + 2) * 2), Q6_Q_vsetq_R(off * 2));
+                    rowmax_acc_v               = Q6_V_vmux_QVV(q_ins, mo[j], rowmax_acc_v);
+                    rowsum_acc_v               = Q6_V_vmux_QVV(q_ins, (mode == 4 || mode == 7) ? so[j] : Q6_Vh_vsplat_R(0x3c00), rowsum_acc_v);
+                }
+                r_vec_off += 2 * grp - 2;
+                continue;
+            }
+
+            HVX_Vector v_m, v_sum;
+            fa_softmax_rowpair_tile(s, p, n_ct, q_tail, fa_pair_splat(m_prev_v, r_vec_off), &v_m, &v_sum, mode);
+
+            // lanes r_vec_off, r_vec_off + 1 of the per-row accumulators (even lane = row r, as in v_m / v_sum)
+            const HVX_VectorPred q_ins = Q6_Q_and_QQn(Q6_Q_vsetq2_R((r_vec_off + 2) * 2), Q6_Q_vsetq_R(r_vec_off * 2));
+            rowmax_acc_v               = Q6_V_vmux_QVV(q_ins, v_m, rowmax_acc_v);
+            rowsum_acc_v               = Q6_V_vmux_QVV(q_ins, v_sum, rowsum_acc_v);
+        }
+
+        factx->vtcm_s_rowmax[r_vec_idx] = rowmax_acc_v;
+        factx->vtcm_p_rowsum[r_vec_idx] = rowsum_acc_v;
+    }
+
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, vec_start);
+}
+static void fa_softmax_tile_2(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 2, 0); }
+static void fa_softmax_tile_3(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 3, 0); }
+static void fa_softmax_tile_4(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 4, 0); }
+static void fa_softmax_tile_9(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 9, 0); }
+static void fa_softmax_tile_5(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 5, 0); }
+static void fa_softmax_tile_6(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 6, 0); }
+static void fa_softmax_tile_9s16(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 9, 16); }
+static void fa_softmax_tile_9s4(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 9, 4); }
+static void fa_softmax_tile_5s4(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 5, 4); }
+static void fa_softmax_tile_4s4(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 4, 4); }
+static void fa_softmax_tile_7s4(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 7, 4); }
+static void fa_softmax_tile_5s8(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 5, 8); }
+static void fa_softmax_tile_5s16(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 5, 16); }
+#endif
 
 // Serial m/l update + build_D.  Must run after softmax barrier (s_rowmax written by all threads).
 //
@@ -1057,6 +1200,11 @@ static __attribute__((noinline)) void fa_build_d_diag_inv_l(struct hmx_fa_contex
 }
 
 // Combined: multi-thread softmax -> barrier -> serial m/l update + build_D
+// overlap test (fa-corun.c)
+void fa_corun_push(struct hmx_queue * q, const __fp16 * q_tiles, const __fp16 * k_tiles, __fp16 * s_tiles, size_t n_row_tiles, size_t n_col_tiles,
+                   size_t n_dot_tiles, size_t n_tiles_per_bc, uint8_t * hmx_scales, int reps);
+void fa_corun_pop(struct hmx_queue * q);
+
 static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
                                          fa_softmax_args_t *     sargs,
                                          size_t                  n_row_tiles,
@@ -1064,15 +1212,38 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
     worker_pool_context_t wp = factx->octx->ctx->worker_pool;
     const size_t n_row_vec_cnt = hmx_ceil_div(sargs->n_rows_g, 64);
 
+    const bool corun = g_fa_corun_reps && factx->pipeline;
+    if (corun) {
+        struct htp_context * ctx     = factx->octx->ctx;
+        const size_t         s_bytes = hex_align_up(n_row_tiles_g_br * HMX_FP16_TILE_N_ROWS * sargs->Bc * sizeof(__fp16), 4096);
+        // scratch S at the top of the fast memory (the budget function reserved it)
+        fa_corun_push(ctx->hmx_queue, factx->vtcm_q_tiles, factx->vtcm_k_tiles, (__fp16 *) (ctx->vtcm_base + ctx->vtcm_size - s_bytes), n_row_tiles,
+                      sargs->n_col_tiles, factx->DK / 32, sargs->n_tiles_per_bc, factx->vtcm_hmx_scales_qk, g_fa_corun_reps);
+    }
+    worker_callback_t fn = fa_softmax_thread;
+#ifdef HMX_FA_USE_EXP2_HF
+    const bool plain = !sargs->mask && factx->logit_softcap == 0.0f;  // the tile path has no mask or softcap code; those cases keep the original loop
+    switch (factx->variant) {
+        case 1: fn = fa_softmax_thread_p3; break;
+        case 2: fn = plain ? fa_softmax_tile_2 : fa_softmax_thread; break;
+        case 3: fn = plain ? fa_softmax_tile_3 : fa_softmax_thread; break;
+        case 4: case 5: case 6: case 7: case 8: fn = plain ? fa_softmax_tile_4 : fa_softmax_thread; break;
+        case 9: fn = plain ? fa_softmax_tile_9 : fa_softmax_thread; break;
+        default: break;
+    }
+#endif
     if (factx->n_threads > 1 && n_row_vec_cnt >= 2) {
         uint32_t n_use = (uint32_t) hex_smin((size_t) factx->n_threads, n_row_vec_cnt);
-        worker_pool_run_func(wp, fa_softmax_thread, sargs, n_use);
+        worker_pool_run_func(wp, fn, sargs, n_use);
     } else {
-        fa_softmax_thread(1, 0, sargs);
+        fn(1, 0, sargs);
     }
     // barrier implicit in worker_pool_run_func return
 
     fa_ml_update_and_build_d(factx, sargs->n_rows_g, n_row_tiles, n_row_tiles_g_br);
+    if (corun) {
+        fa_corun_pop(factx->octx->ctx->hmx_queue);
+    }
 }
 
 // ============================================================================
@@ -1286,6 +1457,10 @@ static bool fa_mask_block_all_neg_inf(const struct htp_tensor * mask,
 // Core HMX flash attention algorithm (GQA-merged)
 // ============================================================================
 
+#ifdef HMX_FA_USE_EXP2_HF
+static int hmx_fa_look(struct htp_ops_context * octx);  // fa-look.h
+#endif
+
 int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     struct htp_thread_trace * tr = octx->ctx ? &octx->ctx->trace[HTP_MAX_NTHREADS] : NULL;
     const struct htp_tensor * q    = octx->src[0];
@@ -1299,6 +1474,12 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     if (!ctx->hmx_enabled) {
         return HTP_STATUS_NO_SUPPORT;
     }
+#ifdef HMX_FA_USE_EXP2_HF
+    if (octx->op_params[8] == 26) {  // variant 26: tile-order tensors, their shapes are read in fa-look.h
+        const int st = hmx_fa_look(octx);
+        return st >= 0 ? st : HTP_STATUS_NO_SUPPORT;
+    }
+#endif
 
     // Dimensions
     const uint32_t neq0 = q->ne[0];  // head_dim (DK)
@@ -1318,6 +1499,15 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     if (DK % 32 != 0 || DV % 32 != 0) {
         return HTP_STATUS_NO_SUPPORT;
     }
+
+#ifdef HMX_FA_USE_EXP2_HF
+    if (octx->op_params[8] >= 10 && mask == NULL) {  // experiment: lookahead path
+        const int st = hmx_fa_look(octx);
+        if (st >= 0) {
+            return st;
+        }
+    }
+#endif
 
     // GQA factor
     const uint32_t n_kv_heads = k->ne[2];
@@ -1396,6 +1586,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.scale         = scale;
     factx.max_bias      = max_bias;
     factx.logit_softcap = logit_softcap;
+    factx.variant       = octx->op_params[8] ? octx->op_params[8] : FA_VARIANT_DEFAULT;
 
     factx.n_head_log2 = 1u << (uint32_t) floor(log2(neq2));
     factx.m0          = powf(2.0f, -(max_bias) / factx.n_head_log2);
@@ -1496,6 +1687,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     uint32_t profile_rect_blocks = 0;
     uint32_t profile_exec_blocks = 0;
 
+    memset(g_fa_ph, 0, sizeof(g_fa_ph));
+    uint64_t fa_lap_t = hex_get_cycles();
     // ======== Main loop: per batch, per KV head, per Q block ========
     for (uint32_t ib3 = 0; ib3 < neq3; ++ib3) {
         uint32_t n_active_kv_blocks = 0;
@@ -1600,6 +1793,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         }                                                                                                                 \
                     } while (0)
 
+                FA_LAP(0);
                 const size_t k_src_stride = size_k_row_padded / sizeof(__fp16);
                 const size_t v_src_stride = size_v_row_padded / sizeof(__fp16);
 
@@ -1622,6 +1816,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         // Push mask DMA for this block (single 2D DMA when broadcast)
                         bool has_mask_dma = false;
                         MASK_DMA_PUSH(kv_start, kv_rows, has_mask_dma);
+                        FA_LAP(1);
 
                         // ---- Phase 1: K_int(blk) ‖ O_update(blk-1) ----
                         if (work_idx > 0) {
@@ -1641,6 +1836,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_o_update_worker, &ou_job));
                         }
                         fa_phase_k_interleave(&factx, kv_rows, k_src_stride, buf_idx);
+                        FA_LAP(2);
 
                         // ---- Phase 2: qk_dot(blk) on HMX ‖ V_int(blk) + DMA prefetch on HVX ----
                         qk_job.q_tiles        = factx.vtcm_q_tiles;
@@ -1658,6 +1854,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             (use_active_kv_blocks ? active_kv_blocks[work_idx + 1] : work_idx + 1) : factx.n_kv_blocks;
                         DMA_PREFETCH_KV(next_kv_blk);
                         fa_phase_v_interleave(&factx, kv_rows, v_src_stride, buf_idx, n_tiles_per_bc);
+                        FA_LAP(3);
 
                         // Pop and swap previous block's output update (deferred HMX pop)
                         if (work_idx > 0) {
@@ -1668,6 +1865,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         // Pop current block's dot product job
                         hmx_queue_pop(hmx_q);
 
+                        FA_LAP(4);
                         // ---- Phase 3: softmax(blk) + build_D(blk) | HMX idle ----
                         // Pop mask DMA before softmax (ensures VTCM buffer is ready)
                         MASK_DMA_POP(has_mask_dma);
@@ -1693,6 +1891,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.mask_vtcm_row_stride = factx.mask_buf_row_stride;
                         sargs.slopes               = factx.vtcm_slopes;
                         fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
+                        FA_LAP(5);
 
                         buf_idx = 1 - buf_idx;
                     }  // end KV block loop (pipeline)
@@ -1737,7 +1936,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         const uint32_t next_kv_blk = work_idx + 1 < n_work_blocks ?
                             (use_active_kv_blocks ? active_kv_blocks[work_idx + 1] : work_idx + 1) : factx.n_kv_blocks;
                         DMA_PREFETCH_KV(next_kv_blk);
+                        FA_LAP(1);
                         fa_phase_k_interleave(&factx, kv_rows, k_src_stride, buf_idx);
+                        FA_LAP(2);
 
                         {
                             const size_t n_dot_tiles       = (size_t) (DK / 32);
@@ -1767,6 +1968,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             htp_trace_event_stop(tr, HTP_TRACE_EVT_HMX_COMP, HTP_MAX_NTHREADS);
                         }
 
+                        FA_LAP(4);
                         // Pop mask DMA
                         MASK_DMA_POP(has_mask_dma);
 
@@ -1792,7 +1994,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.mask_vtcm_row_stride = factx.mask_buf_row_stride;
                         sargs.slopes               = factx.vtcm_slopes;
                         fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
+                        FA_LAP(5);
                         fa_phase_v_interleave(&factx, kv_rows, v_src_stride, buf_idx, n_tiles_per_bc);
+                        FA_LAP(3);
 
                         {
                             const size_t DV_tiles           = (size_t) (DV / 32);
@@ -1831,6 +2035,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             hex_swap_ptr((void **) &o_tile_curr, (void **) &o_tile_prev);
                         }
 
+                        FA_LAP(4);
                         buf_idx = 1 - buf_idx;
                     }  // end KV block loop (fallback)
                 }
@@ -1877,6 +2082,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                 // ---- Store O block ----
                 fa_phase_o_store(&factx, dst, o_tile_curr, q_start, kv_head, ib3, n_rows_g);
+                FA_LAP(6);
 
 #undef MASK_DMA_PUSH
 #undef MASK_DMA_POP
@@ -1895,8 +2101,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     } else {
         HAP_compute_res_hmx_unlock(ctx->vtcm_rctx);
     }
-
+    // config word, in the timers' unit (main.c shifts by 4): variant, threads, Br, Bc / 32
+    g_fa_ph[7] = ((uint64_t) (((uint32_t) factx.variant << 28) | (factx.n_threads << 24) | ((uint32_t) Br << 12) | (uint32_t) (Bc / 32))) << 4;
 
 
     return HTP_STATUS_OK;
 }
+
+#include "fa-look.h"

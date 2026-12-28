@@ -22,6 +22,7 @@ add_library(${HTP_LIB} SHARED
     hmx-queue.c
     flash-attn-ops.c
     hmx-flash-attn-ops.c
+    fa-corun.c
     matmul-ops.c
     ffn-fused-ops.c
     binary-ops.c
@@ -52,6 +53,10 @@ target_compile_definitions(${HTP_LIB} PRIVATE
 if (GGML_HEXAGON_FA_EXP2_HF)
     message(STATUS "ggml-htp: HMX_FA_USE_EXP2_HF=1 (use FP16 exp2 polynomial in FA softmax)")
     target_compile_definitions(${HTP_LIB} PRIVATE HMX_FA_USE_EXP2_HF=1)
+endif()
+
+if (FA_VARIANT_DEFAULT)
+    target_compile_definitions(${HTP_LIB} PRIVATE FA_VARIANT_DEFAULT=${FA_VARIANT_DEFAULT})
 endif()
 
 build_idl(htp_iface.idl ${HTP_LIB})

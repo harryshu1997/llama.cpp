@@ -18,6 +18,8 @@
 #include <qurt_memory.h>
 #include <remote.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "hex-utils.h"
 #include "hex-dma.h"
@@ -28,6 +30,17 @@
 #include "htp-ctx.h"
 #include "ffn-fused-ops.h"
 #include "htp-ops.h"
+extern uint64_t g_fa_ph[8];
+uint64_t        g_tb[3];  // byte counters, see hex-dma.h
+// experiment 2026-12-14 (other operators): spare op params of every op that is not the fused attention op:
+// [10], [11] = row / column block of the linear layer (0 = the host's choice), [12] = steps to skip in the linear layer
+// (bit 0 matrix-unit products, bit 1 weight transfer after the first row block, bit 2 output store, bit 3 input transfer
+// after the first row block; the output is then wrong, the remaining work is the same), [13], [14] = core / matrix-unit
+// level as in fa_power_knobs, [15] = run the op this many times on the NPU (heat runs longer than one graph allows).
+int g_mm_act;  // op_params[6]: 1 = the linear layer's output store also applies the squared ReLU
+int g_mm_og;  // op_params[7]: row pairs per pass of the linear layer's output store (hmx-mm-kernels-tiled.h), 0 or 1 = stock loop
+int g_mm_mc, g_mm_nc, g_mm_abl, g_mm_ks;  // g_mm_ks = op_params[9]: depth slabs of the linear layer (matmul-ops.c), 0 or 1 = stock kernel
+int g_fa_corun_scratch, g_fa_corun_reps;  // overlap test: op_params[8] 8 = scratch only, 5/6/7 = 1/2/3 extra QK^T during the softmax
 #include "htp-ops.h"
 #include "htp_iface.h"
 #include "worker-pool.h"
@@ -814,8 +827,277 @@ static void prep_tensors(struct htp_context *ctx, struct htp_buf_desc *bufs, str
     }
 }
 
+// Thermal study (experiment 2026-12-12): per-run power knobs taken from spare op params of the fused attention op.
+// op_params[9] = core voltage corner (HAP_DCVS_VCORNER_* in the low byte, 0 = leave; bit 8 = the bus corner follows it;
+// bit 9 = let the NPU sleep between ops), [10] = matrix-unit corner (HAP_DCVS_EXP_VCORNER_*,
+// 0 = leave; bit 30 set = low clock inside the corner), [11] = microseconds to sleep after each op.
+static int g_fa_pace_us;
+
+static void fa_power_knobs(struct htp_context * ctx, int core, int hmx) {
+    static struct htp_context * last_ctx;
+    static int                  last_core, last_hmx;
+    if (ctx != last_ctx) {
+        last_ctx = ctx; last_core = 0; last_hmx = 0;
+    }
+    if (core && core != last_core) {
+        HAP_power_request_t request;
+        memset(&request, 0, sizeof(request));
+        request.type                              = HAP_power_set_DCVS_v3;
+        request.dcvs_v3.set_dcvs_enable           = TRUE;
+        request.dcvs_v3.dcvs_enable               = FALSE;
+        request.dcvs_v3.set_bus_params            = TRUE;
+        const HAP_dcvs_voltage_corner_t c = (HAP_dcvs_voltage_corner_t) (core & 0xFF);
+        const HAP_dcvs_voltage_corner_t b = (core & 0x100) ? c : HAP_DCVS_VCORNER_MAX;
+        request.dcvs_v3.bus_params.min_corner     = b;
+        request.dcvs_v3.bus_params.max_corner     = b;
+        request.dcvs_v3.bus_params.target_corner  = b;
+        request.dcvs_v3.set_core_params           = TRUE;
+        request.dcvs_v3.core_params.min_corner    = c;
+        request.dcvs_v3.core_params.max_corner    = c;
+        request.dcvs_v3.core_params.target_corner = c;
+        request.dcvs_v3.set_sleep_disable         = TRUE;
+        request.dcvs_v3.sleep_disable             = (core & 0x200) ? FALSE : TRUE;
+#if (__HEXAGON_ARCH__ >= 79)
+        if (!(core & 0x100)) {
+            HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
+        }
+#endif
+        int err = HAP_power_set((void *) ctx, &request);
+        FARF(ALWAYS, "thermal study: core corner %d -> err %d", core, err);
+        last_core = core;
+    }
+    if (hmx && hmx != last_hmx) {
+        HAP_power_request_t request;
+        memset(&request, 0, sizeof(request));
+        request.type                 = HAP_power_set_HMX_v2;
+        request.hmx_v2.set_power     = TRUE;
+        request.hmx_v2.power_up      = TRUE;
+        request.hmx_v2.set_clock     = TRUE;
+        request.hmx_v2.target_corner = (HAP_dcvs_exp_voltage_corner_t) (hmx & 0xFFFF);
+        request.hmx_v2.min_corner    = (HAP_dcvs_exp_voltage_corner_t) (hmx & 0xFFFF);
+        request.hmx_v2.max_corner    = (HAP_dcvs_exp_voltage_corner_t) (hmx & 0xFFFF);
+        request.hmx_v2.perf_mode     = (hmx & (1 << 30)) ? HAP_CLK_PERF_LOW : HAP_CLK_PERF_HIGH;
+        int err = HAP_power_set((void *) ctx, &request);
+        FARF(ALWAYS, "thermal study: matrix-unit corner 0x%x -> err %d", hmx, err);
+        last_hmx = hmx;
+    }
+}
+
+// Matrix-unit level governor (experiment 2026-12-13; op_params[14]: 1 = slack rule, 2 = slack rule + heat rule), run
+// after each fused attention op with the op's clock cycles and microseconds.
+// Slack rule: the matrix unit runs at the lowest level that costs at most 2 % in cycles per op against NOM (3 ops a level).
+// Heat rule: judged every 40 ops. The NPU's own limiter has cut the core clock (under 98.5 % of the highest clock seen)
+// in 32 or more of them: one level lower. Three windows in a row with no cut: one level back, not above the slack level.
+// shortcut: one cycle reference for all ops, so every attention op must have the same shape; a per-shape table is the upgrade.
+static int g_fa_gov;
+static int g_fa_gov_level;  // corner the governor chose, reported in the profile record
+static void fa_slack_governor(struct htp_context * ctx, uint64_t cycles, uint64_t usecs) {
+    static const int            lv[] = { 0x200, 0x1C0, 0x180, 0x140 };  // NOM, SVS_L1, SVS, LOW_SVS
+    static struct htp_context * last_ctx;
+    static int                  idx, slack_idx, n_at, n_win, n_cut, n_clean;
+    static uint64_t             ref_cyc, acc_cyc;
+    static uint32_t             top_khz;
+    if (ctx != last_ctx) {
+        last_ctx = ctx; idx = 0; slack_idx = -1; n_at = -1; n_win = n_cut = n_clean = 0; ref_cyc = acc_cyc = 0; top_khz = 0;
+    }
+    if (usecs == 0) {
+        return;
+    }
+    const uint32_t khz = (uint32_t) (cycles * 1000 / usecs);
+    if (khz > top_khz) {
+        top_khz = khz;
+    }
+    if (n_at < 0) {
+        n_at = 0;  // this op ran at the session's level, before the first setting: not counted
+    } else if (slack_idx < 0) {
+        acc_cyc += cycles;
+        if (++n_at == 3) {
+            const uint64_t mean = acc_cyc / 3;
+            if (idx == 0) {
+                ref_cyc = mean;
+            }
+            if (idx > 0 && mean * 100 > ref_cyc * 102) {
+                slack_idx = --idx;
+            } else if (idx == 3) {
+                slack_idx = 3;
+            } else {
+                ++idx;
+            }
+            n_at = 0; acc_cyc = 0;
+        }
+    } else if (g_fa_gov >= 2) {
+        n_cut += (uint64_t) khz * 1000 < (uint64_t) top_khz * 985;
+        if (++n_win == 40) {
+            if (n_cut >= 32) {
+                n_clean = 0;
+                if (idx < 3) {
+                    ++idx;
+                }
+            } else if (n_cut == 0 && ++n_clean >= 3) {
+                n_clean = 0;
+                if (idx > slack_idx) {
+                    --idx;
+                }
+            } else if (n_cut > 0) {
+                n_clean = 0;
+            }
+            n_win = n_cut = 0;
+        }
+    }
+    g_fa_gov_level = lv[idx];
+    fa_power_knobs(ctx, 0, lv[idx]);
+}
+
+// Core-level governor (experiment 2026-12-13; op_params[14] = 3 or 4), judged every 20 fused attention ops.
+// 4 = the same rule, with the matrix unit at SVS below the top core level (measured: the cooler pairing there).
+// The NPU's own limiter lowers the clock when the die is at its limit, but the long runs show it keeps drawing the power
+// of the top level. So when the clock it leaves is no better than the clock of the next lower core level, that level
+// gives the same speed at a lower voltage: go there. After `hold` windows without a cut, try one level up again; a try
+// that is cut back doubles `hold`. The matrix unit stays at NOM, which costs no time against MAX.
+// shortcut: the level -> clock table is the OnePlus 15 map measured 2026-12-13; read it from the first ops on other chips.
+static void fa_core_governor(struct htp_context * ctx, uint64_t cycles, uint64_t usecs) {
+    static const int            lv[]  = { 10, 8, 7, 6 };  // levels 9-10, 8, 7, 3-6 are the four distinct clocks
+    static const uint32_t       clk[] = { 2035000, 1824000, 1709000, 1594000 };  // kHz
+    static struct htp_context * last_ctx;
+    static int                  idx, n_win, clean, hold, tried;
+    static uint64_t             acc_khz;
+    if (ctx != last_ctx) {
+        last_ctx = ctx; idx = 0; n_win = 0; clean = 0; hold = 8; tried = 0; acc_khz = 0;
+        fa_power_knobs(ctx, lv[0], 0x200);
+    }
+    g_fa_gov_level = lv[idx];
+    if (usecs == 0) {
+        return;
+    }
+    acc_khz += cycles * 1000 / usecs;
+    if (++n_win < 20) {
+        return;
+    }
+    const uint64_t mean = acc_khz / 20;
+    n_win = 0; acc_khz = 0;
+    if (idx < 3 && mean * 100 <= (uint64_t) clk[idx + 1] * 101) {
+        if (tried) {
+            hold = hold < 64 ? hold * 2 : 64;
+            tried = 0;
+        }
+        ++idx; clean = 0;
+    } else if (mean * 1000 >= (uint64_t) clk[idx] * 985) {
+        if (idx > 0 && ++clean >= hold) {
+            --idx; clean = 0; tried = 1;
+        }
+    } else {
+        clean = 0;
+    }
+    g_fa_gov_level = lv[idx];
+    fa_power_knobs(ctx, lv[idx], (g_fa_gov == 4 && idx > 0) ? 0x180 : 0x200);
+}
+
+// Knee governor (experiment 2026-12-14; op_params[14] = 5), judged every 20 fused attention ops. The core level stays
+// at the library's maximum, so the NPU's own limiter picks the clock. Measured on the OnePlus 15: under about 1,500 MHz
+// a clock cut sheds less heat than it costs in speed, and the reordered kernel leaves the matrix unit slack, so from
+// there on the matrix unit at LOW_SVS is the faster setting. Back to the maximum when the clock recovers.
+// shortcut: both thresholds are the OnePlus 15 values of 2026-12-13, re-measure the knee on other chips.
+static void fa_knee_governor(struct htp_context * ctx, uint64_t cycles, uint64_t usecs) {
+    static struct htp_context * last_ctx;
+    static int                  low, n_win;
+    static uint64_t             acc_khz;
+    if (ctx != last_ctx) {
+        last_ctx = ctx; low = 0; n_win = 0; acc_khz = 0;
+        fa_power_knobs(ctx, 255, 0xFFFF);
+    }
+    g_fa_gov_level = low ? 0x140 : 0x2D0;
+    if (usecs == 0) {
+        return;
+    }
+    acc_khz += cycles * 1000 / usecs;
+    if (++n_win < 20) {
+        return;
+    }
+    const uint64_t mean = acc_khz / 20;
+    n_win = 0; acc_khz = 0;
+    if (!low && mean <= 1520000) {
+        low = 1;
+    } else if (low && mean >= 1750000) {
+        low = 0;
+    }
+    g_fa_gov_level = low ? 0x140 : 0x2D0;
+    fa_power_knobs(ctx, 255, low ? 0x140 : 0xFFFF);
+}
+
+// Temperature-holding controller (experiment 2026-12-14; op_params[14] = 6, op_params[11] = set temperature in
+// millidegrees C). The core and matrix-unit levels stay where op_params[9], [10] put them (the efficient point measured
+// on the OnePlus 15 is core 6 = 1,594 MHz with the matrix unit at SVS); the controller moves only the pause after each
+// op so that the hottest NPU sensor sits at the set temperature and the NPU's own limiter (105 C) never acts.
+// Every fourth op it reads the eight NPU sensors through the host's file service and adds 1 ms of pause per degree
+// over the set temperature plus 1 ms per degree of rise since the last reading (stable for a plant of about 0.3 C per ms).
+// shortcut: thermal zones 28-35 are nsphvx-0..3 and nsphmx-0..3 on the OnePlus 15 only, look them up by type on other phones.
+static int g_fa_th_set_mc, g_fa_th_mc;
+
+static int fa_th_read_mc(void) {
+    int best = -1;
+    for (int z = 28; z <= 35; ++z) {
+        char path[64], buf[16];
+        snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/temp", z);
+        FILE * f = fopen(path, "r");
+        if (!f) {
+            continue;
+        }
+        if (fgets(buf, sizeof(buf), f)) {
+            const int t = atoi(buf);
+            best = t > best ? t : best;
+        }
+        fclose(f);
+    }
+    return best;  // -1: no sensor file could be read
+}
+
+static void fa_temp_governor(struct htp_context * ctx) {
+    static struct htp_context * last_ctx;
+    static int                  n, prev_err, pause_us;
+    if (ctx != last_ctx) {
+        last_ctx = ctx; n = 0; prev_err = 0; pause_us = 0; g_fa_th_mc = 0;
+    }
+    g_fa_pace_us = pause_us;
+    if (++n < 4) {
+        return;
+    }
+    n = 0;
+    const uint64_t q0 = HAP_perf_get_qtimer_count();
+    const int      mc = fa_th_read_mc();
+    if (mc <= 0) {
+        FARF(ALWAYS, "thermal study: no NPU sensor file could be read, pause left at %d us", pause_us);
+        return;
+    }
+    const int err = mc - g_fa_th_set_mc;
+    pause_us     += err + (err - prev_err);
+    pause_us      = pause_us < 0 ? 0 : (pause_us > 400000 ? 400000 : pause_us);
+    prev_err      = err;
+    g_fa_th_mc    = mc;
+    const int read_us = (int) HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - q0);
+    g_fa_pace_us  = pause_us > read_us ? pause_us - read_us : 0;  // the reading itself is part of this op's pause
+}
+
 static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, uint32_t idx, struct htp_op_desc * op) {
     memcpy(octx->op_params, op->params, sizeof(octx->op_params));
+    g_fa_corun_scratch = octx->op_params[8] >= 5 && octx->op_params[8] <= 8;
+    g_fa_corun_reps    = (octx->op_params[8] >= 5 && octx->op_params[8] <= 7) ? octx->op_params[8] - 4 : 0;
+    if (op->opcode == HTP_OP_FLASH_ATTN_EXT) {
+        fa_power_knobs(octx->ctx, octx->op_params[9], octx->op_params[10]);
+        g_fa_gov     = octx->op_params[14];
+        if (g_fa_gov == 6) {
+            g_fa_th_set_mc = octx->op_params[11];
+        } else {
+            g_fa_pace_us = octx->op_params[11];
+        }
+    } else {
+        g_mm_act = octx->op_params[6];
+        g_mm_og  = octx->op_params[7];
+        g_mm_ks  = octx->op_params[9];
+        g_mm_mc  = octx->op_params[10];
+        g_mm_nc  = octx->op_params[11];
+        g_mm_abl = octx->op_params[12];
+        fa_power_knobs(octx->ctx, octx->op_params[13], octx->op_params[14]);
+    }
     memcpy(octx->kernel_params, op->kernel_params, sizeof(octx->kernel_params));
     octx->flags = op->flags;
     octx->op    = op->opcode;
@@ -981,9 +1263,32 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
 
             profile_start(ctx->profiler, &prof);
 
+            const uint64_t gov_q0 = HAP_perf_get_qtimer_count(), gov_c0 = hex_get_cycles();
+            g_tb[0] = g_tb[1] = g_tb[2] = 0;
             op_status = proc_op_req(octx, tens, i, &ops[i]);
+            for (int rep = 1; ops[i].opcode != HTP_OP_FLASH_ATTN_EXT && rep < ops[i].params[15] && op_status == HTP_STATUS_OK; rep++) {
+                op_status = proc_op_req(octx, tens, i, &ops[i]);
+            }
+            const uint64_t gov_cyc = hex_get_cycles() - gov_c0, gov_us = HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - gov_q0);
 
             profile_stop(ctx->profiler, &prof);
+            if (g_fa_gov && ops[i].opcode == HTP_OP_FLASH_ATTN_EXT && g_fa_ph[7]) {
+                if (g_fa_gov == 6) {
+                    fa_temp_governor(ctx);
+                    g_fa_gov_level = (g_fa_th_mc * 32 / 1000) & 0xFFF;  // reading in 1/32 C, reported in slot 0
+                    g_fa_ph[6]     = (g_fa_ph[6] & ~0xFFFFull) | ((uint64_t) ((g_fa_pace_us / 100) & 0xFFF) << 4);  // pause in 0.1 ms, slot 6
+                } else if (g_fa_gov == 5) {
+                    fa_knee_governor(ctx, gov_cyc, gov_us);
+                } else if (g_fa_gov >= 3) {
+                    fa_core_governor(ctx, gov_cyc, gov_us);
+                } else {
+                    fa_slack_governor(ctx, gov_cyc, gov_us);
+                }
+                g_fa_ph[0] = (g_fa_ph[0] & ~0xFFFFull) | (uint64_t) (g_fa_gov_level << 4);  // low bits of slot 0 carry the chosen corner
+            }
+            if (g_fa_pace_us > 0) {
+                qurt_timer_sleep((qurt_timer_duration_t) g_fa_pace_us);
+            }
 
             if (op_status != HTP_STATUS_OK) {
                 break;
@@ -996,6 +1301,21 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
                 pds[i].cycles_stop = prof.cycles_stop;
                 for (int j = 0; j < HEX_NUM_PMU_COUNTERS; j++) {
                     pds[i].pmu[j] = prof.pmu_counters[j];
+                }
+                // experiment: the fused attention kernel reports its phase timers (16-cycle units) in the pmu slots
+                if (g_fa_ph[7]) {
+                    for (int j = 0; j < HEX_NUM_PMU_COUNTERS; j++) {
+                        pds[i].pmu[j] = (uint32_t) (g_fa_ph[j] >> 4);
+                    }
+                    g_fa_ph[7] = 0;
+                    if (ops[i].params[15] == 1) {  // attention with op param 15 = 1: byte counts (KB) in place of the pack timers
+                        pds[i].pmu[2] = (uint32_t) (g_tb[0] >> 10);
+                        pds[i].pmu[3] = (uint32_t) (g_tb[1] >> 10);
+                    }
+                } else {  // other ops: KB by the vector threads, descriptors, KB through the transfer engine
+                    pds[i].pmu[5] = (uint32_t) (g_tb[1] >> 10);
+                    pds[i].pmu[6] = (uint32_t) g_tb[2];
+                    pds[i].pmu[7] = (uint32_t) (g_tb[0] >> 10);
                 }
             }
         }

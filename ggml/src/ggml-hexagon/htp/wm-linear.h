@@ -1,0 +1,523 @@
+// wm-linear.h   experiment 2026-12-15: linear layers that keep weights and activations in the matrix unit's tile order.
+// Included at the end of matmul-ops.c; op_matmul calls wm_op when op_params[8] != 0.
+//
+// Tile order of a rows x cols fp16 matrix (rows, cols multiples of 32): bytes [row tile][column tile][2,048 bytes].
+//   activation / output tile: 128-byte vector j holds rows 2j and 2j+1 interleaved over the tile's 32 columns
+//   weight tile (row = output column, column = depth): vector d / 2 holds depths d, d + 1 of the tile's 32 output columns
+// A weight matrix in tile order has the size of the F16 matrix it replaces; a chunk of it is fetched by the transfer
+// engine straight to where the matrix unit reads it, so the per-call conversion pass on the vector threads is gone.
+//
+// op_params[8], bits:
+//    1  weights are in tile order (required here)
+//    2  input is fp16 in tile order: F16 tensor [k, rows padded to 32]
+//    4  output is written as fp16 in tile order: F16 tensor [n, rows padded to 32]
+//    8  fused MLP: src[2] = second weight matrix; dst = W2 . relu(W1 . x)^2, the hidden block never leaves fast memory
+//   16  with 4: the output tiles leave fast memory through the transfer engine (otherwise the vector threads copy them)
+//   32  conversion only: f32 input -> fp16 tile order output (no weights used)
+//   64  with 4, without 16: every output tile is written transposed, which is the layout the attention kernel reads
+//       keys in (fa-look.h, variant 26); the column block must be a multiple of 64
+// Other params as on the stock path: [6] 1 = squared ReLU on the output, [7] column block of the second matrix (fused
+// MLP), [9] depth slabs (fused MLP: slabs of the hidden width), [10] row block, [11] column block.
+// shortcut: F16 weights, 2-D, the caller gives the block sizes; anything else is refused, use the stock kernel.
+#ifndef WM_LINEAR_H
+#define WM_LINEAR_H
+
+#define WM_TILE HTP_MM_HMX_TILE_SIZE
+#define WM_ELMS HTP_MM_HMX_TILE_N_ELMS
+
+typedef struct {
+    __fp16 *       c;
+    const __fp16 * a;
+    const __fp16 * b;
+    const __fp16 * scales;
+    const __fp16 * eye;
+    uint32_t       n_row_tiles, n_col_tiles, n_dot_tiles;
+    uint32_t       c_stride, a_stride;  // tiles from one row tile to the next, in c and in a
+    bool           zero_init;
+} wm_job_t;
+
+// c (+)= a b for a block of row tiles and column tiles; as core_mma_chunk_fp16, with the row strides of c and a free
+static void wm_job_fn(void * data) {
+    const wm_job_t * job         = (const wm_job_t *) data;
+    const uint32_t   n_row_tiles = job->n_row_tiles, n_col_tiles = job->n_col_tiles, n_dot_tiles = job->n_dot_tiles;
+    __builtin_assume(n_row_tiles > 0);
+    __builtin_assume(n_col_tiles > 0);
+    __builtin_assume(n_dot_tiles > 0);
+
+    Q6_bias_mxmem2_A((void *) job->scales);
+    for (uint32_t i = 0; i < n_row_tiles; ++i) {
+        const __fp16 * row_base = job->a + (size_t) i * job->a_stride * WM_ELMS;
+        __fp16 *       res_base = job->c + (size_t) i * job->c_stride * WM_ELMS;
+        for (uint32_t j = 0; j < n_col_tiles; ++j) {
+            Q6_mxclracc_hf();
+            const __fp16 * col_tiles = job->b + (size_t) j * n_dot_tiles * WM_ELMS;
+            const __fp16 * row_tiles = row_base;
+            __fp16 *       acc       = res_base + (size_t) j * WM_ELMS;
+            if (!job->zero_init) {
+                // the same weight tile every pass: hidden from the compiler, which would lift the load out of the loop
+                const __fp16 * e = job->eye;
+                __asm__ __volatile__("" : "+r"(e));
+                Q6_activation_hf_mxmem_RR((unsigned int) acc, 2047);
+                Q6_weight_hf_mxmem_RR((unsigned int) e, 2047);
+            }
+            for (uint32_t k = 0, kb; k < n_dot_tiles; k += kb) {
+                kb                   = hex_smin(n_dot_tiles - k, 32);
+                const uint32_t range = 2048u * kb - 1;
+                Q6_activation_hf_mxmem_RR_deep((unsigned int) row_tiles, range);
+                Q6_weight_hf_mxmem_RR((unsigned int) col_tiles, range);
+                row_tiles += kb * WM_ELMS;
+                col_tiles += kb * WM_ELMS;
+            }
+            Q6_mxmem_AR_after_hf(acc, 0);
+        }
+    }
+}
+
+// Transfers of one thread's engine complete in the order they were queued, so waiting for one waits for all before it.
+typedef struct {
+    dma_queue * q;
+    uint32_t    pushed, popped;
+} wm_dma_t;
+
+static inline uint32_t wm_push(wm_dma_t * d, void * dst, const void * src, size_t dst_stride, size_t src_stride, size_t row, size_t n_rows) {
+    dma_queue_push(d->q, dma_make_ptr(dst, src), dst_stride, src_stride, row, n_rows);
+    return d->pushed++;
+}
+
+static inline void wm_wait(wm_dma_t * d, uint32_t seq) {
+    while ((int32_t) (d->popped - seq) <= 0) {
+        dma_queue_pop(d->q);
+        d->popped++;
+    }
+}
+
+static inline void wm_drain(wm_dma_t * d) {
+    if (d->pushed) {
+        wm_wait(d, d->pushed - 1);
+    }
+}
+
+// n_t0 tiles of every row of a tile-order matrix with row_tiles tiles per row: rows [r0, r0 + n_r), tiles from t0
+static inline uint32_t wm_fetch(wm_dma_t * d, void * dst, const uint8_t * mat, uint32_t row_tiles, uint32_t r0, uint32_t n_r, uint32_t t0, uint32_t n_t0) {
+    return wm_push(d, dst, mat + ((size_t) r0 * row_tiles + t0) * WM_TILE, (size_t) n_t0 * WM_TILE, (size_t) row_tiles * WM_TILE,
+                   (size_t) n_t0 * WM_TILE, n_r);
+}
+
+// Vector-thread pass over tiles: n_runs runs of run_vec vectors, src_step / dst_step vectors from one run to the next.
+// mode 1: squared ReLU on the way, with the rounding of the stock path (product in qf32, one rounding to fp16).
+// mode 2: every pair of tiles is written transposed (rows = keys, columns = features become the weight layout).
+typedef struct {
+    const HVX_Vector *        src;
+    HVX_Vector *              dst;
+    size_t                    n_runs, run_vec, src_step, dst_step;
+    int                       mode;
+    struct htp_thread_trace * traces;
+} wm_vec_job_t;
+
+// Two neighbouring tiles (32 rows x 64 columns) to the weight layout: the rows are taken apart (vector j of a tile holds
+// rows 2j and 2j+1), then a pair of fp16 is one 32-bit word and the layout is a 32 x 32 word transpose, five rounds of
+// word shuffles (as fa_k_transpose_tiles in the attention kernel).
+static inline void wm_transpose_pair(HVX_Vector * restrict o, const HVX_Vector * restrict s) {
+    HVX_Vector a[32], b[32];
+    for (int j = 0; j < 16; ++j) {
+        const HVX_VectorPair p = Q6_W_vdeal_VVR(s[16 + j], s[j], -2);
+        a[2 * j]               = Q6_V_lo_W(p);
+        a[2 * j + 1]           = Q6_V_hi_W(p);
+    }
+#define WM_ROUND(out, in)                                                \
+    for (int j = 0; j < 16; ++j) {                                       \
+        const HVX_VectorPair p_ = Q6_W_vshuff_VVR(in[j + 16], in[j], -4); \
+        (out)[2 * j]            = Q6_V_lo_W(p_);                         \
+        (out)[2 * j + 1]        = Q6_V_hi_W(p_);                         \
+    }
+    WM_ROUND(b, a);
+    WM_ROUND(a, b);
+    WM_ROUND(b, a);
+    WM_ROUND(a, b);
+    WM_ROUND(o, a);
+#undef WM_ROUND
+}
+
+static void wm_vec_fn(unsigned int n, unsigned int i, void * data) {
+    const wm_vec_job_t *      a    = (const wm_vec_job_t *) data;
+    struct htp_thread_trace * tr   = a->traces ? &a->traces[i] : NULL;
+    const HVX_Vector          zero = Q6_V_vzero();
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
+    for (size_t r = i; r < a->n_runs; r += n) {
+        const HVX_Vector * s = a->src + r * a->src_step;
+        HVX_Vector *       o = a->dst + r * a->dst_step;
+        if (a->mode == 2) {
+            for (size_t v = 0; v + 32 <= a->run_vec; v += 32) {
+                wm_transpose_pair(o + v, s + v);
+            }
+        } else if (a->mode == 1) {
+            for (size_t v = 0; v < a->run_vec; ++v) {
+                const HVX_Vector x = Q6_Vhf_vmax_VhfVhf(s[v], zero);
+                o[v]               = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(x, x));
+            }
+        } else {
+            for (size_t v = 0; v < a->run_vec; ++v) {
+                o[v] = s[v];
+            }
+        }
+    }
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
+}
+
+static void wm_vec_pass(struct htp_context * ctx, const void * src, void * dst, size_t n_runs, size_t run_vec, size_t src_step, size_t dst_step,
+                        int mode, int n_threads) {
+    wm_vec_job_t job = { (const HVX_Vector *) src, (HVX_Vector *) dst, n_runs, run_vec, src_step, dst_step, mode, ctx->trace };
+    if (n_runs < 2 || n_threads < 2) {
+        wm_vec_fn(1, 0, &job);
+    } else {
+        worker_pool_run_func(ctx->worker_pool, wm_vec_fn, &job, hex_smin((int) n_runs, n_threads));
+    }
+}
+
+typedef struct {
+    struct htp_context * ctx;
+    wm_dma_t *           d;
+    const struct htp_tensor * dst;
+    bool     out_t, out_dma, sq, tr;
+    uint32_t n_tiles;    // column tiles of the whole output
+    int      n_threads;
+} wm_out_t;
+
+// One column chunk of a row block leaves fast memory: rows [mr, mr + n_rows), columns [c0, c0 + cols)
+static void wm_store(const wm_out_t * o, __fp16 * tiles, uint32_t mr, uint32_t n_rows, uint32_t c0, uint32_t cols) {
+    const uint32_t n_rt = hmx_ceil_div(n_rows, 32), n_ct = cols / 32;
+    if (!o->out_t) {
+        // stock store to f32 rows; the squared ReLU follows g_mm_act inside it
+        transfer_output_chunk_threaded(o->ctx, (float *) o->dst->data + ((size_t) mr * (o->dst->nb[1] / sizeof(float)) + c0), tiles, n_rows, cols,
+                                       o->dst->nb[1] / sizeof(float), (int) o->dst->ne[0] - (int) c0, o->n_threads);
+        return;
+    }
+    uint8_t * dst = (uint8_t *) o->dst->data + ((size_t) (mr / 32) * o->n_tiles + c0 / 32) * WM_TILE;
+    if (!o->out_dma) {
+        wm_vec_pass(o->ctx, tiles, dst, n_rt, (size_t) n_ct * 16, (size_t) n_ct * 16, (size_t) o->n_tiles * 16, o->tr ? 2 : o->sq, o->n_threads);
+        g_tb[1] += (uint64_t) n_rt * n_ct * WM_TILE;
+        return;
+    }
+    if (o->sq) {
+        wm_vec_pass(o->ctx, tiles, tiles, n_rt, (size_t) n_ct * 16, (size_t) n_ct * 16, (size_t) n_ct * 16, 1, o->n_threads);
+    }
+    wm_push(o->d, dst, tiles, (size_t) o->n_tiles * WM_TILE, (size_t) n_ct * WM_TILE, (size_t) n_ct * WM_TILE, n_rt);
+}
+
+static void wm_eye(__fp16 * eye) {
+    // identity as a weight tile: vector d / 2 holds depths d, d + 1 of the 32 columns (4 bytes per column)
+    memset(eye, 0, WM_TILE);
+    for (int d = 0; d < 32; d++) {
+        ((uint16_t *) eye)[(d / 2) * 64 + 2 * d + (d & 1)] = 0x3c00;
+    }
+}
+
+static bool wm_tensor_ok(const struct htp_tensor * t, bool tiles, uint32_t cols) {
+    return t && t->data && t->data % 128 == 0 && t->ne[0] == cols && t->ne[2] == 1 && t->ne[3] == 1 &&
+           t->type == (tiles ? HTP_TYPE_F16 : HTP_TYPE_F32) && (!tiles || t->ne[1] % 32 == 0);
+}
+
+#define WM_FAIL(...)              \
+    do {                          \
+        FARF(ERROR, __VA_ARGS__); \
+        return -1;                \
+    } while (0)
+
+// ---- one linear layer ----
+static int wm_linear(struct htp_ops_context * octx) {
+    extern int g_mm_mc, g_mm_nc, g_mm_ks;
+    struct htp_context * const      ctx = octx->ctx;
+    const struct htp_tensor * const w = octx->src[0], * const x = octx->src[1], * const dst = octx->dst;
+    const int  lay     = octx->op_params[8];
+    const bool convert = lay & 32;
+    const bool in_t    = lay & 2, out_t = (lay & 4) || convert, out_dma = lay & 16;
+    if (!convert && (!(lay & 1) || !w || w->type != HTP_TYPE_F16 || !w->data || w->data % 128)) {
+        WM_FAIL("wm-linear: weights must be F16 in tile order");
+    }
+    const uint32_t k = convert ? x->ne[0] : w->ne[0], n = convert ? x->ne[0] : w->ne[1];
+    const bool tr = lay & 64;
+    if (!wm_tensor_ok(x, in_t, k) || !wm_tensor_ok(dst, out_t, n) || k % 32 || n % 32 || (convert && in_t) ||
+        (tr && (!out_t || out_dma || convert || g_mm_act == 1 || g_mm_nc % 64))) {
+        WM_FAIL("wm-linear: tensor shapes or types do not fit layout %d", lay);
+    }
+    const uint32_t m  = in_t && !out_t ? dst->ne[1] : x->ne[1];  // rows to compute (tile-order tensors are padded to 32)
+    const uint32_t mc = (uint32_t) g_mm_mc, nc = convert ? n : (uint32_t) g_mm_nc, ks = g_mm_ks > 1 ? (uint32_t) g_mm_ks : 1;
+    if (!mc || !nc || mc % 32 || nc % 32 || nc > n || k % (32 * ks) || (in_t && x->ne[1] < hex_align_up(m, 32)) || (convert && (m & 1)) ||
+        (out_t && dst->ne[1] < hex_align_up(m, 32)) || (!out_t && dst->ne[1] != m)) {
+        WM_FAIL("wm-linear: bad block sizes mc %u nc %u slabs %u for m %u k %u n %u", mc, nc, ks, m, k, n);
+    }
+    const int      n_threads = (int) octx->n_threads, act_threads = hex_smin(n_threads, 4);
+    const uint32_t ksz = k / ks, ks_tiles = ksz / 32, k_tiles = k / 32, n_tiles = n / 32;
+    const uint32_t cnt   = hmx_ceil_div(n, nc);
+    const uint32_t n_act = in_t && ks > 1 ? 2 : 1;                         // tile-order input in slabs: the next slab is fetched ahead
+    const bool     ahead = n_act == 2;
+    const uint32_t n_out = ks > 1 ? cnt : (out_t && out_dma ? 3 : 2);      // slabs: every chunk's sums stay; else a rotating few
+    if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+        return 0;
+    }
+
+    const size_t w_size = (size_t) nc * ksz * sizeof(__fp16), a_size = (size_t) mc * ksz * sizeof(__fp16);
+    const size_t o_size = (size_t) mc * nc * sizeof(__fp16);
+    uint8_t *    p      = (uint8_t *) ctx->vtcm_base;
+    __fp16 *     w_til[2], * a16[2] = { NULL, NULL };
+    if (convert) {
+        a16[0] = (__fp16 *) vtcm_seq_alloc(&p, a_size);
+        float * a32c = (float *) vtcm_seq_alloc(&p, hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * k * sizeof(float), WM_TILE));
+        if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size) {
+            WM_FAIL("wm-linear: fast memory overflow in conversion, mc %u k %u", mc, k);
+        }
+        wm_dma_t d = { ctx->dma[0], 0, 0 };
+        for (uint32_t mr = 0; mr < m; mr += mc) {
+            const uint32_t n_rows = hex_smin(m - mr, mc);
+            wm_drain(&d);
+            transfer_activation_chunk_threaded(ctx, a16[0], (const float *) x->data + (size_t) mr * (x->nb[1] / sizeof(float)), n_rows, k,
+                                               x->nb[1] / sizeof(float), act_threads, k, a32c);
+            if (n_rows % 32) {  // rows past the last one are zeros for whoever reads the tiles (an odd row count is not handled: refused above)
+                HVX_Vector * t = (HVX_Vector *) (a16[0] + (size_t) (n_rows / 32) * k_tiles * WM_ELMS);
+                for (uint32_t c = 0; c < k_tiles; ++c) {
+                    for (uint32_t j = (n_rows % 32) / 2; j < 16; ++j) {
+                        t[c * 16 + j] = Q6_V_vzero();
+                    }
+                }
+            }
+            wm_push(&d, (uint8_t *) dst->data + (size_t) (mr / 32) * k_tiles * WM_TILE, a16[0], (size_t) k_tiles * WM_TILE,
+                    (size_t) k_tiles * WM_TILE, (size_t) k_tiles * WM_TILE, hmx_ceil_div(n_rows, 32));
+        }
+        wm_drain(&d);
+        return 0;
+    }
+    w_til[0] = (__fp16 *) vtcm_seq_alloc(&p, w_size);
+    w_til[1] = (__fp16 *) vtcm_seq_alloc(&p, w_size);
+    for (uint32_t i = 0; i < n_act; i++) {
+        a16[i] = (__fp16 *) vtcm_seq_alloc(&p, a_size);
+    }
+    __fp16 * const out    = (__fp16 *) vtcm_seq_alloc(&p, (size_t) n_out * o_size);
+    __fp16 * const eye    = (__fp16 *) vtcm_seq_alloc(&p, WM_TILE);
+    float * const  a32    = in_t ? NULL : (float *) vtcm_seq_alloc(&p, hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * ksz * sizeof(float), WM_TILE));
+    __fp16 * const scales = (__fp16 *) vtcm_seq_alloc(&p, 256);
+    if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size || (ks > 1 && in_t && cnt < 3)) {  // slabs + look-ahead need 3 column chunks
+        WM_FAIL("wm-linear: fast memory overflow: used %zu budget %zu, m %u k %u n %u mc %u nc %u slabs %u", (size_t) (p - (uint8_t *) ctx->vtcm_base),
+                (size_t) ctx->vtcm_size, m, k, n, mc, nc, ks);
+    }
+    wm_eye(eye);
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+
+    wm_dma_t       d   = { ctx->dma[0], 0, 0 };
+    const wm_out_t o   = { ctx, &d, dst, out_t, out_dma, g_mm_act == 1, tr, n_tiles, n_threads };
+    const uint32_t n_t = hmx_ceil_div(m, mc) * ks;  // streams: (row block, slab)
+    const uint8_t * const wd = (const uint8_t *) w->data, * const xd = (const uint8_t *) x->data;
+    const size_t   x_stride = x->nb[1] / sizeof(float);
+
+#define WM_MR(t)   ((uint32_t) ((t) / ks) * mc)
+#define WM_ROWS(t) hex_smin(m - WM_MR(t), mc)
+#define WM_COLS(i) hex_smin(n - (i) * nc, nc)
+#define WM_W(t, i, buf) wm_fetch(&d, w_til[buf], wd, k_tiles, (i) * nc / 32, WM_COLS(i) / 32, ((t) % ks) * ks_tiles, ks_tiles)
+#define WM_A(t)         wm_fetch(&d, a16[(t) % n_act], xd, k_tiles, WM_MR(t) / 32, hmx_ceil_div(WM_ROWS(t), 32), ((t) % ks) * ks_tiles, ks_tiles)
+
+    wm_job_t job[2];
+    uint32_t w_seq[2] = { 0, 0 }, a_seq[2] = { 0, 0 };
+    uint32_t g = 0;                       // jobs handed to the matrix unit so far; weights and job slot g % 2
+    bool     have_prev = false;
+    uint32_t prev_t = 0, prev_i = 0, prev_o = 0;
+
+#define WM_POST_PREV()                                                                                              \
+    do {                                                                                                            \
+        if (prev_t % ks == ks - 1) {                                                                                \
+            wm_store(&o, out + (size_t) prev_o * (o_size / sizeof(__fp16)), WM_MR(prev_t), WM_ROWS(prev_t), prev_i * nc, WM_COLS(prev_i)); \
+        }                                                                                                           \
+    } while (0)
+
+    if (in_t) {
+        if (ahead) {
+            a_seq[0] = WM_A(0);
+        }
+        w_seq[0] = WM_W(0, 0, 0);
+    }
+    for (uint32_t t = 0; t < n_t; ++t) {
+        const uint32_t n_rows = WM_ROWS(t), n_rt = hmx_ceil_div(n_rows, 32), s = t % ks;
+        if (ahead) {
+            wm_wait(&d, a_seq[t % 2]);
+        } else {
+            // one activation buffer: the matrix unit must be done with it, and nothing in flight (an f32 input is
+            // converted by the vector threads, whose transfers share the queue)
+            if (have_prev) {
+                hmx_queue_pop(ctx->hmx_queue);
+                WM_POST_PREV();
+                have_prev = false;
+            }
+            wm_drain(&d);
+            if (in_t) {
+                wm_wait(&d, WM_A(t));  // its first weight chunk was fetched ahead
+            } else {
+                transfer_activation_chunk_threaded(ctx, a16[0], (const float *) xd + (size_t) WM_MR(t) * x_stride + (size_t) s * ksz, n_rows, ksz,
+                                                   x_stride, act_threads, ksz, a32);
+                w_seq[g % 2] = WM_W(t, 0, g % 2);
+            }
+        }
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint32_t o_idx = ks > 1 ? i : g % n_out;
+            wm_wait(&d, w_seq[g % 2]);
+            job[g % 2] = (wm_job_t) { out + (size_t) o_idx * (o_size / sizeof(__fp16)), a16[t % n_act], w_til[g % 2], scales, eye, n_rt,
+                                      WM_COLS(i) / 32, ks_tiles, WM_COLS(i) / 32, ks_tiles, s == 0 };
+            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_job_fn, &job[g % 2]));
+            if (have_prev) {
+                hmx_queue_pop(ctx->hmx_queue);  // job g - 1 is done: its weight buffer is free
+            }
+            if (i + 1 < cnt) {
+                w_seq[(g + 1) % 2] = WM_W(t, i + 1, (g + 1) % 2);
+            } else if (in_t && t + 1 < n_t) {
+                w_seq[(g + 1) % 2] = WM_W(t + 1, 0, (g + 1) % 2);
+            }
+            if (ahead && i == 0 && t + 1 < n_t) {
+                a_seq[(t + 1) % 2] = WM_A(t + 1);  // its buffer belonged to stream t - 1, whose last job was just waited for
+            }
+            if (have_prev) {
+                WM_POST_PREV();
+            }
+            have_prev = true;
+            prev_t = t, prev_i = i, prev_o = o_idx;
+            g++;
+        }
+    }
+    if (have_prev) {
+        hmx_queue_pop(ctx->hmx_queue);
+        WM_POST_PREV();
+    }
+    wm_drain(&d);
+    hmx_queue_suspend(ctx->hmx_queue);
+#undef WM_MR
+#undef WM_ROWS
+#undef WM_COLS
+#undef WM_W
+#undef WM_A
+#undef WM_POST_PREV
+    return 0;
+}
+
+// ---- fused MLP: dst = W2 . relu(W1 . x)^2 ----
+// Per row block, the hidden width is cut in slabs: W1's slab gives the hidden block (fp16 tiles in fast memory), the
+// vector threads square it in place, W2's slab adds its products to the output block in the matrix unit.
+static int wm_mlp(struct htp_ops_context * octx) {
+    extern int g_mm_mc, g_mm_nc, g_mm_ks;
+    struct htp_context * const      ctx = octx->ctx;
+    const struct htp_tensor * const w1 = octx->src[0], * const x = octx->src[1], * const w2 = octx->src[2], * const dst = octx->dst;
+    const int  lay  = octx->op_params[8];
+    const bool in_t = lay & 2, out_t = lay & 4, out_dma = lay & 16;
+    if (!(lay & 1) || !w1 || !w2 || w1->type != HTP_TYPE_F16 || w2->type != HTP_TYPE_F16 || !w1->data || !w2->data || w1->data % 128 || w2->data % 128) {
+        WM_FAIL("wm-mlp: both weights must be F16 in tile order");
+    }
+    const uint32_t k1 = w1->ne[0], H = w1->ne[1], n2 = w2->ne[1];
+    if (w2->ne[0] != H || !wm_tensor_ok(x, in_t, k1) || !wm_tensor_ok(dst, out_t, n2) || k1 % 32 || H % 32 || n2 % 32) {
+        WM_FAIL("wm-mlp: tensor shapes or types do not fit layout %d", lay);
+    }
+    const uint32_t m  = in_t && !out_t ? dst->ne[1] : x->ne[1];
+    const uint32_t mc = (uint32_t) g_mm_mc, nc1 = (uint32_t) g_mm_nc, nc2 = (uint32_t) g_mm_og, ks = g_mm_ks > 1 ? (uint32_t) g_mm_ks : 1;
+    if (!mc || !nc1 || !nc2 || mc % 32 || nc1 % 32 || nc2 % 32 || H % (32 * ks) || nc1 > H / ks || nc2 > n2 ||
+        (in_t && x->ne[1] < hex_align_up(m, 32)) || (out_t && dst->ne[1] < hex_align_up(m, 32)) || (!out_t && dst->ne[1] != m)) {
+        WM_FAIL("wm-mlp: bad block sizes mc %u nc %u / %u slabs %u for m %u", mc, nc1, nc2, ks, m);
+    }
+    if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+        return 0;
+    }
+    const int      n_threads = (int) octx->n_threads, act_threads = hex_smin(n_threads, 4);
+    const uint32_t Hs = H / ks, hs_tiles = Hs / 32, k1_tiles = k1 / 32, h_tiles = H / 32, n2_tiles = n2 / 32;
+    const uint32_t cu = hmx_ceil_div(Hs, nc1), cd = hmx_ceil_div(n2, nc2);
+    const size_t   y_size = (size_t) mc * nc2 * sizeof(__fp16);
+
+    uint8_t * p = (uint8_t *) ctx->vtcm_base;
+    __fp16 *  w1t[2], * w2t[2];
+    w1t[0] = (__fp16 *) vtcm_seq_alloc(&p, (size_t) nc1 * k1 * sizeof(__fp16));
+    w1t[1] = (__fp16 *) vtcm_seq_alloc(&p, (size_t) nc1 * k1 * sizeof(__fp16));
+    w2t[0] = (__fp16 *) vtcm_seq_alloc(&p, (size_t) nc2 * Hs * sizeof(__fp16));
+    w2t[1] = (__fp16 *) vtcm_seq_alloc(&p, (size_t) nc2 * Hs * sizeof(__fp16));
+    __fp16 * const x16    = (__fp16 *) vtcm_seq_alloc(&p, (size_t) mc * k1 * sizeof(__fp16));
+    __fp16 * const h16    = (__fp16 *) vtcm_seq_alloc(&p, (size_t) mc * Hs * sizeof(__fp16));
+    __fp16 * const y16    = (__fp16 *) vtcm_seq_alloc(&p, (size_t) cd * y_size);
+    __fp16 * const eye    = (__fp16 *) vtcm_seq_alloc(&p, WM_TILE);
+    float * const  a32    = in_t ? NULL : (float *) vtcm_seq_alloc(&p, hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * k1 * sizeof(float), WM_TILE));
+    __fp16 * const scales = (__fp16 *) vtcm_seq_alloc(&p, 256);
+    if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size) {
+        WM_FAIL("wm-mlp: fast memory overflow: used %zu budget %zu, mc %u nc %u / %u slabs %u", (size_t) (p - (uint8_t *) ctx->vtcm_base),
+                (size_t) ctx->vtcm_size, mc, nc1, nc2, ks);
+    }
+    wm_eye(eye);
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+    const int og_saved = g_mm_og;  // here it carried nc2; the stock f32 store reads it as its row grouping
+    g_mm_og            = 0;
+
+    wm_dma_t       d = { ctx->dma[0], 0, 0 };
+    const wm_out_t o = { ctx, &d, dst, out_t, out_dma, false, false, n2_tiles, n_threads };
+    const uint8_t * const w1d = (const uint8_t *) w1->data, * const w2d = (const uint8_t *) w2->data;
+    wm_job_t job[2];
+    uint32_t seq1[2] = { 0, 0 }, seq2[2] = { 0, 0 };
+    uint32_t g1 = 0, g2 = 0, gj = 0;  // W1 chunks, W2 chunks, jobs so far
+
+#define WM_C1(j) hex_smin(Hs - (j) * nc1, nc1)
+#define WM_C2(i) hex_smin(n2 - (i) * nc2, nc2)
+#define WM_W1(s, j, buf) wm_fetch(&d, w1t[buf], w1d, k1_tiles, ((s) * Hs + (j) * nc1) / 32, WM_C1(j) / 32, 0, k1_tiles)
+#define WM_W2(s, i, buf) wm_fetch(&d, w2t[buf], w2d, h_tiles, (i) * nc2 / 32, WM_C2(i) / 32, (s) * hs_tiles, hs_tiles)
+
+    for (uint32_t mr = 0; mr < m; mr += mc) {
+        const uint32_t n_rows = hex_smin(m - mr, mc), n_rt = hmx_ceil_div(n_rows, 32);
+        if (in_t) {
+            wm_wait(&d, wm_fetch(&d, x16, (const uint8_t *) x->data, k1_tiles, mr / 32, n_rt, 0, k1_tiles));
+        } else {
+            wm_drain(&d);
+            transfer_activation_chunk_threaded(ctx, x16, (const float *) x->data + (size_t) mr * (x->nb[1] / sizeof(float)), n_rows, k1,
+                                               x->nb[1] / sizeof(float), act_threads, k1, a32);
+        }
+        seq1[g1 % 2] = WM_W1(0, 0, g1 % 2);
+        for (uint32_t s = 0; s < ks; ++s) {
+            // hidden block of slab s
+            for (uint32_t j = 0; j < cu; ++j, ++g1, ++gj) {
+                wm_wait(&d, seq1[g1 % 2]);
+                job[gj % 2] = (wm_job_t) { h16 + (size_t) (j * nc1 / 32) * WM_ELMS, x16, w1t[g1 % 2], scales, eye, n_rt, WM_C1(j) / 32, k1_tiles,
+                                           hs_tiles, k1_tiles, true };
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_job_fn, &job[gj % 2]));
+                if (j > 0) {
+                    hmx_queue_pop(ctx->hmx_queue);
+                }
+                if (j + 1 < cu) {
+                    seq1[(g1 + 1) % 2] = WM_W1(s, j + 1, (g1 + 1) % 2);
+                }
+            }
+            hmx_queue_pop(ctx->hmx_queue);
+            seq2[g2 % 2] = WM_W2(s, 0, g2 % 2);  // on its way while the vector threads square the hidden block
+            wm_vec_pass(ctx, h16, h16, n_rt, (size_t) hs_tiles * 16, (size_t) hs_tiles * 16, (size_t) hs_tiles * 16, 1, n_threads);
+            // its products into the output block
+            for (uint32_t i = 0; i < cd; ++i, ++g2, ++gj) {
+                wm_wait(&d, seq2[g2 % 2]);
+                job[gj % 2] = (wm_job_t) { y16 + (size_t) i * (y_size / sizeof(__fp16)), h16, w2t[g2 % 2], scales, eye, n_rt, WM_C2(i) / 32, hs_tiles,
+                                           WM_C2(i) / 32, hs_tiles, s == 0 };
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_job_fn, &job[gj % 2]));
+                if (i > 0) {
+                    hmx_queue_pop(ctx->hmx_queue);
+                }
+                if (i + 1 < cd) {
+                    seq2[(g2 + 1) % 2] = WM_W2(s, i + 1, (g2 + 1) % 2);
+                } else if (s + 1 < ks) {
+                    seq1[g1 % 2] = WM_W1(s + 1, 0, g1 % 2);  // W1's buffers are idle during this phase
+                }
+            }
+            hmx_queue_pop(ctx->hmx_queue);
+        }
+        for (uint32_t i = 0; i < cd; ++i) {
+            wm_store(&o, y16 + (size_t) i * (y_size / sizeof(__fp16)), mr, n_rows, i * nc2, WM_C2(i));
+        }
+    }
+    wm_drain(&d);
+    hmx_queue_suspend(ctx->hmx_queue);
+    g_mm_og = og_saved;
+#undef WM_C1
+#undef WM_C2
+#undef WM_W1
+#undef WM_W2
+    return 0;
+}
+
+static int wm_op(struct htp_ops_context * octx) {
+    const int ret = (octx->op_params[8] & 8) ? wm_mlp(octx) : wm_linear(octx);
+    return ret == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
+}
+
+#endif

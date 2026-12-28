@@ -657,8 +657,11 @@ static void core_mma_chunk_fp16(__fp16 *restrict c, const __fp16 *restrict a, co
             const __fp16 *row_tiles = row_base;
             __fp16 *accum_tile = res_base + j * HTP_MM_HMX_TILE_N_ELMS;
             if (!zero_init) {
+                // the same weight tile every pass: hidden from the compiler, which would lift the load out of the loop
+                const __fp16 * e = eye_tile;
+                __asm__ __volatile__("" : "+r"(e));
                 Q6_activation_hf_mxmem_RR((unsigned int)accum_tile, 2047);
-                Q6_weight_hf_mxmem_RR((unsigned int)eye_tile, 2047);
+                Q6_weight_hf_mxmem_RR((unsigned int)e, 2047);
             }
 
             for (uint32_t k = 0, k_block; k < n_dot_tiles; k += k_block) {
@@ -702,11 +705,17 @@ static inline void hmx_matmul_job_init(hmx_matmul_job_t * job,
 
 // output : fp16 -> f32p
 
+extern int g_mm_og, g_mm_act;  // experiment 2026-12-14, see main.c
+
 static void transfer_output_chunk_fp16_to_fp32(float *restrict dst, const __fp16 *restrict vtcm_src, uint32_t start_row, uint32_t n_rows, uint32_t n_cols, uint32_t dst_stride, uint32_t dst_cols) {
     assert(n_cols % HTP_MM_HMX_TILE_N_COLS == 0);
     const size_t tile_row_stride = (n_cols / HTP_MM_HMX_TILE_N_COLS) * HTP_MM_HMX_TILE_N_ELMS;
 
     const HVX_Vector one = hvx_vec_splat_f16(1.0);
+    // experiment 2026-12-14 (op_params[6] = 1): squared ReLU in this pass. The widening multiply by 1.0 becomes a multiply
+    // of the clamped value by itself, so the MLP's activation costs one more instruction per vector and no pass of its own.
+    const bool       sq   = g_mm_act == 1;
+    const HVX_Vector zero = Q6_V_vzero();
 
     const size_t limit_c         = hex_smin(n_cols, dst_cols);
     const size_t limit_c_aligned = (limit_c & ~31);
@@ -718,12 +727,34 @@ static void transfer_output_chunk_fp16_to_fp32(float *restrict dst, const __fp16
         const __fp16 *row_base = vtcm_src + r0 * tile_row_stride;
         float *output_row_base = dst + r * dst_stride;  // global memory row base for row r (and r+1)
 
+        // experiment 2026-12-14 (op_params[7] = row pairs per pass, 2 / 4 / 8): the loop below reads one vector per tile
+        // (tiles are 2 KB apart); here each pass over the column tiles takes several neighbouring vectors of every
+        // tile, as the softmax does since variant 20. Same values, same stores.
+        if (g_mm_og > 1 && r1 % (size_t) g_mm_og == 0 && r + 2 * (size_t) g_mm_og <= n_rows && limit_c_aligned == limit_c) {
+            const size_t grp = (size_t) g_mm_og;
+            for (size_t c = 0; c < limit_c_aligned; c += HTP_MM_HMX_TILE_N_COLS) {
+                const HVX_Vector * t = (const HVX_Vector *) (row_base + (c / HTP_MM_HMX_TILE_N_COLS) * HTP_MM_HMX_TILE_N_ELMS) + r1;
+                float *            o = output_row_base + c;
+                for (size_t g = 0; g < grp; g++) {
+                    const HVX_Vector v  = sq ? Q6_Vhf_vmax_VhfVhf(t[g], zero) : t[g];
+                    HVX_VectorPair   vp = Q6_Wqf32_vmpy_VhfVhf(v, sq ? v : one);
+                    *(HVX_Vector *) (o + (2 * g + 0) * dst_stride) = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
+                    *(HVX_Vector *) (o + (2 * g + 1) * dst_stride) = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+                }
+            }
+            r += 2 * grp - 2;
+            continue;
+        }
+
         #pragma unroll(4)
         for (size_t c = 0; c < limit_c_aligned; c += HTP_MM_HMX_TILE_N_COLS) {
             const size_t c0    = c / HTP_MM_HMX_TILE_N_COLS;
             const __fp16 *tile = row_base + c0 * HTP_MM_HMX_TILE_N_ELMS;
             HVX_Vector v = ((const HVX_Vector *) tile)[r1];
-            HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
+            if (sq) {
+                v = Q6_Vhf_vmax_VhfVhf(v, zero);
+            }
+            HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, sq ? v : one);
 
             HVX_Vector *pv_out0 = (HVX_Vector *) (output_row_base + c + 0);
             HVX_Vector *pv_out1 = (HVX_Vector *) (output_row_base + c + dst_stride);
@@ -740,7 +771,10 @@ static void transfer_output_chunk_fp16_to_fp32(float *restrict dst, const __fp16
             const size_t c0 = c / HTP_MM_HMX_TILE_N_COLS;
             const __fp16 *tile = row_base + c0 * HTP_MM_HMX_TILE_N_ELMS;
             HVX_Vector v = ((const HVX_Vector *) tile)[r1];
-            HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
+            if (sq) {
+                v = Q6_Vhf_vmax_VhfVhf(v, zero);
+            }
+            HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, sq ? v : one);
 
             hvx_vec_store_u(output_row_base + c, valid_c * sizeof(float), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp)));
             if (r + 1 < n_rows) {
