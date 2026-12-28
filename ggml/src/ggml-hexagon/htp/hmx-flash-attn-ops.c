@@ -27,14 +27,7 @@
 #include "hvx-copy.h"
 #include "hvx-reduce.h"
 #include "hvx-utils.h"
-#if __HVX_ARCH__ >= 79
 #include "fa-softmax-tile.h"
-#else  // v75 and older: no tile-order softmax, so no attention variants and no whole-layer op (wm-linear.h, bit 512)
-#ifdef HMX_FA_USE_EXP2_HF
-#error "GGML_HEXAGON_FA_EXP2_HF needs HVX v79 or later"
-#endif
-#define FA_INLINE static inline __attribute__((always_inline))
-#endif
 
 // experiment 2026-12-11: softmax variants (op_params[8]) and phase timers read out through the profile record (main.c)
 #ifndef FA_VARIANT_DEFAULT

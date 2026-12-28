@@ -1,4 +1,5 @@
-// Cheaper softmax for the fused attention kernel (experiment, 2026-12-11).  Needs HVX v79 or later (IEEE fp16 / f32 adds).
+// Cheaper softmax for the fused attention kernel (experiment, 2026-12-11).  HVX v79 or later: IEEE fp16 / f32 adds;
+// v75 and older: the same sums through qfloat (FA_HF_* / FA_SF_ADD below).
 // Only Q6 intrinsics, so the same code runs in the kernel and in the simulator self-check (sim/softmax_check.c).
 //
 // Two rules learned from the self-check with the v79+ compilers (tools 19 and 21):
@@ -11,11 +12,25 @@
 #include <hexagon_protos.h>
 #include <stddef.h>
 
-#if __HVX_ARCH__ < 79
-#error "fa-softmax-tile.h needs HVX v79 or later"
-#endif
-
 #define FA_INLINE static inline __attribute__((always_inline))
+
+// IEEE fp16 / f32 adds are instructions of HVX v79 and later.  v75 and older go through qfloat and convert back to
+// IEEE at once, so nothing in qf format is kept there either.
+#if __HVX_ARCH__ >= 79
+#define FA_HF_ADD(a, b)      Q6_Vhf_vadd_VhfVhf(a, b)
+#define FA_HF_SUB(a, b)      Q6_Vhf_vsub_VhfVhf(a, b)
+#define FA_SF_ADD(a, b)      Q6_Vsf_vadd_VsfVsf(a, b)
+#define FA_HF_WIDEN(p, one)  Q6_Wsf_vmpy_VhfVhf(p, one)
+#else
+#define FA_HF_ADD(a, b)      Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a, b))
+#define FA_HF_SUB(a, b)      Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(a, b))
+#define FA_SF_ADD(a, b)      Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b))
+#define FA_HF_WIDEN(p, one)  fa_hf_widen_qf(p, one)
+FA_INLINE HVX_VectorPair fa_hf_widen_qf(HVX_Vector p, HVX_Vector one) {
+    const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(p, one);
+    return Q6_W_vcombine_VV(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(w)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(w)));
+}
+#endif
 
 // 2^x for x <= 0, x in qf16.  order 3 or 2: minimax polynomial on [-0.5, 0.5] (fit_exp2.py), fp16 coefficients.
 // The hf -> int16 conversion truncates toward zero, so trunc(x - 0.5) is the nearest integer for x <= 0.
@@ -51,7 +66,7 @@ FA_INLINE HVX_Vector fa_exp2_qf16(HVX_Vector x_qf16, const int order) {
 // 2^(f / 2048) is a fixed-point cubic (fit_exp2_int.py: at most 0.62 mantissa steps off) and the fp16 bits are assembled.
 FA_INLINE HVX_Vector fa_exp2_int(HVX_Vector s, HVX_Vector m) {
     const HVX_Vector zero_v = Q6_V_vzero();
-    HVX_Vector d = Q6_Vhf_vsub_VhfVhf(s, m);
+    HVX_Vector d = FA_HF_SUB(s, m);
     d            = Q6_Vuh_vmin_VuhVuh(d, Q6_Vh_vsplat_R(0xcbff));   // clamp at -15.99; below -15 the result is 0 anyway
     d            = Q6_Vh_vadd_VhVh(d, Q6_Vh_vsplat_R(0x2c00));      // times 2048: add 11 to the exponent field
     HVX_Vector t = Q6_Vh_equals_Vhf(d);                             // truncates toward zero, |t| < 32768
@@ -152,15 +167,15 @@ FA_INLINE void fa_softmax_rowpair_tile(const HVX_Vector * s,
         p[(t + 2) * 16]     = p2;
         p[(t + 3) * 16]     = p3;
         if (mode == 3) {
-            sum16 = Q6_Vhf_vadd_VhfVhf(sum16, Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vadd_VhfVhf(p0, p1), Q6_Vhf_vadd_VhfVhf(p2, p3)));
+            sum16 = FA_HF_ADD(sum16, FA_HF_ADD(FA_HF_ADD(p0, p1), FA_HF_ADD(p2, p3)));
         } else if (mode != 5 && mode != 6) {
             // widening multiply by 1.0: lo = even lanes (row r), hi = odd lanes (row r+1)
-            const HVX_VectorPair w0 = Q6_Wsf_vmpy_VhfVhf(p0, v_one), w1 = Q6_Wsf_vmpy_VhfVhf(p1, v_one);
-            const HVX_VectorPair w2 = Q6_Wsf_vmpy_VhfVhf(p2, v_one), w3 = Q6_Wsf_vmpy_VhfVhf(p3, v_one);
-            sum_e = Q6_Vsf_vadd_VsfVsf(sum_e, Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(w0), Q6_V_lo_W(w1)),
-                                                                Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(w2), Q6_V_lo_W(w3))));
-            sum_o = Q6_Vsf_vadd_VsfVsf(sum_o, Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(w0), Q6_V_hi_W(w1)),
-                                                                Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(w2), Q6_V_hi_W(w3))));
+            const HVX_VectorPair w0 = FA_HF_WIDEN(p0, v_one), w1 = FA_HF_WIDEN(p1, v_one);
+            const HVX_VectorPair w2 = FA_HF_WIDEN(p2, v_one), w3 = FA_HF_WIDEN(p3, v_one);
+            sum_e = FA_SF_ADD(sum_e, FA_SF_ADD(FA_SF_ADD(Q6_V_lo_W(w0), Q6_V_lo_W(w1)),
+                                               FA_SF_ADD(Q6_V_lo_W(w2), Q6_V_lo_W(w3))));
+            sum_o = FA_SF_ADD(sum_o, FA_SF_ADD(FA_SF_ADD(Q6_V_hi_W(w0), Q6_V_hi_W(w1)),
+                                               FA_SF_ADD(Q6_V_hi_W(w2), Q6_V_hi_W(w3))));
         }
     }
     for (; t < n_ct; ++t) {                     // the remaining 1 to 4 tiles; the last one has the tail lanes cleared
@@ -170,11 +185,11 @@ FA_INLINE void fa_softmax_rowpair_tile(const HVX_Vector * s,
         }
         p[t * 16] = pv;
         if (mode == 3) {
-            sum16 = Q6_Vhf_vadd_VhfVhf(sum16, pv);
+            sum16 = FA_HF_ADD(sum16, pv);
         } else if (mode != 5 && mode != 6) {
-            const HVX_VectorPair w = Q6_Wsf_vmpy_VhfVhf(pv, v_one);
-            sum_e                  = Q6_Vsf_vadd_VsfVsf(sum_e, Q6_V_lo_W(w));
-            sum_o                  = Q6_Vsf_vadd_VsfVsf(sum_o, Q6_V_hi_W(w));
+            const HVX_VectorPair w = FA_HF_WIDEN(pv, v_one);
+            sum_e                  = FA_SF_ADD(sum_e, Q6_V_lo_W(w));
+            sum_o                  = FA_SF_ADD(sum_o, Q6_V_hi_W(w));
         }
     }
 
@@ -186,13 +201,13 @@ FA_INLINE void fa_softmax_rowpair_tile(const HVX_Vector * s,
     }
     if (mode == 3) {
         for (int sh = 64; sh >= 4; sh >>= 1) {
-            sum16 = Q6_Vhf_vadd_VhfVhf(sum16, Q6_V_vror_VR(sum16, sh));
+            sum16 = FA_HF_ADD(sum16, Q6_V_vror_VR(sum16, sh));
         }
         *sum_out = sum16;
     } else {
         for (int sh = 64; sh >= 4; sh >>= 1) {
-            sum_e = Q6_Vsf_vadd_VsfVsf(sum_e, Q6_V_vror_VR(sum_e, sh));
-            sum_o = Q6_Vsf_vadd_VsfVsf(sum_o, Q6_V_vror_VR(sum_o, sh));
+            sum_e = FA_SF_ADD(sum_e, Q6_V_vror_VR(sum_e, sh));
+            sum_o = FA_SF_ADD(sum_o, Q6_V_vror_VR(sum_o, sh));
         }
         // f32 -> fp16, even lanes from sum_e: same idiom as hvx_vec_f32_to_f16_shuff in hvx-base.h
 #if __HVX_ARCH__ >= 81
@@ -290,15 +305,15 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
             pt[j + 3]           = p3;
             if (mode == 4 && grp == 4) {
                 // widening multiply by 1.0: lo = even lanes (even row), hi = odd lanes
-                const HVX_VectorPair w0 = Q6_Wsf_vmpy_VhfVhf(p0, v_one), w1 = Q6_Wsf_vmpy_VhfVhf(p1, v_one);
-                const HVX_VectorPair w2 = Q6_Wsf_vmpy_VhfVhf(p2, v_one), w3 = Q6_Wsf_vmpy_VhfVhf(p3, v_one);
-                se[0] = Q6_Vsf_vadd_VsfVsf(se[0], Q6_V_lo_W(w0)), so[0] = Q6_Vsf_vadd_VsfVsf(so[0], Q6_V_hi_W(w0));
-                se[1] = Q6_Vsf_vadd_VsfVsf(se[1], Q6_V_lo_W(w1)), so[1] = Q6_Vsf_vadd_VsfVsf(so[1], Q6_V_hi_W(w1));
-                se[2] = Q6_Vsf_vadd_VsfVsf(se[2], Q6_V_lo_W(w2)), so[2] = Q6_Vsf_vadd_VsfVsf(so[2], Q6_V_hi_W(w2));
-                se[3] = Q6_Vsf_vadd_VsfVsf(se[3], Q6_V_lo_W(w3)), so[3] = Q6_Vsf_vadd_VsfVsf(so[3], Q6_V_hi_W(w3));
+                const HVX_VectorPair w0 = FA_HF_WIDEN(p0, v_one), w1 = FA_HF_WIDEN(p1, v_one);
+                const HVX_VectorPair w2 = FA_HF_WIDEN(p2, v_one), w3 = FA_HF_WIDEN(p3, v_one);
+                se[0] = FA_SF_ADD(se[0], Q6_V_lo_W(w0)), so[0] = FA_SF_ADD(so[0], Q6_V_hi_W(w0));
+                se[1] = FA_SF_ADD(se[1], Q6_V_lo_W(w1)), so[1] = FA_SF_ADD(so[1], Q6_V_hi_W(w1));
+                se[2] = FA_SF_ADD(se[2], Q6_V_lo_W(w2)), so[2] = FA_SF_ADD(so[2], Q6_V_hi_W(w2));
+                se[3] = FA_SF_ADD(se[3], Q6_V_lo_W(w3)), so[3] = FA_SF_ADD(so[3], Q6_V_hi_W(w3));
             } else if (mode == 7 && grp == 4) {
-                sh[0] = Q6_Vhf_vadd_VhfVhf(sh[0], p0), sh[1] = Q6_Vhf_vadd_VhfVhf(sh[1], p1);
-                sh[2] = Q6_Vhf_vadd_VhfVhf(sh[2], p2), sh[3] = Q6_Vhf_vadd_VhfVhf(sh[3], p3);
+                sh[0] = FA_HF_ADD(sh[0], p0), sh[1] = FA_HF_ADD(sh[1], p1);
+                sh[2] = FA_HF_ADD(sh[2], p2), sh[3] = FA_HF_ADD(sh[3], p3);
             }
         }
     }
@@ -308,18 +323,18 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
         const HVX_Vector pv = Q6_V_vmux_QVV(q_tail, fa_exp2_int(sl[j], mx[j]), v_zero);
         pl[j]               = pv;
         if (mode == 7 && grp == 4) {
-            HVX_Vector t = Q6_Vhf_vadd_VhfVhf(sh[j], pv);
+            HVX_Vector t = FA_HF_ADD(sh[j], pv);
             for (int r = 64; r >= 4; r >>= 1) {  // steps of two lanes: even lanes end with the even row's total, odd with the odd row's
-                t = Q6_Vhf_vadd_VhfVhf(t, Q6_V_vror_VR(t, r));
+                t = FA_HF_ADD(t, Q6_V_vror_VR(t, r));
             }
             sum_out[j] = t;
         }
         if (mode == 4 && grp == 4) {
-            const HVX_VectorPair w = Q6_Wsf_vmpy_VhfVhf(pv, v_one);
-            HVX_Vector           e = Q6_Vsf_vadd_VsfVsf(se[j], Q6_V_lo_W(w)), o = Q6_Vsf_vadd_VsfVsf(so[j], Q6_V_hi_W(w));
+            const HVX_VectorPair w = FA_HF_WIDEN(pv, v_one);
+            HVX_Vector           e = FA_SF_ADD(se[j], Q6_V_lo_W(w)), o = FA_SF_ADD(so[j], Q6_V_hi_W(w));
             for (int sh = 64; sh >= 4; sh >>= 1) {  // every lane ends up with the row's total
-                e = Q6_Vsf_vadd_VsfVsf(e, Q6_V_vror_VR(e, sh));
-                o = Q6_Vsf_vadd_VsfVsf(o, Q6_V_vror_VR(o, sh));
+                e = FA_SF_ADD(e, Q6_V_vror_VR(e, sh));
+                o = FA_SF_ADD(o, Q6_V_vror_VR(o, sh));
             }
 #if __HVX_ARCH__ >= 81
             sum_out[j] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_equals_Vsf(o), Q6_Vqf32_equals_Vsf(e)));

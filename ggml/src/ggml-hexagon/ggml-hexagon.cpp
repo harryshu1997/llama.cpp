@@ -62,6 +62,7 @@ static int    opt_verbose = 0;
 static int    opt_profile = 0; // profiling mode (0-disabled, 1-basic, 2-pmu)
 static int    opt_hostbuf = 1; // hostbuf ON by default
 static int    opt_fa_skip_masked = 0;
+static int    opt_fa_v75 = 0; // fused attention on v75: off unless GGML_HEXAGON_FA_V75=1
 
 static int    opt_mm_select = 3; // 3 = HMX -> Tiled -> Flat -> CPU, 2 = Tiled -> Flat -> CPU, 1 = Flat -> CPU
 
@@ -2210,8 +2211,8 @@ static bool ggml_hexagon_supported_flash_attn_ext(const struct ggml_hexagon_sess
     }
 
     // Fused attention on v75 fails CPU-reference correctness. Use the explicit
-    // NPU attention graph on that architecture.
-    if (opt_arch == 75) {
+    // NPU attention graph on that architecture (GGML_HEXAGON_FA_V75=1 lifts this).
+    if (opt_arch == 75 && !opt_fa_v75) {
         return false;
     }
 
@@ -4488,6 +4489,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_mbuf     = getenv("GGML_HEXAGON_MBUF");
     const char * str_optrace  = getenv("GGML_HEXAGON_OPTRACE");
     const char * str_fa_skip_masked = getenv("GGML_HEXAGON_FA_SKIP_MASKED");
+    const char * str_fa_v75   = getenv("GGML_HEXAGON_FA_V75");
 
     // Init Arch first since it affects other defaults
     if (!str_arch) {
@@ -4529,6 +4531,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_mbuf      = str_mbuf     ? strtoul(str_mbuf, NULL, 0) * MiB       : opt_mbuf;
     opt_vmem      = str_vmem     ? strtoul(str_vmem, NULL, 0) * MiB       : opt_vmem;
     opt_fa_skip_masked = str_fa_skip_masked ? atoi(str_fa_skip_masked)    : opt_fa_skip_masked;
+    opt_fa_v75    = str_fa_v75   ? atoi(str_fa_v75)                       : opt_fa_v75;
 
     if (opt_ndev > GGML_HEXAGON_MAX_SESSIONS) {
         opt_ndev = GGML_HEXAGON_MAX_SESSIONS;
