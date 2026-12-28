@@ -735,6 +735,7 @@ static int wm_mlp(struct htp_ops_context * octx) {
         }
         seq1[g1 % 2] = WM_W1(0, 0, g1 % 2);
         for (uint32_t s = 0; s < ks; ++s) {
+            bool pre2 = false;
             // hidden block of slab s
             for (uint32_t j = 0; j < cu; ++j, ++g1, ++gj) {
                 WM_LAP(5);
@@ -751,12 +752,19 @@ static int wm_mlp(struct htp_ops_context * octx) {
                 if (j + 1 < cu) {
                     seq1[(g1 + 1) % 2] = WM_W1(s, j + 1, (g1 + 1) % 2);
                 }
+                if (j + 2 >= cu && !pre2) {
+                    // W1's last chunk of this slab is on its way: W2's first two follow at once (their buffers are idle
+                    // since the slab before), so the engine does not wait for the last W1 job and the activation pass
+                    seq2[g2 % 2] = WM_W2(s, 0, g2 % 2);
+                    if (cd > 1) {
+                        seq2[(g2 + 1) % 2] = WM_W2(s, 1, (g2 + 1) % 2);
+                    }
+                    pre2 = true;
+                }
             }
             WM_LAP(5);
             hmx_queue_pop(ctx->hmx_queue);
             WM_LAP(3);
-            seq2[g2 % 2] = WM_W2(s, 0, g2 % 2);  // on its way while the vector threads square the hidden block
-            WM_LAP(5);
             // runs of one tile: all threads take part (runs of a row tile: 4 threads for Waypoint's 4 row tiles)
             wm_vec_pass(ctx, h16, h16, (size_t) n_rt * hs_tiles, 16, 16, 16, act, n_threads);
             WM_LAP(6);
@@ -774,7 +782,9 @@ static int wm_mlp(struct htp_ops_context * octx) {
                     WM_LAP(3);
                 }
                 if (i + 1 < cd) {
-                    seq2[(g2 + 1) % 2] = WM_W2(s, i + 1, (g2 + 1) % 2);
+                    if (i > 0) {  // chunk 1 was fetched with chunk 0
+                        seq2[(g2 + 1) % 2] = WM_W2(s, i + 1, (g2 + 1) % 2);
+                    }
                 } else if (s + 1 < ks) {
                     seq1[g1 % 2] = WM_W1(s + 1, 0, g1 % 2);  // W1's buffers are idle during this phase
                 }
