@@ -509,6 +509,14 @@ ops (2.0 of 10.8 ms):
 Not kept, measured: a second queue on the main thread (hangs, see above); look-ahead of o / xo's input (-1.6 % of
 the op, -0.7 % of the layer, inside the spread).
 
+Step 16 (`fa-look.h`, pipelined path): a group's result was stored before the next group's first output update,
+because that update wrote the same tiles, and the main thread waited for the store. With a third O buffer (taken
+only from fast memory that is left over, so the block sizes do not change) the update writes the spare and the store
+is waited for with the next block's fetches. Same bits (all four step files against L48). Cold, 3 runs each:
+Matrix-Game self-attention 4.120 - 4.129 -> 3.979 - 3.990 ms (-3.3 %), cross-attention 0.925 - 0.948 -> 0.905 - 0.928 ms,
+layer 16.28 -> 15.91 ms (median; the attention's share is 0.16 ms, the rest is run-to-run spread). Waypoint
+unchanged (layer 1.604 / 1.620 ms, 24 layers 41.73 / 41.75 ms: its stores are 32 KB per group).
+
 ## A slice of the feed-forward on the GPU next to the NPU (`gpu/clmega.c`): no net gain
 
 Idea: the bus idles during the attention; the GPU copies part of the feed-forward weights into its on-chip memory

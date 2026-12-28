@@ -454,6 +454,12 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     if ((size_t) (vtcm_cur - ctx->vtcm_base) > ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
+    // pipelined path: with a third O buffer a group's result is stored while the next group computes. Taken only from
+    // fast memory that is left over, so the block sizes stay what they were.
+    __fp16 * o_spare = NULL;
+    if (pipe && hex_align_up((size_t) (vtcm_cur - ctx->vtcm_base), 4096) + o_tile_bytes <= ctx->vtcm_size) {
+        o_spare = (__fp16 *) (ctx->vtcm_base + hex_align_up((size_t) (vtcm_cur - ctx->vtcm_base), 4096));
+    }
 
     hmx_init_column_scales(factx.vtcm_hmx_scales_id, Q6_V_vsplat_R(0x3c00));  // 1.0
     hmx_init_column_scales(factx.vtcm_hmx_scales_qk, hvx_vec_splat_f16(factx.scale));
@@ -551,6 +557,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
         PG_PUSH_QK(0, 0, 0);
         PG_PUSH_QK(0, 1, 1);
         FA_LAP(2);
+        uint32_t n_store = 0;  // stores of the group before that are still in flight (o_spare)
         for (uint32_t g = 0; g < n_g; ++g) {
             const uint32_t u = g / n_blk, b = g % n_blk, kv_head = PG_HEAD(u), q_start = PG_Q0(u);
             const uint32_t kv_rows = PG_ROWS(b);
@@ -576,7 +583,8 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
             }
             FA_LAP(4);
             // fetched while softmax(g) runs: K(g + 2) (QK(g) is done), V(g) (OU(g - 2) is done), Q of the next group
-            uint32_t n_fetch = DV / 32;
+            uint32_t n_fetch = DV / 32 + n_store;  // the stores were queued first: they are waited for with this block's fetches
+            n_store = 0;
             if (has2) {
                 PG_K_FETCH(u2, b2, g + 2);
                 ++n_fetch;
@@ -637,16 +645,20 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                                                     o_done + h * rt_p * DV * HMX_FP16_TILE_N_ROWS),
                                        o_ct * HMX_FP16_TILE_SIZE, (DV / 32) * HMX_FP16_TILE_SIZE, (DV / 32) * HMX_FP16_TILE_SIZE, rt_p);
                     }
-                    for (uint32_t h = 0; h < G; ++h) {
-                        dma_queue_pop(dma);  // stored before OU(g) below writes these tiles
+                    if (o_spare) {
+                        n_store = G;  // OU(g) writes the spare; these tiles are next written after block g + 1's fetches
+                    } else {
+                        for (uint32_t h = 0; h < G; ++h) {
+                            dma_queue_pop(dma);  // stored before OU(g) below writes these tiles
+                        }
                     }
                 }
                 FA_LAP(6);
             }
             fa_look_ou_job_t * ou = &ou_job[g & 1];
             ou->first            = b == 0;  // O of this group starts at 0: nothing to zero, nothing to rescale
-            ou->o_prev           = o_tiles[g & 1];
-            ou->o_curr           = o_tiles[(g + 1) & 1];
+            ou->o_prev           = o_spare && b == 1 ? o_spare : o_tiles[g & 1];
+            ou->o_curr           = o_spare && b == 0 ? o_spare : o_tiles[(g + 1) & 1];
             ou->p_tiles          = sp_tiles[g & 1];
             ou->v_tiles          = factx.vtcm_v_tiles[g & 1];
             ou->d_tiles          = d_tiles[g & 1];
