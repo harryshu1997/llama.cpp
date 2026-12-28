@@ -34,3 +34,22 @@ Numbers of one series (3 runs each, interleaved, every run from a matrix unit at
 Tools: `med.py RAW` tabulates a replay log (cold passes only, first clock cut); `gelu_fit.py` fits and checks the
 activation polynomials; `gen_steps.py` builds step lines; `WM_CHECK=3 ./wm_layer steps/check_act.txt 5 ""` checks the fused activation on the phone, `WM_CHECK=4` with
 `steps/check_res.txt` the residual, `WM_CHECK=5` with `steps/check_mlp_*.txt` the fused two-layer kernel.
+
+## NPU + GPU row split of the FFN segment (`gpu/split.cpp`, Matrix-Game, 2,640 rows)
+
+x and y are one shared buffer each; the NPU takes the first rows (norm, up + GELU, down + residual in one call), the
+GPU the rest (OpenCL chain queued at once: norm, tiled fp16 matmul, GELU, tiled fp16 matmul, residual). Cold rounds:
+
+| GPU rows | NPU alone, all rows | NPU, its rows alone | GPU, its rows alone | both: NPU part | both: total |
+|---|---|---|---|---|---|
+| 144 (5.5 %) | 7.85 - 8.04 ms | 7.47 - 7.62 | 4.83 | 7.83 (+3 to +5 %) | 7.83 ms (-0.2 to -2.6 %) |
+| 240 (9.1 %) | 7.92 | 7.40 | 5.81 | 7.74 (+4.5 %) | 7.90 (-0.3 %) |
+| 336 (12.7 %) | 7.88 | 7.15 | 7.33 | 7.59 (+6.1 %) | 9.81 (+24.5 %) |
+| 432 (16.4 %) | 7.94 | 7.07 | 10.14 | 7.51 (+6.2 %) | 12.91 (+62.6 %) |
+
+No gain: the GPU needs 18 microseconds per row (plus 2 ms fixed) against 3 for the NPU, and both slow down when they
+run together (GPU +34 %, NPU +3 to +6 %). GPU rows are less exact: 1.2e-4 of the signal (fp16 sums over 8,960
+terms) against 2.0e-7 on the NPU rows; f32 partial sums do not fit the GPU's registers (the kernel falls off a cliff:
+over 200 ms). GPU kernel notes: 12 rows x 8 outputs per work item is the limit (12 x 32: 1,000x slower); any
+arithmetic after the matmul loop in the same kernel (tanh GELU, polynomial GELU, buffer stores) makes the loop 3.5x
+slower, so GELU and the residual are kernels of their own. Run: `split G [SECONDS]`, tabulate with `gpu/split_med.py`.
