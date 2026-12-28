@@ -317,3 +317,28 @@ while the vector threads wait (Waypoint: 139 of 372 us; Matrix-Game self: about 
 Tried and dropped: scalar stores of the maxima / sums (about 80 cycles each: Matrix-Game 18 % slower); row sums on the
 matrix unit (variant 33, the values of variant 20): softmax phase -0.14 ms, matrix unit +0.45 ms, total +1 % (Waypoint
 +3.7 %); 7 or 6 vector threads (the NPU has 8 hardware threads and the matrix-unit thread needs one): +4.7 / +12.6 %.
+
+## Step 9: one matrix-unit pipeline across heads and query blocks (variant 37)
+
+The tile-order kernel started every group (head x query block) with the matrix unit alone (first scores) and ended it
+the same way (last output update, normalisation) while the vector threads waited. Variant 37 (`fa-look.h`, now the
+default of the whole-layer op; `steps/*_fuse9.txt`) runs all groups as one sequence: the scores of the next group are
+computed during this group's last softmax, this group's last update and normalisation during the next group's first
+softmax. Same jobs, same inputs; it needs a second Q buffer (taken from two buffers the tile-order path never used)
+and a third rescale buffer. Same bits as variant 34 (`check_sm_*.txt`: 0 of 262,144 / 4,079,616 values differ;
+two-pass masked check as before; whole layer and two-pass layer against the four ops: 0 differ). Cold, median of 3:
+
+| | variant 34 | variant 37 |
+|---|---|---|
+| Waypoint attention | 373 us | 269 us (-27.9 %; variant 26: 553 us, -51 %) |
+| Matrix-Game self / cross attention | 5,042 / 1,199 us | 4,393 / 1,070 us (-12.9 % / -10.8 %) |
+| Waypoint layer, one op | 2.000 ms | 1.906 ms (-4.7 %; variant 26: 2.193 ms, -13.1 %) |
+| Waypoint two passes, one op | 2.610 ms | 2.357 ms (-9.7 %) |
+| Matrix-Game layer | 19.01 ms | 18.32 ms (-3.7 %; variant 26: 19.67 ms, -6.9 %) |
+| 24 Waypoint layers (variant 26: 55.74 ms; phone up 2 h 21 min) | 51.62 ms | 49.01 ms (-5.1 %; variant 26: -12.1 %) |
+
+Waypoint attention now: softmax 159 of 269 us (the threads compute all of that time: exponential 43 %, load + store
+31 %, maxima 14 %, sums 11 %), waits for the matrix unit 25, fetch waits 22, finish 38 us. Matrix-Game self: the matrix
+unit is busy 3.73 of 4.39 ms, so it sets the pace there.
+Open: the output tiles of a group are zeroed on the main thread (Matrix-Game: 360 KB per group, part of 0.28 ms
+"finish"); an update job with no previous output would skip that.

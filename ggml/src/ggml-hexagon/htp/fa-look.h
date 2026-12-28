@@ -413,13 +413,17 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     const size_t d_tile_bytes      = hex_align_up(g_br * HMX_FP16_TILE_N_COLS * sizeof(__fp16), 4096);
     const size_t col_vec_bytes     = hex_align_up(g_br * sizeof(__fp16), 256);
 
+    // variant 37: one pipeline across heads and query blocks (below); needs the tile-order sources of one batch entry
+    const bool pipe = octx->op_params[8] == 37 && neq3 == 1;
     uint8_t * vtcm_cur = ctx->vtcm_base;
-    __fp16 *  o_tiles[2], *k_tiles[2], *sp_tiles[2], *d_tiles[2];
-    factx.vtcm_q_tiles = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, q_tile_bytes);
+    __fp16 *  o_tiles[2], *k_tiles[2], *sp_tiles[2], *d_tiles[2], *q_buf[2];
+    factx.vtcm_q_tiles = q_buf[0] = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, q_tile_bytes);
+    // the pipeline holds the Q tiles of two groups; the tile-order path never uses the K / V "as fetched" buffers
+    q_buf[1] = pipe ? (__fp16 *) vtcm_seq_alloc(&vtcm_cur, q_tile_bytes) : NULL;
     for (int i = 0; i < 2; ++i) {
         o_tiles[i]            = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, o_tile_bytes);
-        factx.vtcm_k_fp16[i]  = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, k_dma_bytes);
-        factx.vtcm_v_fp16[i]  = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, v_dma_bytes);
+        factx.vtcm_k_fp16[i]  = pipe ? NULL : (__fp16 *) vtcm_seq_alloc(&vtcm_cur, k_dma_bytes);
+        factx.vtcm_v_fp16[i]  = pipe ? NULL : (__fp16 *) vtcm_seq_alloc(&vtcm_cur, v_dma_bytes);
         k_tiles[i]            = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, k_tile_bytes);
         factx.vtcm_v_tiles[i] = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, v_tile_bytes);
         sp_tiles[i]           = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, s_tile_bytes);
@@ -470,11 +474,226 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     ou_job[0].ones_tile = ou_job[1].ones_tile = ones_tile;
 
     // only inside the attention: polling through the whole layer made the linear stages slower (Waypoint layer +4 %)
-    worker_pool_set_spin(wp, factx.variant == 34 ? 400 : factx.variant == 35 ? 100 : factx.variant == 36 ? 1600 : 0);
+    worker_pool_set_spin(wp, factx.variant == 34 || factx.variant == 37 ? 400 : factx.variant == 35 ? 100 : factx.variant == 36 ? 1600 : 0);
     memset(g_fa_ph, 0, sizeof(g_fa_ph));
     g_look_mx_busy    = 0;
     uint64_t fa_lap_t = hex_get_cycles();
 
+    if (pipe) {
+        // One pipeline over all units (head, query block, key block).  The loop further down starts every group with
+        // the matrix unit alone (first scores) and ends it the same way (last output update, normalisation) while the
+        // vector threads wait.  Here the scores of the next group are computed during this group's last softmax, and
+        // this group's last update and normalisation during the next group's first softmax.  Same jobs with the same
+        // inputs as variant 34.  Buffers go by the parity of the running block number g, Q tiles by that of the group u.
+        // Matrix-unit queue order: QK(0) QK(1) | OU(g) [FIN(u)] QK(g + 2) per block; the pops follow it.
+        const uint8_t * const kt_base = (const uint8_t *) k->data, * const vt_base = (const uint8_t *) v->data;
+        const size_t          kt_ct = k->ne[0] / 32, vt_ct = v->ne[0] / 32;
+        const size_t          q_ct = q->nb[1] / (32 * sizeof(__fp16)), o_ct = dst->nb[1] / (32 * sizeof(__fp16));
+        const uint32_t        n_qb = (uint32_t) hmx_ceil_div(neq1, Br), n_g = n_kv_heads * n_qb * n_blk;
+        __fp16 * const        d_fin = l_tiles;  // not used otherwise in this variant; only its diagonal is written
+        hvx_splat_u8_a(d_fin, 0, d_tile_bytes);
+#define PG_HEAD(u) ((u) / n_qb)
+#define PG_Q0(u)   (((u) % n_qb) * (uint32_t) Br)
+#define PG_QRT(u)  hmx_ceil_div(hex_smin(Br, neq1 - PG_Q0(u)), HMX_FP16_TILE_N_ROWS)
+#define PG_ROWS(b) hex_smin(Bc, nek1 - (b) * Bc)
+#define PG_Q_FETCH(u)                                                                                                             \
+    do {                                                                                                                          \
+        const size_t rt_ = PG_QRT(u);                                                                                             \
+        if (G * rt_ * HMX_FP16_TILE_N_ROWS < g_br) {                                                                              \
+            hvx_splat_u8_a(q_buf[(u) & 1], 0, q_tile_bytes);                                                                      \
+        }                                                                                                                         \
+        for (uint32_t h_ = 0; h_ < G; ++h_) {                                                                                     \
+            dma_queue_push(dma,                                                                                                   \
+                           dma_make_ptr(q_buf[(u) & 1] + h_ * rt_ * DK * HMX_FP16_TILE_N_ROWS,                                    \
+                                        (const uint8_t *) q->data +                                                               \
+                                            ((size_t) (PG_Q0(u) / 32) * q_ct + (PG_HEAD(u) * G + h_) * (DK / 32)) * HMX_FP16_TILE_SIZE), \
+                           (DK / 32) * HMX_FP16_TILE_SIZE, q_ct * HMX_FP16_TILE_SIZE, (DK / 32) * HMX_FP16_TILE_SIZE, rt_);       \
+        }                                                                                                                         \
+    } while (0)
+#define PG_K_FETCH(u, b, g)                                                                                                       \
+    dma_queue_push(dma,                                                                                                           \
+                   dma_make_ptr(k_tiles[(g) & 1],                                                                                 \
+                                kt_base + ((size_t) (b) * (Bc / 32) * kt_ct + PG_HEAD(u) * (DK / 32)) * HMX_FP16_TILE_SIZE),      \
+                   (DK / 32) * HMX_FP16_TILE_SIZE, kt_ct * HMX_FP16_TILE_SIZE, (DK / 32) * HMX_FP16_TILE_SIZE, hmx_ceil_div(PG_ROWS(b), 32))
+#define PG_PUSH_QK(u, b, g)                                                                  \
+    do {                                                                                     \
+        hmx_fa_qk_job_t * j_ = &qk_job[(g) & 1];                                             \
+        j_->q_tiles          = q_buf[(u) & 1];                                               \
+        j_->k_tiles          = k_tiles[(g) & 1];                                             \
+        j_->s_tiles          = sp_tiles[(g) & 1];                                            \
+        j_->n_row_tiles      = G * PG_QRT(u);                                                \
+        j_->n_col_tiles      = hmx_ceil_div(PG_ROWS(b), HMX_FP16_TILE_N_COLS);               \
+        j_->n_dot_tiles      = DK / 32;                                                      \
+        j_->n_tiles_per_bc   = n_tiles_per_bc;                                               \
+        j_->hmx_scales       = factx.vtcm_hmx_scales_qk;                                     \
+        hmx_queue_push(hq, hmx_queue_make_desc(fa_look_qk_worker, j_));                      \
+    } while (0)
+
+        PG_Q_FETCH(0);
+        for (uint32_t h = 0; h < G; ++h) {
+            dma_queue_pop(dma);
+        }
+        FA_LAP(0);
+        PG_K_FETCH(0, 0, 0);
+        PG_K_FETCH(0, 1, 1);
+        dma_queue_pop(dma);
+        dma_queue_pop(dma);
+        PG_PUSH_QK(0, 0, 0);
+        PG_PUSH_QK(0, 1, 1);
+        FA_LAP(2);
+        for (uint32_t g = 0; g < n_g; ++g) {
+            const uint32_t u = g / n_blk, b = g % n_blk, kv_head = PG_HEAD(u), q_start = PG_Q0(u);
+            const uint32_t kv_rows = PG_ROWS(b);
+            const size_t   q_rt = PG_QRT(u), n_rows_g = G * q_rt * HMX_FP16_TILE_N_ROWS, n_row_tiles = G * q_rt;
+            const bool     has2 = g + 2 < n_g;
+            const uint32_t u2 = (g + 2) / n_blk, b2 = (g + 2) % n_blk;
+
+            if (b == 0) {  // a new group: its running maximum and sum (the normalisation of the group before has its 1 / l)
+                hvx_splat_u8_a(factx.vtcm_l_vec, 0, col_vec_bytes);
+                hvx_splat_u16_a(factx.vtcm_m_vec, 0xfbff, col_vec_bytes / 2);
+            }
+            hmx_queue_pop(hq);  // QK(g)
+            if (mask_h) {  // hidden keys of each query group inside this key block, whole score tiles
+                for (uint32_t rt = 0; rt < G * q_rt; ++rt) {
+                    const bool   second = q_start / 32 + rt % q_rt >= neq1 / 64;
+                    const size_t lo = hex_smax(second ? 0 : nek1 - mask_h, (size_t) b * Bc);
+                    const size_t hi = hex_smin(second ? mask_h : nek1, (size_t) b * Bc + kv_rows);
+                    if (lo < hi) {
+                        hvx_splat_u16_a(sp_tiles[g & 1] + (rt * n_tiles_per_bc + (lo - (size_t) b * Bc) / 32) * HMX_FP16_TILE_N_ELMS, 0xfbff,
+                                        (uint32_t) ((hi - lo) / 32 * HMX_FP16_TILE_N_ELMS));
+                    }
+                }
+            }
+            FA_LAP(4);
+            // fetched while softmax(g) runs: K(g + 2) (QK(g) is done), V(g) (OU(g - 2) is done), Q of the next group
+            uint32_t n_fetch = DV / 32;
+            if (has2) {
+                PG_K_FETCH(u2, b2, g + 2);
+                ++n_fetch;
+            }
+            for (uint32_t c_ = 0; c_ < DV / 32; ++c_) {
+                dma_queue_push(dma,
+                               dma_make_ptr(factx.vtcm_v_tiles[g & 1] + c_ * n_tiles_per_bc * HMX_FP16_TILE_N_ELMS,
+                                            vt_base + ((size_t) b * (Bc / 32) * vt_ct + kv_head * (DV / 32) + c_) * HMX_FP16_TILE_SIZE),
+                               HMX_FP16_TILE_SIZE, vt_ct * HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, hmx_ceil_div(kv_rows, 32));
+            }
+            if (has2 && b2 == 0) {
+                PG_Q_FETCH(u2);
+                n_fetch += G;
+            }
+            FA_LAP(3);
+
+            factx.vtcm_s_tiles = sp_tiles[g & 1];
+            factx.vtcm_p_tiles = sp_tiles[g & 1];
+            factx.vtcm_d_tiles = d_tiles[g & 1];
+            factx.vtcm_k_tiles = k_tiles[g & 1];
+            fa_softmax_args_t sargs;
+            memset(&sargs, 0, sizeof(sargs));
+            sargs.factx            = &factx;
+            sargs.kv_rows          = kv_rows;
+            sargs.n_rows_g         = n_rows_g;
+            sargs.n_col_tiles      = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
+            sargs.n_tiles_per_bc   = n_tiles_per_bc;
+            sargs.n_row_tiles      = n_row_tiles;
+            sargs.n_row_tiles_g_br = n_row_tiles_g_br;
+            sargs.Bc               = Bc;
+            sargs.G                = G;
+            sargs.kv_head          = kv_head;
+            sargs.kv_start         = b * Bc;
+            sargs.q_start          = q_start;
+            fa_look_fused_args_t fargs = { &sargs, NULL, NULL, (unsigned int) hex_smax(1, hex_smin(n_threads, n_rows_g / 8)) };
+            worker_pool_run_func(wp, fa_look_fused_thread, &fargs, n_threads);
+            fa_ml_update_and_build_d(&factx, n_rows_g, n_row_tiles, 0);
+            FA_LAP(5);
+            for (uint32_t c_ = 0; c_ < n_fetch; ++c_) {
+                dma_queue_pop(dma);
+            }
+            FA_LAP(3);
+
+            if (b == 0) {
+                if (u > 0) {
+                    // the group before: its last update and its normalisation ran during this softmax
+                    const __fp16 * const o_done = o_tiles[(g - 1) & 1];
+                    const size_t         rt_p   = PG_QRT(u - 1);
+                    hmx_queue_pop(hq);  // OU(g - 1)
+                    hmx_queue_pop(hq);  // FIN(u - 1)
+                    FA_LAP(4);
+                    for (uint32_t h = 0; h < G; ++h) {
+                        dma_queue_push(dma,
+                                       dma_make_ptr((uint8_t *) dst->data +
+                                                        ((size_t) (PG_Q0(u - 1) / 32) * o_ct + (PG_HEAD(u - 1) * G + h) * (DV / 32)) * HMX_FP16_TILE_SIZE,
+                                                    o_done + h * rt_p * DV * HMX_FP16_TILE_N_ROWS),
+                                       o_ct * HMX_FP16_TILE_SIZE, (DV / 32) * HMX_FP16_TILE_SIZE, (DV / 32) * HMX_FP16_TILE_SIZE, rt_p);
+                    }
+                    for (uint32_t h = 0; h < G; ++h) {
+                        dma_queue_pop(dma);  // stored before OU(g) below writes these tiles
+                    }
+                }
+                hvx_splat_u8_a(o_tiles[g & 1], 0, o_tile_bytes);  // O of this group starts at 0
+                FA_LAP(6);
+            }
+            fa_look_ou_job_t * ou = &ou_job[g & 1];
+            ou->o_prev           = o_tiles[g & 1];
+            ou->o_curr           = o_tiles[(g + 1) & 1];
+            ou->p_tiles          = sp_tiles[g & 1];
+            ou->v_tiles          = factx.vtcm_v_tiles[g & 1];
+            ou->d_tiles          = d_tiles[g & 1];
+            ou->hmx_scales       = factx.vtcm_hmx_scales_id;
+            ou->n_row_tiles      = n_row_tiles;
+            ou->n_col_tiles      = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
+            ou->n_row_tiles_g_br = n_row_tiles_g_br;
+            ou->n_tiles_per_bc   = n_tiles_per_bc;
+            ou->DV_tiles         = DV / 32;
+            hmx_queue_push(hq, hmx_queue_make_desc(fa_look_ou_worker, ou));
+            if (b == n_blk - 1) {
+                // O = diag(1/l) @ O of this group, queued behind its last update: o_tiles[(g + 1) & 1] -> o_tiles[g & 1]
+                factx.vtcm_d_tiles = d_fin;
+                fa_build_d_diag_inv_l(&factx, n_row_tiles, 0);
+                on_job.o_prev           = o_tiles[(g + 1) & 1];
+                on_job.o_curr           = o_tiles[g & 1];
+                on_job.d_tiles          = d_fin;
+                on_job.hmx_scales       = factx.vtcm_hmx_scales_id;
+                on_job.n_row_tiles      = n_row_tiles;
+                on_job.n_row_tiles_g_br = n_row_tiles_g_br;
+                on_job.DV_tiles         = DV / 32;
+                hmx_queue_push(hq, hmx_queue_make_desc(fa_look_on_worker, &on_job));
+                FA_LAP(6);
+            }
+            if (has2) {
+                PG_PUSH_QK(u2, b2, g + 2);  // S buffer g & 1: queued behind OU(g), which reads it as P
+            }
+            if (b > 0) {
+                hmx_queue_pop(hq);  // OU(g - 1)
+            }
+            FA_LAP(4);
+        }
+        {
+            const uint32_t       u_l = n_g / n_blk - 1;
+            const __fp16 * const o_done = o_tiles[(n_g - 1) & 1];
+            const size_t         rt_p   = PG_QRT(u_l);
+            hmx_queue_pop(hq);  // OU(last)
+            hmx_queue_pop(hq);  // FIN(last group)
+            FA_LAP(4);
+            for (uint32_t h = 0; h < G; ++h) {
+                dma_queue_push(dma,
+                               dma_make_ptr((uint8_t *) dst->data +
+                                                ((size_t) (PG_Q0(u_l) / 32) * o_ct + (PG_HEAD(u_l) * G + h) * (DV / 32)) * HMX_FP16_TILE_SIZE,
+                                            o_done + h * rt_p * DV * HMX_FP16_TILE_N_ROWS),
+                               o_ct * HMX_FP16_TILE_SIZE, (DV / 32) * HMX_FP16_TILE_SIZE, (DV / 32) * HMX_FP16_TILE_SIZE, rt_p);
+            }
+            for (uint32_t h = 0; h < G; ++h) {
+                dma_queue_pop(dma);
+            }
+            FA_LAP(6);
+        }
+#undef PG_HEAD
+#undef PG_Q0
+#undef PG_QRT
+#undef PG_ROWS
+#undef PG_Q_FETCH
+#undef PG_K_FETCH
+#undef PG_PUSH_QK
+    } else
     for (uint32_t ib3 = 0; ib3 < neq3; ++ib3) {
         for (uint32_t kv_head = 0; kv_head < n_kv_heads; ++kv_head) {
             const uint8_t * k_head = (const uint8_t *) k->data + kv_head * k->nb[2] + (ib3 / (neq3 / k->ne[3])) * k->nb[3];
