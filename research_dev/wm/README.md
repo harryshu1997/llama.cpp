@@ -862,3 +862,31 @@ steps, simulated on the server's CPU; the phone's arithmetic = fp16 inputs and o
 A mix with fp32 in some layers was not tried: the error comes a little from every layer. Not covered: more than 3 blocks,
 other pictures, the model's own scale and shift around the norm (the phone's test layer has an RMS norm only), the action
 module's inner add (rounded once after both adds). The attention's own error is not part of the simulation.
+
+## Step 22: convolutions of the decoders (`htp/wm-conv.h`, layout bit 2048; `gpu/vk/conv.comp`, `vkconv.c`)
+
+Work of the decoders in steady state (official code, shapes only): Matrix-Game 2.0 (Wan 2.1 VAE) 11,415 G multiply-adds per
+block of 12 pictures, 85 % of it in three causal 3 x 3 x 3 shapes (384 channels at 88 x 160, 192 at 176 x 320, 96 at
+352 x 640); Waypoint-1.5 (taehv1_5) 23 G per latent frame (4 pictures), 3 x 3 with 64 - 512 inputs.
+
+NPU kernel: nothing is unfolded in memory. A row or picture up or down is another tile address; only the one-pixel shifts
+left and right are written by the vector threads. A ring of 5 picture rows slides down the picture, the weights (0.5 - 2.7 MB)
+stay in fast memory. Same bits as the linear kernel on the unfolded picture in 6 shapes (`WM_CHECK=10`, `check_conv.txt`).
+GPU: matrix extension, a zero border around the picture, a neighbour is another start address; error against double
+3e-3 - 1.4e-2 (fp16 sums). One output picture, each engine alone, cold (`conv_decoders.txt`):
+
+| shape | NPU | GPU | GPU / NPU | backend's own CONV_2D (one of the 3 pictures) |
+|---|---|---|---|---|
+| 384 -> 384, 3 x 3 x 3, 88 x 160 | 4.50 ms (24.9 TFLOP/s) | 21.1 ms (5.3) | 4.7x | 89 ms |
+| 192 -> 192, 3 x 3 x 3, 176 x 320 | 4.37 (25.7) | 18.2 - 21.3 (5.3 - 6.1) | 4.2 - 4.9x | 89 ms |
+| 96 -> 96, 3 x 3 x 3, 352 x 640 | 4.86 (23.1) | 33.9 (3.3); 128 outputs: 27.7 (5.4) | 7.0x | 114 ms |
+| 384 -> 192, 3 x 3, 176 x 320 | 3.04 (24.5) | 12.3 (6.1) | 4.1x | |
+| 128 -> 64, 3 x 3, 64 x 128 | 0.22 | 0.62 | 2.8x | 3.8 ms |
+| 64 -> 64, 3 x 3, 128 x 256 | 0.39 | 0.78 | 2.0x | 6.4 ms |
+| 256 -> 128, 3 x 3, 32 x 64 | 0.14 | 0.72 | 5.3x | |
+
+Order matters on the GPU: output channels first, 8 picture rows per dispatch 18.2 ms; one dispatch or pixels first 45 - 48 ms.
+Convolutions of a whole block (derived, times x counts): Matrix-Game about 0.94 s on the NPU, 4.1 - 5.1 s on the GPU, next to
+1.73 s for the transformer (30 layers x 4 passes). A decoder on the GPU behind the NPU would be the slower stage there. Waypoint:
+about 9 ms per latent frame on the NPU, about 27 ms on the GPU, next to 209 ms for the transformer.
+Missing: bias, norm, SiLU, upsampling, attention, the picture cache, widths that are no multiple of 32 (44 x 80), long runs.

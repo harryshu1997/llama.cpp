@@ -25,6 +25,7 @@
 //       With 2 (not in the fused MLP): the same norm on an fp16 input in tile order
 // 1024  (alone) hand-off with another engine (wm_handoff below)
 //  512  a whole transformer layer as one op (wm_layer below): its params and sources are described there
+// 2048  (alone) a 3 x 3 convolution (wm-conv.h)
 // 4096, 8192  timing probes (g_wm_probe below)
 // Other params as on the stock path: [6] 1 = squared ReLU on the output, 2 = GELU, 3 = SiLU on the output (2 and 3 with
 // tile-order output only: the vector threads apply it to the output tiles in fast memory while the matrix unit runs
@@ -1272,6 +1273,8 @@ static int wm_handoff(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
+#include "wm-conv.h"  // layout bit 2048
+
 static int wm_op(struct htp_ops_context * octx) {
     const int lay = octx->op_params[8];
     if (lay == 1024) {
@@ -1279,6 +1282,9 @@ static int wm_op(struct htp_ops_context * octx) {
     }
     g_wm_probe    = (lay >> 12) & 3;
     g_wm_ph[7]    = 1;
+    if (lay == 2048) {
+        return wm_conv(octx) == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
+    }
     const int ret = (lay & 512) ? wm_layer(octx) : (lay & 8) ? wm_mlp(octx) : wm_linear(octx);
     return ret == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
 }

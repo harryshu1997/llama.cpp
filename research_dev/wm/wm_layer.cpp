@@ -13,7 +13,7 @@
 // WM_BUF_LAYERS=N (with WM_LAYERS): N layers' fp16 tensors share one buffer (default 1: a buffer per layer).
 // WM_ONE=1: all steps as one graph, one submission to the NPU per pass (one STEP line per pass).
 // WM_REST_MS=R WM_BURST=B (with WM_ONE): R ms of idle after every B passes (default 1).
-// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=8: a whole layer as one op against its four ops. WM_CHECK=2: tile-order layouts (op param 8),
+// Env: WM_BACKEND=NAME (default HTP0). WM_CHECK=10: convolution pairs (steps/check_conv.txt). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=8: a whole layer as one op against its four ops. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
 // WM_WFILL=V: every f16 input (the weights of a linear step with f32 input) holds the one value V, not random numbers.
 // WM_WZERO=P: a share P of the f16 inputs, at random places, is 0 (the others keep their random values). WM_XFILL=V: every f32 input = V.
@@ -847,6 +847,45 @@ int main(int argc, char ** argv) {
             bad += !ok;
             printf("CHECK %s vs %s + residual: %zu values, error %.3g of the signal, largest difference %.3g; the residual itself is %.3g of the signal: %s\n",
                    steps[i + 1].name.c_str(), steps[i].name.c_str(), n, err / ref, mx, without / ref, ok ? "OK" : "FAIL");
+        }
+        ggml_backend_free(be);
+        return bad ? 7 : 0;
+    }
+    if (check == 10) {  // pairs: a linear step on the unfolded picture (tile order), then the convolution (layout bit 2048) of that picture, same weights
+        int        bad = 0;
+        const auto at  = [](int64_t r, int64_t c, int64_t n) { return (size_t) (((r / 32) * (n / 32) + c / 32) * 1024 + (r % 32) / 2 * 64 + (c % 32) * 2 + (r & 1)); };
+        for (size_t i = 0; i + 1 < steps.size(); i += 2) {
+            const int32_t *          par = outs[i + 1]->op_params;
+            const int64_t            W = par[1], H = par[2], T = par[3], C = outs[i + 1]->src[1]->ne[0], K = 9 * T * C, N = outs[i]->ne[0];
+            std::vector<ggml_fp16_t> x(ggml_nelements(outs[i + 1]->src[1])), u(ggml_nelements(outs[i]->src[1]), 0), y(ggml_nelements(outs[i])), z(y.size());
+            std::vector<uint8_t>     w(ggml_nbytes(outs[i]->src[0]));
+            ggml_backend_tensor_get(outs[i]->src[0], w.data(), 0, w.size());
+            ggml_backend_tensor_set(outs[i + 1]->src[0], w.data(), 0, w.size());
+            ggml_backend_tensor_get(outs[i + 1]->src[1], x.data(), 0, x.size() * 2);
+            for (int64_t q = 0; q < W * H; q++) {
+                for (int64_t k = 0; k < K; k++) {
+                    const int64_t c = k % C, dx = k / C % 3 - 1, dy = k / C / 3 % 3 - 1, t = k / C / 9, px = q % W + dx, py = q / W + dy;
+                    u[at(q, k, K)] = px < 0 || px >= W || py < 0 || py >= H ? 0 : x[at((t * H + py) * W + px, c, C)];
+                }
+            }
+            ggml_backend_tensor_set(outs[i]->src[1], u.data(), 0, u.size() * 2);
+            ggml_backend_graph_compute(be, steps[i].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(outs[i], y.data(), 0, y.size() * 2);
+            std::vector<ggml_fp16_t> none(z.size(), 0x7e00);  // a refused step leaves these
+            ggml_backend_tensor_set(outs[i + 1], none.data(), 0, none.size() * 2);
+            ggml_backend_graph_compute(be, steps[i + 1].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(outs[i + 1], z.data(), 0, z.size() * 2);
+            double err = 0, ref = 0;
+            size_t nd = 0;
+            for (size_t j = 0; j < (size_t) (W * H * N); j++) {
+                const double a = ggml_fp16_to_fp32(y[j]), b = ggml_fp16_to_fp32(z[j]);
+                err += (a - b) * (a - b), ref += a * a, nd += y[j] != z[j];
+            }
+            const bool ok = ref > 0 && err == err && sqrt(err / ref) < 1e-3;
+            bad += !ok;
+            printf("CHECK %s vs %s: %lld values, error %.3g, %zu differ in their bits: %s\n", steps[i + 1].name.c_str(), steps[i].name.c_str(), (long long) (W * H * N), sqrt(err / ref), nd, ok ? "OK" : "FAIL");
         }
         ggml_backend_free(be);
         return bad ? 7 : 0;

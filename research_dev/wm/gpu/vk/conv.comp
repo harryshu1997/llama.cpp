@@ -1,0 +1,35 @@
+// conv.comp: 3 x 3 (T = 1) or causal 3 x 3 x 3 (T = 3) convolution of one output picture with VK_KHR_cooperative_matrix. Pictures
+// are fp16 [H + 2][W + 2][channels] with a zero border, so a neighbour is another start address and nothing is unfolded.
+// One work group = 64 pixels of a picture row x NT output channels; the last tile of a row overlaps the one before.
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer BA { float16_t a[]; };   // [T][H + 2][W + 2][C]
+layout(set = 0, binding = 1) readonly buffer BB { float16_t b[]; };   // weights, [T * 9 * C][N], inputs ordered (picture, dy, dx, channel)
+layout(set = 0, binding = 2) writeonly buffer BC { float16_t c[]; };  // [H][W][N]
+layout(push_constant) uniform P { uint W; uint H; uint C; uint N; uint T; uint y0; } p;
+#define MAT(r_, c_, u_) coopmat<float16_t, gl_ScopeSubgroup, r_, c_, u_>
+void main() {
+#ifdef COLS_FIRST   // work groups run over the output channels first, then along the row
+    const uint n0 = gl_WorkGroupID.x * NT, x = min(gl_WorkGroupID.y * 64, p.W - 64), y = gl_WorkGroupID.z + p.y0;
+#else
+    const uint x = min(gl_WorkGroupID.x * 64, p.W - 64), n0 = gl_WorkGroupID.y * NT, y = gl_WorkGroupID.z + p.y0;
+#endif
+    MAT(64, NT, gl_MatrixUseAccumulator) acc = MAT(64, NT, gl_MatrixUseAccumulator)(float16_t(0));
+    uint k = 0;
+    for (uint t = 0; t < p.T; t++)
+        for (uint d = 0; d < 9; d++) {
+            const uint at = ((t * (p.H + 2) + y + d / 3) * (p.W + 2) + x + d % 3) * p.C;
+            for (uint q = 0; q < p.C; q += 16, k += 16) {
+                MAT(64, 16, gl_MatrixUseA) ma;
+                MAT(16, NT, gl_MatrixUseB) mb;
+                coopMatLoad(ma, a, at + q, p.C, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, b, k * p.N + n0, p.N, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(ma, mb, acc);
+            }
+        }
+    coopMatStore(acc, c, (y * p.W + x) * p.N + n0, p.N, gl_CooperativeMatrixLayoutRowMajor);
+}
