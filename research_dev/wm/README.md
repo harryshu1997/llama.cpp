@@ -1006,6 +1006,7 @@ at full clock every op takes what it took alone. Share of one latent:
 
 Accuracy against the fp32 decoder: 65.0 dB (62.9 .. 68.1 per picture), 90.6 % of the 8-bit values equal, largest step 5; official
 fp16 71.3 dB, 95.5 %, 5; the simulation of the phone's arithmetic had said 66.0 dB. Rounding to 8 bits alone is 58.9 dB.
+A second scene (21 pictures): 70.2 dB (68.8 .. 72.2), 94.5 %, largest step 3.
 
 Found on the way: the transfer engine's strides have 24 bits. A 192-channel picture of 176 x 320 is 21.6 MB, so fetching two new
 pictures with one 2-D transfer silently read the second one from a wrong place (steps 23 and 24 timed such pictures, their
