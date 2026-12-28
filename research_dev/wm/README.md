@@ -197,3 +197,22 @@ pools (kernel shrinkers) or a reboot.
   mappings (`/proc/PID/pagemap` reports them as holes); the NPU's translation entries (`qurt_tlb_entry_query`
   keeps the library from loading).
 - Open: empty the heap's page pools or reboot, then re-measure; or allocate the weights once, early, and keep them.
+
+## Emptying the kernel's page pools: slow layers become middle ones, fast ones stay four
+
+One write of 2 to `/proc/sys/vm/drop_caches` and one compaction as root (approved by the user, the other user of the
+phone had agreed; 2026-12-28 05:12 UTC). Three cold runs before and after, `lay24med.py`:
+
+| 24 Waypoint layers, one op per layer | before | after |
+|---|---|---|
+| inside the NPU, median of 3 | 64.65 ms | 61.47 ms (-4.9 %) |
+| against 24 x 2.20 = 52.8 ms | +22.4 % | +16.4 % |
+| layers at 2.30 ms or less | 4 | 4 |
+| layers at 2.30 - 2.50 ms | 8 | 15 |
+| slower layers (2.6 - 4.0 ms) | 12 | 5 |
+
+The pools went from 6.8 GB to 0, free memory from 0.8 to 5.2 GB: 2.9 GB of it in blocks of 32 KB or less, 1.2 GB in
+blocks of 64 KB - 1 MB, 1.0 GB in blocks of 2 and 4 MB, of which 0.6 GB lies in the reserved (CMA) area that these
+buffers cannot use. That leaves about 0.4 GB of large blocks = four layers of 97 MB, and four layers are fast, before
+and after. Reading: fast = buffers on blocks of 2 MB or more, +9 % on 64 KB blocks, +20 - 80 % on 4 KB pages.
+Open: free the file cache too (`drop_caches` = 3) and compact, or reboot.
