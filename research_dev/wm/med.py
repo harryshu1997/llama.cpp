@@ -12,14 +12,14 @@ for l in open(sys.argv[1], errors='replace'):
         P.setdefault(int(f[1]), []).append((int(f[2]), f[3], float(f[5]), last, float(f[4]) - t0)); last = None
 ns = max(len(v) for v in P.values())
 full = {p: v for p, v in P.items() if p >= 2 and len(v) == ns and all(s[3] for s in v)}
-cold = {p: v for p, v in full.items() if all(s[3][1] >= 1990 for s in v)}
+cold = {p: v for p, v in full.items() if all(s[3][1] >= 1990 or s[3][1] == 0 for s in v)}  # 0 MHz = an op the NPU refused
 cut = [p for p in sorted(full) if p not in cold]
 def tab(sel):
     h = [st.median(v[i][2] for v in sel.values()) for i in range(ns)]; o = [st.median(v[i][3][0] for v in sel.values()) for i in range(ns)]
     return h, o
 if not cold: print(f"no cold pass of {len(full)}"); sys.exit(1)
 h, o = tab(cold)
-bad = [i for i in range(ns) if h[i] < o[i]]  # an op the NPU refused returns at once and leaves the previous op's time
+bad = [i for i in range(ns) if h[i] < o[i] or o[i] == 0]  # an op the NPU refused returns at once (0 usec, or the previous op's time)
 if bad: print('REFUSED steps (host time below NPU time):', bad)
 if '-v' in sys.argv:
     v0 = next(iter(cold.values()))

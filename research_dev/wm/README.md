@@ -53,3 +53,18 @@ terms) against 2.0e-7 on the NPU rows; f32 partial sums do not fit the GPU's reg
 over 200 ms). GPU kernel notes: 12 rows x 8 outputs per work item is the limit (12 x 32: 1,000x slower); any
 arithmetic after the matmul loop in the same kernel (tanh GELU, polynomial GELU, buffer stores) makes the loop 3.5x
 slower, so GELU and the residual are kernels of their own. Run: `split G [SECONDS]`, tabulate with `gpu/split_med.py`.
+
+## Waypoint: two passes on one weight read (`steps/waypoint_2pass_*.txt`)
+
+The pass that writes a frame into the history and the first denoise step of the next frame use the same weights.
+Run layer by layer together, the linear kernels take 256 rows at once (weights read once); attention stays two
+calls, each with its own keys.
+
+| one layer, inside the NPU, cold, median of 3 | time | host side |
+|---|---|---|
+| one pass | 2.470 ms | 3.264 ms |
+| two passes, one after the other | 4.942 ms | 6.526 ms |
+| two passes together | 3.464 ms (-29.9 %) | 4.389 ms (-32.7 %) |
+
+Together, per step: norm 0.077, qkv 0.320, attention 2 x 0.72, o + residual 0.252, norm 0.078, MLP 1.273 ms.
+Check (`WM_CHECK=6`, `steps/check_rows_wp.txt`): every 256-row kernel gives the 128-row result twice, bit for bit.

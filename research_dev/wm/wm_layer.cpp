@@ -7,7 +7,7 @@
 //   STEP pass index name start_ms(wall clock) run_ms sensor_read_ms sensor values...
 // A step name with "_linkK" (and "_lsS", default source 1, attention 0) takes the output tensor of op step K as its source
 // S: the hand-off then goes through the same memory on the phone, with no host in between.
-// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=2: tile-order layouts (op param 8),
+// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
 // WM_WFILL=V: every f16 input (the weights of a linear step with f32 input) holds the one value V, not random numbers.
 // WM_WZERO=P: a share P of the f16 inputs, at random places, is 0 (the others keep their random values). WM_XFILL=V: every f32 input = V.
@@ -593,6 +593,47 @@ int main(int argc, char ** argv) {
             bad += !ok;
             printf("CHECK %s vs %s(%s): %zu values, input rms %.3g, %.1f %% inside +-4, error %.3g of the signal, largest difference %.3g; the stock formula x*sigmoid(1.702x) would be off by %.3g of the signal: %s\n",
                    steps[i + 1].name.c_str(), silu ? "SiLU" : "GELU", steps[i].name.c_str(), n, sqrt(x2 / n), 100.0 * mid / n, err / ref, mx, err_q / ref, ok ? "OK" : "FAIL");
+        }
+        ggml_backend_free(be);
+        return bad ? 7 : 0;
+    }
+    if (check == 6) {  // pairs: one step on m rows and on 2m rows; both halves of the 2m-row output must equal the m-row output
+        int bad = 0;
+        for (size_t i = 0; i + 1 < steps.size(); i += 2) {
+            ggml_tensor * a = outs[i], * b = outs[i + 1];
+            for (int k = 0; k < GGML_MAX_SRC && a->src[k] && b->src[k]; k++) {  // the m-row f32 inputs, twice, into the 2m-row inputs
+                ggml_tensor * sa = a->src[k], * sb = b->src[k];
+                if (sa->type == GGML_TYPE_F32 && sb->type == GGML_TYPE_F32 && sa->ne[0] == sb->ne[0] && 2 * sa->ne[1] == sb->ne[1]) {
+                    std::vector<float> v(ggml_nelements(sa));
+                    ggml_backend_tensor_get(sa, v.data(), 0, v.size() * 4);
+                    ggml_backend_tensor_set(sb, v.data(), 0, v.size() * 4);
+                    ggml_backend_tensor_set(sb, v.data(), v.size() * 4, v.size() * 4);
+                }
+            }
+            ggml_backend_graph_compute(be, steps[i].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_graph_compute(be, steps[i + 1].gf);
+            ggml_backend_synchronize(be);
+            const bool    f16 = a->type == GGML_TYPE_F16;  // tile-order fp16 output [n, rows padded to 32]
+            const int64_t n = a->ne[0], m = f16 ? b->ne[1] / 2 : a->ne[1];
+            std::vector<uint8_t> ya(ggml_nbytes(a)), yb(ggml_nbytes(b));
+            ggml_backend_tensor_get(a, ya.data(), 0, ya.size());
+            ggml_backend_tensor_get(b, yb.data(), 0, yb.size());
+            size_t diff = 0;
+            for (int64_t r = 0; r < m; r++) {
+                for (int64_t c = 0; c < n; c++) {
+                    if (f16) {
+                        const uint16_t * pa = (const uint16_t *) ya.data(), * pb = (const uint16_t *) yb.data();
+                        diff += pa[tile_at(r, c, n)] != pb[tile_at(r, c, n)] || pa[tile_at(r, c, n)] != pb[tile_at(r + m, c, n)];
+                    } else {
+                        const uint32_t * pa = (const uint32_t *) ya.data(), * pb = (const uint32_t *) yb.data();
+                        diff += pa[r * n + c] != pb[r * n + c] || pa[r * n + c] != pb[(r + m) * n + c];
+                    }
+                }
+            }
+            bad += diff != 0;
+            printf("CHECK %s (2 x %lld rows) vs %s: %zu of %lld values differ in their bits: %s\n", steps[i + 1].name.c_str(), (long long) m, steps[i].name.c_str(), diff,
+                   (long long) (m * n), diff ? "FAIL" : "OK");
         }
         ggml_backend_free(be);
         return bad ? 7 : 0;
