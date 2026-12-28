@@ -72,6 +72,8 @@ Together, per step: norm 0.077, qkv 0.320, attention 2 x 0.73, o + residual 0.25
 Check (`WM_CHECK=6`, `steps/check_rows_wp.txt`): every 256-row kernel gives the 128-row result twice, bit for bit.
 The MLP needs the same number of hidden slabs as the 128-row kernel for that (4); with 8 slabs it is 0.02 ms faster
 and half of the values differ in the last bit (2.7e-7 of the signal).
+With step 5 (norm folded in, `waypoint_2pass_*5.txt`, `check_rows_wp5.txt`): 4.797 ms one after the other, 3.362 ms
+together (-29.9 %; host 5.860 -> 4.029 ms), all 256-row kernels bit-identical to the 128-row ones.
 Checks 5 and 6 read the first output before the second step runs and clear the output in between (the two outputs
 share memory; before 2026-12-28 they did not, and reported "difference 0" for whatever ran last).
 
