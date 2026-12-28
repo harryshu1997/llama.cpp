@@ -699,3 +699,22 @@ close to exact arithmetic (919 against 914 values off by more than half a step).
 
 Bit checks up to step 16 compared the first 4 million values of an output. Repeated for `mg2_fuse9.txt` with all
 values (`WM_DUMP_N=24000000`): step 16 equals the reference library on all 8 ops.
+
+## Step 18: block sizes of the two attentions (`mg2_fuse12.txt`)
+
+The block chooser of the attention rounded the query rows down: 2,640 rows became a block of 2,624 and one of 16, and
+the 16 rows cost a full round over all heads and keys. It now rounds up (tile-order rows are padded anyway), and it
+counts the fast memory the pipelined path really takes (Q tiles of two groups, no fetched K / V rows): large key blocks
+that fit were refused and silently replaced by the automatic choice. The block sizes in `mg2_fuse12.txt` are the best of
+a sweep, given in params 12 / 13. OnePlus 15, cold, nobody else on the phone, 5 runs each, alternating:
+
+| op | old blocks (rows x keys) | old ms | new blocks | new ms | error against exact, old -> new |
+|---|---|---|---|---|---|
+| cross-attention, 257 keys | 2,624 x 128 | 0.913 | 2,656 x 256 | 0.495 | 8.42e-4 -> 8.45e-4 |
+| self-attention, 5,280 keys | 1,408 x 896 | 4.086 | 896 x 1,344 | 3.969 | 1.01e-3 -> 8.7e-4 |
+| whole layer (8 ops) | | 15.87 | | 15.29 (-3.6 %) | |
+
+Other sizes for the self-attention (3 runs): 672 x 1,792 3.94; 1,344 x 896 4.09; 896 x 1,536 4.39, 1,344 x 1,024 4.49
+and 544 x 2,176 4.46 (no room left for the third output buffer, so the stores wait); 2,656 x 384 4.86. The matrix unit
+is busy for 3.70 of the 3.92 ms. Waypoint: same bits as before (its rows are multiples of 32), 1.62 ms.
+K and V may now be views into one wide q, k, v tensor (the step from one tile row to the next comes from nb[1]).

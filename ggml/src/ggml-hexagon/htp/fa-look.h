@@ -33,6 +33,13 @@ static size_t fa_look_vtcm_usage(size_t G, size_t DK, size_t DV, size_t Br, size
          + 2 * 256;                                                                      // matrix-unit scales
 }
 
+// The pipelined path (variants 37 - 45) keeps the Q tiles of two groups and never fetches K / V rows: no "as fetched" buffers.
+static size_t fa_look_pipe_usage(size_t G, size_t DK, size_t DV, size_t Br, size_t Bc) {
+    const size_t g_br = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
+    return fa_look_vtcm_usage(G, DK, DV, Br, Bc) + hex_align_up(g_br * DK * sizeof(__fp16), 4096)
+         - 2 * hex_align_up(Bc * hex_round_up(DK * sizeof(__fp16), 128), 4096) - 2 * hex_align_up(Bc * hex_round_up(DV * sizeof(__fp16), 128), 4096);
+}
+
 // Same cost model as hmx_fa_find_chunk_size; exhaustive (about a millisecond), so the last answer is kept.
 static int fa_look_find_chunk_size(size_t * Br_out, size_t * Bc_out, size_t G, size_t DK, size_t DV, size_t qo_len, size_t kv_len, size_t budget) {
     static size_t key[6], val[2];
@@ -48,7 +55,7 @@ static int fa_look_find_chunk_size(size_t * Br_out, size_t * Bc_out, size_t G, s
     size_t       best_cost = SIZE_MAX, best_Br = 0, best_Bc = 0;
     for (size_t Br = Br_max; Bc_max >= 64; Br -= br_unit) {
         size_t Bc = Bc_max;
-        while (Bc >= 64 && fa_look_vtcm_usage(G, DK, DV, Br, Bc) > budget) {
+        while (Bc >= 64 && hex_smax(fa_look_vtcm_usage(G, DK, DV, Br, Bc), fa_look_pipe_usage(G, DK, DV, Br, Bc)) > budget) {
             Bc -= 64;
         }
         if (Bc >= 64) {
@@ -368,13 +375,14 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     const uint32_t G = neq2 / n_kv_heads, n_threads = octx->n_threads;
 
     size_t Br, Bc;
-    if (fa_look_find_chunk_size(&Br, &Bc, G, DK, DV, neq1, nek1, ctx->vtcm_size) != 0) {
+    // tile-order rows are padded to 32: without the rounding 2,640 rows became a block of 2,624 and one of 16
+    if (fa_look_find_chunk_size(&Br, &Bc, G, DK, DV, tio ? hex_align_up(neq1, 32) : neq1, nek1, ctx->vtcm_size) != 0) {
         return -1;
     }
     const bool   fused   = octx->op_params[8] >= 11;  // variant 11: softmax and both packs in one worker dispatch
     const size_t br_want = (size_t) octx->op_params[12], bc_want = (size_t) octx->op_params[13];
     if (br_want && bc_want && br_want % hmx_ceil_div(HMX_FP16_TILE_N_ROWS, G) == 0 && bc_want % 64 == 0 && bc_want < nek1 &&
-        fa_look_vtcm_usage(G, DK, DV, br_want, bc_want) <= ctx->vtcm_size) {
+        (octx->op_params[8] >= 37 ? fa_look_pipe_usage(G, DK, DV, br_want, bc_want) : fa_look_vtcm_usage(G, DK, DV, br_want, bc_want)) <= ctx->vtcm_size) {
         Br = br_want;
         Bc = bc_want;
     }
@@ -503,7 +511,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
         // inputs as variant 34.  Buffers go by the parity of the running block number g, Q tiles by that of the group u.
         // Matrix-unit queue order: QK(0) QK(1) | OU(g) [FIN(u)] QK(g + 2) per block; the pops follow it.
         const uint8_t * const kt_base = (const uint8_t *) k->data, * const vt_base = (const uint8_t *) v->data;
-        const size_t          kt_ct = k->ne[0] / 32, vt_ct = v->ne[0] / 32;
+        const size_t          kt_ct = k->nb[1] / (32 * sizeof(__fp16)), vt_ct = v->nb[1] / (32 * sizeof(__fp16));  // views of one q, k, v tensor
         const size_t          q_ct = q->nb[1] / (32 * sizeof(__fp16)), o_ct = dst->nb[1] / (32 * sizeof(__fp16));
         const uint32_t        n_qb = (uint32_t) hmx_ceil_div(neq1, Br), n_g = n_kv_heads * n_qb * n_blk;
         __fp16 * const        d_fin = l_tiles;  // not used otherwise in this variant; only its diagonal is written
@@ -793,7 +801,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                     // K block b goes straight to where the QK job reads it, V block b to where the O update reads it.
                     // K(b + 2) and V(b) are fetched while softmax(b) runs: at that point QK(b) and O_update(b - 2) are done.
                     const uint8_t * const kt_base = (const uint8_t *) k->data, * const vt_base = (const uint8_t *) v->data;
-                    const size_t          kt_ct = k->ne[0] / 32, vt_ct = v->ne[0] / 32;
+                    const size_t          kt_ct = k->nb[1] / (32 * sizeof(__fp16)), vt_ct = v->nb[1] / (32 * sizeof(__fp16));  // views of one q, k, v tensor
 #define LOOK_T_K(b)                                                                                                                       \
     dma_queue_push(dma,                                                                                                                   \
                    dma_make_ptr(k_tiles[(b) & 1],                                                                                         \
