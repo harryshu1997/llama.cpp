@@ -14,10 +14,12 @@ def lin(k, n, rows, lay, mc, nc, name, act=0, ks=0, tr=(0, 0)):
     out = f"29 1 {n} {pad} 1 1" if lay & 4 else f"29 0 {n} {rows} 1 1"
     s = [src(1, k, n), src(1, k, pad) if lay & 2 else src(0, k, rows)] + ([src(0, n, rows)] if lay & 128 else [])
     return f"{out} 16 {' '.join(map(str, par))} {len(s)} {' '.join(s)} {name}"
-def conv(c, n, W, H, kt, nc, name):
-    """3 x 3 (kt 1) or causal 3 x 3 x 3 (kt 3) convolution, one output picture (wm-conv.h, layout bit 2048), tile order."""
-    par = [0] * 16; par[1], par[2], par[3], par[8], par[11] = W, H, kt, 2048, nc
-    return f"29 1 {n} {W * H} 1 1 16 {' '.join(map(str, par))} 2 {src(1, kt * 9 * c, n)} {src(1, c, kt * W * H)} {name}"
+def conv(c, n, W, H, kt, nc, name, fast=0):
+    """3 x 3 (kt 1) or causal 3 x 3 x 3 (kt 3) convolution, one output picture (wm-conv.h, layout bit 2048), tile order.
+    fast 1: F(4,3) along the row, weights already transformed; 2: also F(2,3) in time, two output pictures from four."""
+    par = [0] * 16; par[1], par[2], par[3], par[4], par[8], par[11] = W, H, kt, fast, 2048, nc
+    k, pics, out = (72, 4, 2) if fast == 2 else (kt * (18 if fast else 9), kt, 1)
+    return f"29 1 {n} {out * W * H} 1 1 16 {' '.join(map(str, par))} 2 {src(1, k * c, n)} {src(1, c, pics * W * H)} {name}"
 def mlp(k1, H, n2, rows, act, mc, nc1, nc2, ks, name, lay=9):
     """dst = W2 act(W1 x) (+ residual with lay & 128), f32 in and out."""
     par = [0] * 16; par[6] = act; par[7] = nc2; par[8] = lay; par[9] = ks; par[10] = mc; par[11] = nc1

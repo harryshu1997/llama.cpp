@@ -890,3 +890,47 @@ Convolutions of a whole block (derived, times x counts): Matrix-Game about 0.94 
 1.73 s for the transformer (30 layers x 4 passes). A decoder on the GPU behind the NPU would be the slower stage there. Waypoint:
 about 9 ms per latent frame on the NPU, about 27 ms on the GPU, next to 209 ms for the transformer.
 Missing: bias, norm, SiLU, upsampling, attention, the picture cache, widths that are no multiple of 32 (44 x 80), long runs.
+
+## Step 23: the decoder's convolutions with a half and a third of the products (`htp/wm-conv.h`, op param 4)
+
+Same decoder, same weights, no training: fast algorithms (Winograd) that are exact in real arithmetic. On this NPU a row up or
+down and a picture back are only other tile addresses; only steps along the row move pixels. So the fast algorithm is used
+where it is cheap, not on the 3 x 3 square as usual:
+- param 4 = 1: F(4,3) along the row only: 1/2 of the products, 6 sums per 4 pixels (the direct kernel writes 3 shifted copies).
+- param 4 = 2: also F(2,3) along time, 2 output pictures from 4 input pictures: 1/3 of the products. Needs pictures in pairs:
+  the video decoder makes 4 pictures per latent (2 at the 88 x 160 level), so the pair is always there; a picture decoder has none.
+
+One output picture, NPU alone, cold, medians of two runs (`convx_decoders.txt`, `convp_decoders.txt`):
+
+| shape | direct (step 22) | row (1/2) | row + time (1/3) | best |
+|---|---|---|---|---|
+| 192 -> 192, 3 x 3 x 3, 176 x 320 | 4.37 ms | 2.79 | 1.99 | 2.19x |
+| 96 -> 96, 3 x 3 x 3, 352 x 640 | 4.86 | 2.55 | 2.01 | 2.42x |
+| 384 -> 384, 3 x 3 x 3, 88 x 160 | 4.50 | 4.01 | 4.05 | 1.12x |
+| 192 -> 384, 3 x 3 x 3, 88 x 160 | 2.35 | 1.98 | 1.44 | 1.63x |
+| 384 -> 192, 3 x 3, 176 x 320 | 3.04 | 1.96 | - | 1.55x |
+| 192 -> 96, 3 x 3, 352 x 640 | 3.17 | 1.77 | - | 1.79x |
+| 64 -> 64, 3 x 3, 128 x 256 | 0.39 | 0.18 | - | 2.1x |
+| 128 -> 64, 3 x 3, 64 x 128 | 0.22 | 0.10 | - | 2.2x |
+
+384 channels gain little: 160 pixels are 1.25 tiles of blocks and cost 2, and fast memory holds the weights of only 32 - 64
+outputs, so the input is read 6 - 12 times.
+All convolutions of a decoder (derived, times x counts, 5 % / 24 % of the work in shapes not measured): Matrix-Game block of
+12 pictures 0.94 -> 0.50 s, Waypoint latent frame 8.9 -> 7.2 ms.
+
+Checks: `WM_CHECK=11` (`check_convx.txt`), 10 shapes on the phone against double precision, 6,000 samples each, half of them
+at the picture's border: direct 2.1e-4, row 1.5 - 1.7e-3, row + time 2.2 - 2.3e-3 relative error, every value written.
+`WM_CHECK=10` 6 of 6, Matrix-Game layer 14.4 ms (unchanged).
+Accuracy on the real decoder (server CPU, fp16 rounding simulated, real latents, 32 x 48 crop, second block, against fp32):
+
+| arithmetic | products | picture a: PSNR, 8-bit values equal, largest step | picture b |
+|---|---|---|---|
+| direct, fp16 (the official precision) | 1 | 70.1 dB, 94.8 %, 3 | 76.5 dB, 97.4 %, 1 |
+| row | 1/2 | 66.7, 92.3 %, 3 | 72.6, 95.9 %, 2 |
+| row + time (time in 95 of 198 calls) | 1/3 | 65.6, 91.2 %, 6 | 71.4, 95.3 %, 2 |
+| for comparison: F(4,3) x F(4,3) in space | 1/4 | 61.0, 85.8 %, 11 | - |
+
+Rounding a picture to 8 bits alone is 58.9 dB. The phone's rounding is a little coarser than the simulation (one convolution on
+random data: 1.6e-3 / 2.3e-3 on the phone, 1.1e-3 / 1.9e-3 simulated); no picture was decoded on the phone yet. The decoder's output does
+not go back into the model (the next block sees latents), so its error does not grow over a long run.
+Not done: everything of the decoder that is no convolution (bias, norm, SiLU, upsampling, attention, picture cache).
