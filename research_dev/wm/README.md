@@ -393,3 +393,72 @@ Step 11 (`fa-look.h`, pipelined path): the first output update of a group starts
 not read the old output tiles, so they are no longer zeroed on the main thread (Matrix-Game: 360 KB per group). Same
 bits (`check_sm_*.txt`, two-pass case). Cold, median of 3: Matrix-Game cross-attention 1,080 -> 924 us (-14.4 %), self
 4,356 -> 4,206 us (-3.4 %), layer 18.01 -> 17.76 ms (-1.4 %); Waypoint attention 261 -> 257 us, layer 1.858 -> 1.855 ms.
+
+## Linear layers against the hardware (`wm_ph.py`, `steps/lin_probe_*.txt`), steps 12 - 14
+
+Phase timers in the linear kernels (`g_wm_ph` in wm-linear.h, shown by `wm_ph.py RAW`) and two probes (layout bits
+4096 = no matrix products, 8192 = no weight fetch; results wrong on purpose). Cold, 2 runs, microseconds, after step 14.
+
+Waypoint, the three linear ops of a layer (q,k,v | o | fused MLP), 91 MB through the transfer engine:
+
+| | q,k,v | o | MLP | sum |
+|---|---|---|---|---|
+| as it runs | 285 | 173 | 970 | 1,428 |
+| no matrix products (reading, conversion, activation, stores) | 276 | 168 | 956 | 1,400 |
+| no weight fetch (matrix unit back to back, conversion, activation, stores) | 143 | 93 | 484 | 720 |
+| neither (input conversion 55, stores 100, activation 57, op overhead) | 84 | 88 | 167 | 339 |
+| matrix unit busy, back to back | 79 | 32 | 319 | 430 |
+
+- Reading is the bound: the engine moves 73 - 74 GB/s while it runs (measured: q,k,v 16.8 MB in 230 us), so 91 MB
+  need 1.24 ms (derived). The matrix unit needs 0.43 ms (measured, 2.4 ns per 32 x 32 x 32 block), the vector threads
+  0.21 ms; both fit under the reading.
+- Measured 1.43 ms as three ops, 1.37 ms inside the one-op layer: 10 - 15 % over the reading bound. What is left is
+  time in which the engine has nothing queued: the two input conversions (55 us), the last store of the MLP (40 us),
+  op overhead (about 20 us per op).
+- Whole layer: 101 MB through the engine in 1.62 ms = 62 GB/s on average; at 73.5 GB/s all the time it would be
+  1.37 ms (derived). The rest is mostly the attention: it computes for 0.26 ms and reads for 0.12 ms.
+
+Matrix-Game, the six linear ops (2,640 rows):
+
+| | q,k,v | o | xq | xo | up + GELU | down | sum |
+|---|---|---|---|---|---|---|---|
+| as it runs | 1,767 | 848 | 786 | 837 | 3,190 | 3,426 | 10,854 |
+| matrix unit busy | 1,452 | 490 | 484 | 491 | 2,868 | 3,034 | 8,819 |
+| no matrix products | 1,100 | 720 | 493 | 707 | 1,692 | 2,467 | 7,179 |
+| neither | 831 | 614 | 378 | 602 | 1,399 | 1,088 | 4,912 |
+
+- The matrix unit is the bound: 8.8 ms (measured; the same with no weight fetch, 2.6 ns per block). Reading,
+  conversion and stores take 7.2 ms next to it.
+- Measured 10.85 ms: 23 % over the bound (12.26 ms = 40 % before these steps). The matrix unit idles 2.0 ms: during
+  the input conversion of a row block (3 ops x 0.25 ms), in o / xo where storing a chunk (51 us) takes longer than
+  its products (41 us; 2 x 0.35 ms), at the row-block ends of down (0.4 ms).
+
+Steps (same bits: the md5 of every step's full output, `wm-fast/dumpsum.sh`, against the library before; whole-layer
+checks `check_layer_wp*.txt`). Cold, median of 3, each step against the library before it:
+
+| step | Waypoint layer | Waypoint two passes | Matrix-Game layer |
+|---|---|---|---|
+| 12: GELU / SiLU as four chains side by side, the MLP's activation pass on all threads | 1.854 -> 1.721 ms | - | 17.74 -> 17.51 ms |
+| 13: f32 + residual output through the transfer engine (from 256 rows), input conversion on all threads that fit | 1.706 -> 1.712 ms | 2.280 -> 2.165 ms | 17.45 -> 16.42 ms |
+| 14: fused MLP: W2's first two chunks queued behind W1's last | 1.721 -> 1.669 ms | 2.187 -> 2.130 ms | - |
+| all three, one series | 1.839 -> 1.673 ms (-9.0 %) | 2.379 -> 2.144 ms (-9.9 %) | 17.84 -> 16.33 ms (-8.5 %) |
+
+24 Waypoint layers: 47.26 -> 42.86 ms (-9.3 %; 42.79, 42.86, 42.93; phone up 4 h 19 min, no free 4 MB or 2 MB block).
+
+- Step 12: one Horner chain waits for every multiply and add: 100 - 130 cycles per vector on one thread; four chains
+  share the waits (SiLU pass 208 -> 58 us). The compiler had dropped the fp16 conversion of the scaled input (it
+  folds a conversion that a qf16 step follows), so the first four-chain version gave other bits; both versions now
+  keep that value in qf16 in the source and give the bits of the old library.
+- Step 13: a store through the cache reads every line before it writes it (16 MB out + 16 MB residual cost 49 MB of
+  bus traffic, 0.85 ms). Through the engine: Matrix-Game o 1,178 -> 848 us. With 128 rows the engine's waits cost more
+  than they save (+57 us per Waypoint layer), so the cache store stays below 256 rows.
+- Measured and not kept: non-temporal vector stores (Matrix-Game store +25 %), 16 rows per step in the new store
+  (-0.9 %, inside the spread).
+- Trap: op param 14 of a matmul op is the matrix-unit power level (main.c). A probe switch put there set level 1 - 3:
+  the matrix unit ran 8.7x slower (15 ns per block) for the rest of the session. The probes use layout bits now.
+
+Not done (same output): the next row block's input converted while the matrix unit works (Matrix-Game, up to 0.4 ms);
+a third weight buffer in o / xo so that two products are queued before a store (up to 0.7 ms); weights of o fetched
+while the attention computes (Waypoint, about 0.1 ms; needs the attention's fast-memory layout).
+Not done (output changes): 8-bit weights (halve the reading: Waypoint's bound 1.24 -> 0.62 ms); a residual stream in
+fp16 tiles (no f32 conversion or store).
