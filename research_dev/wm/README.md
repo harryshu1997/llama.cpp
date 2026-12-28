@@ -306,6 +306,14 @@ layer op and not only the attention: Waypoint layer 2.010 -> 2.095 ms, two passe
 Left to the limit after step 8: Waypoint attention 373 against 283 us, Matrix-Game self 5,000 against 4,020 us, cross
 1,166 against 914 us.
 
+Key block size (`steps/sm_bc_*.txt`, variant 34, op params 12 / 13): Waypoint 1,088 keys per block (2 blocks, the
+default) 372 us, 768 (3 blocks) 356 us, 576: 367, 448: 381, 256: 462 us; Matrix-Game self-attention: the default
+(1,408 rows x 896 keys) 5,018 us, 640 keys 5,037 - 5,138, 448 keys 5,263 - 5,389 us. Not changed.
+The integer exponential (16 instructions): the clamp guards the integer "times 2048" and the final compare + select
+zeroes results below 2^-14; no instruction can go without changing bits.
+Where the rest is: per head the matrix unit computes the first scores and the last output update + normalisation
+while the vector threads wait (Waypoint: 139 of 372 us; Matrix-Game self: about 750 of 5,018 us).
+
 Tried and dropped: scalar stores of the maxima / sums (about 80 cycles each: Matrix-Game 18 % slower); row sums on the
 matrix unit (variant 33, the values of variant 20): softmax phase -0.14 ms, matrix unit +0.45 ms, total +1 % (Waypoint
 +3.7 %); 7 or 6 vector threads (the NPU has 8 hardware threads and the matrix-unit thread needs one): +4.7 / +12.6 %.
