@@ -118,6 +118,7 @@ typedef struct {
     uint8_t *      hmx_scales;
     size_t         n_row_tiles, n_col_tiles, n_row_tiles_g_br, n_tiles_per_bc, DV_tiles;
     __fp16 *       l_tiles;    // variant 14: row sums as one more output column tile (column 0), NULL otherwise
+    bool           first;      // first key block of a group: O = P @ V, o_prev is not read (it need not be zeroed)
     const __fp16 * ones_tile;  // weight tile with 1.0 in output column 0
 } fa_look_ou_job_t;
 
@@ -159,8 +160,10 @@ static __attribute__((noinline)) void fa_look_ou_deep(const fa_look_ou_job_t * j
         for (size_t c = 0; c < DV_tiles; ++c) {
             const __fp16 * d_diag = job->d_tiles + r * HMX_FP16_TILE_N_ELMS;
             const __fp16 * o_rc   = job->o_prev + (c * n_row_tiles_g_br + r) * HMX_FP16_TILE_N_ELMS;
-            Q6_activation_hf_mxmem_RR((unsigned int) d_diag, 2047);
-            Q6_weight_hf_mxmem_RR((unsigned int) o_rc, 2047);
+            if (!job->first) {
+                Q6_activation_hf_mxmem_RR((unsigned int) d_diag, 2047);
+                Q6_weight_hf_mxmem_RR((unsigned int) o_rc, 2047);
+            }
 
             const __fp16 * p_tile_in = job->p_tiles + (r * n_tiles_per_bc) * HMX_FP16_TILE_N_ELMS;
             const __fp16 * v_tile_in = job->v_tiles + (c * n_tiles_per_bc) * HMX_FP16_TILE_N_ELMS;
@@ -200,8 +203,10 @@ static void fa_look_ou_worker(void * data) {
         for (size_t c = 0; c < DV_tiles; ++c) {
             const __fp16 * d_diag = job->d_tiles + r * HMX_FP16_TILE_N_ELMS;
             const __fp16 * o_rc   = job->o_prev + (c * n_row_tiles_g_br + r) * HMX_FP16_TILE_N_ELMS;
-            Q6_activation_hf_mxmem_RR((unsigned int) d_diag, 2047);
-            Q6_weight_hf_mxmem_RR((unsigned int) o_rc, 2047);
+            if (!job->first) {
+                Q6_activation_hf_mxmem_RR((unsigned int) d_diag, 2047);
+                Q6_weight_hf_mxmem_RR((unsigned int) o_rc, 2047);
+            }
 
             const __fp16 * p_tile_in = job->p_tiles + (r * n_tiles_per_bc) * HMX_FP16_TILE_N_ELMS;
             const __fp16 * v_tile_in = job->v_tiles + (c * n_tiles_per_bc) * HMX_FP16_TILE_N_ELMS;
@@ -474,6 +479,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     for (int i = 0; i < 16; ++i) {  // weight tile: vector j = key rows 2j, 2j+1 interleaved, so lanes 0, 1 = output column 0
         ((HVX_Vector *) ones_tile)[i] = Q6_V_vmux_QVV(Q6_Q_vsetq_R(2 * sizeof(__fp16)), Q6_Vh_vsplat_R(0x3c00), Q6_V_vzero());
     }
+    memset(ou_job, 0, sizeof(ou_job));  // first = false on every path but the pipelined one
     ou_job[0].l_tiles = ou_job[1].l_tiles = rs ? l_tiles : NULL;
     ou_job[0].ones_tile = ou_job[1].ones_tile = ones_tile;
 
@@ -635,10 +641,10 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                         dma_queue_pop(dma);  // stored before OU(g) below writes these tiles
                     }
                 }
-                hvx_splat_u8_a(o_tiles[g & 1], 0, o_tile_bytes);  // O of this group starts at 0
                 FA_LAP(6);
             }
             fa_look_ou_job_t * ou = &ou_job[g & 1];
+            ou->first            = b == 0;  // O of this group starts at 0: nothing to zero, nothing to rescale
             ou->o_prev           = o_tiles[g & 1];
             ou->o_curr           = o_tiles[(g + 1) & 1];
             ou->p_tiles          = sp_tiles[g & 1];

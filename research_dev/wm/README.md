@@ -388,3 +388,8 @@ the queue thread polls. Same bits (`check_sm_*.txt`, whole layer, two-pass layer
 Earlier softmax work (2026-12-14: row sums on the matrix unit, scores copied to the stack, strip order, zero-vector
 skip) is either in this kernel or was measured slower; the one idea left from it, a one-pass softmax with the maximum
 of the block before, changes rounding and needs an overflow fall-back (not done).
+
+Step 11 (`fa-look.h`, pipelined path): the first output update of a group starts from an empty accumulator and does
+not read the old output tiles, so they are no longer zeroed on the main thread (Matrix-Game: 360 KB per group). Same
+bits (`check_sm_*.txt`, two-pass case). Cold, median of 3: Matrix-Game cross-attention 1,080 -> 924 us (-14.4 %), self
+4,356 -> 4,206 us (-3.4 %), layer 18.01 -> 17.76 ms (-1.4 %); Waypoint attention 261 -> 257 us, layer 1.858 -> 1.855 ms.
