@@ -18,12 +18,13 @@
 
 static uint64_t g_look_mx_busy;  // cycles inside matrix-unit jobs; written by the queue thread only, read after the last pop
 
-static size_t fa_look_vtcm_usage(size_t G, size_t DK, size_t DV, size_t Br, size_t Bc) {
+// pipe (variant 37 on v75): what that variant allocates, two sets of Q tiles and no K / V buffers "as fetched"
+static size_t fa_look_vtcm_usage(size_t G, size_t DK, size_t DV, size_t Br, size_t Bc, bool pipe) {
     const size_t g_br = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
-    return hex_align_up(g_br * DK * sizeof(__fp16), 4096)                                // Q tiles
+    return (pipe ? 2 : 1) * hex_align_up(g_br * DK * sizeof(__fp16), 4096)               // Q tiles
          + 2 * hex_align_up(g_br * DV * sizeof(__fp16), 4096)                            // O, two
-         + 2 * hex_align_up(Bc * hex_round_up(DK * sizeof(__fp16), 128), 4096)           // K as fetched, two
-         + 2 * hex_align_up(Bc * hex_round_up(DV * sizeof(__fp16), 128), 4096)           // V as fetched, two
+         + (pipe ? 0 : 2) * hex_align_up(Bc * hex_round_up(DK * sizeof(__fp16), 128), 4096)  // K as fetched, two
+         + (pipe ? 0 : 2) * hex_align_up(Bc * hex_round_up(DV * sizeof(__fp16), 128), 4096)  // V as fetched, two
          + 2 * hex_align_up(Bc * DK * sizeof(__fp16), 4096)                              // K tiles, two
          + 2 * hex_align_up(Bc * DV * sizeof(__fp16), 4096)                              // V tiles, two
          + 2 * hex_align_up(g_br * Bc * sizeof(__fp16), 4096)                            // S/P in place, two
@@ -48,7 +49,7 @@ static int fa_look_find_chunk_size(size_t * Br_out, size_t * Bc_out, size_t G, s
     size_t       best_cost = SIZE_MAX, best_Br = 0, best_Bc = 0;
     for (size_t Br = Br_max; Bc_max >= 64; Br -= br_unit) {
         size_t Bc = Bc_max;
-        while (Bc >= 64 && fa_look_vtcm_usage(G, DK, DV, Br, Bc) > budget) {
+        while (Bc >= 64 && fa_look_vtcm_usage(G, DK, DV, Br, Bc, false) > budget) {
             Bc -= 64;
         }
         if (Bc >= 64) {
@@ -69,6 +70,50 @@ static int fa_look_find_chunk_size(size_t * Br_out, size_t * Bc_out, size_t G, s
     memcpy(key, now, sizeof(key));
     *Br_out = val[0] = best_Br;
     *Bc_out = val[1] = best_Bc;
+    return 0;
+}
+
+// Block sizes of variant 37 on v75. Tile-order tensors are padded to whole row tiles, so the row block is rounded up: rounded
+// down, 240 query rows ran as 224 + 16 and read all keys twice. For every row block the fewest key blocks that fit (two or
+// more), all about the same size. The cost counts only what depends on the choice: starting a row block, starting a key block
+// in it, and the running maximum and sum of every row once per key block. Its constants pick the fastest measured blocks
+// (within 2 %) of 15 shapes on the OnePlus 12: 240 to 2640 rows with 5280 keys, 257 keys, and 128 rows with 2176 keys.
+#define FA_PIPE_COST(n_qb, n_kb, rows) ((n_qb) * (60 + 20 * (n_kb)) + (80 * (rows) * (n_kb) >> 10))
+static int fa_look_find_chunk_size_pipe(size_t * Br_out, size_t * Bc_out, size_t G, size_t DK, size_t DV, size_t qo_len, size_t kv_len, size_t budget) {
+    static size_t   key[4][6], val[4][2];  // a layer alternates between a few shapes
+    static unsigned next;
+    const size_t    now[6] = { G, DK, DV, qo_len, kv_len, budget };
+    for (int i = 0; i < 4; ++i) {
+        if (val[i][0] && memcmp(key[i], now, sizeof(now)) == 0) {
+            *Br_out = val[i][0];
+            *Bc_out = val[i][1];
+            return 0;
+        }
+    }
+    const size_t rows = hex_align_up(qo_len, HMX_FP16_TILE_N_ROWS), Bc_max = kv_len > 64 ? hex_align_down(kv_len - 1, 64) : 0;
+    size_t       best_cost = SIZE_MAX, best_Br = 0, best_Bc = 0;
+    for (size_t Br = rows; Bc_max && Br; Br -= HMX_FP16_TILE_N_ROWS) {
+        size_t Bc = Bc_max;
+        while (Bc && fa_look_vtcm_usage(G, DK, DV, Br, Bc, true) > budget) {
+            Bc -= 64;
+        }
+        if (!Bc) {
+            continue;
+        }
+        const size_t n_qb = hmx_ceil_div(rows, Br), n_kb = hmx_ceil_div(kv_len, Bc), cost = FA_PIPE_COST(n_qb, n_kb, G * rows);
+        if (cost <= best_cost) {  // equal cost: the smaller row block, so the row blocks are about the same size too
+            best_cost = cost;
+            best_Br   = Br;
+            best_Bc   = hex_align_up(hmx_ceil_div(kv_len, n_kb), 64);
+        }
+    }
+    if (!best_Br) {
+        return -1;
+    }
+    memcpy(key[next], now, sizeof(now));
+    *Br_out = val[next][0] = best_Br;
+    *Bc_out = val[next][1] = best_Bc;
+    next    = (next + 1) % 4;
     return 0;
 }
 
@@ -359,13 +404,18 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     const uint32_t G = neq2 / n_kv_heads, n_threads = octx->n_threads;
 
     size_t Br, Bc;
-    if (fa_look_find_chunk_size(&Br, &Bc, G, DK, DV, neq1, nek1, ctx->vtcm_size) != 0) {
+#if __HVX_ARCH__ < 79
+    const bool pipe_blk = octx->op_params[8] == 37 && neq3 == 1;
+#else
+    const bool pipe_blk = false;  // v79 and up keep the search their numbers were measured with
+#endif
+    if ((pipe_blk ? fa_look_find_chunk_size_pipe : fa_look_find_chunk_size)(&Br, &Bc, G, DK, DV, neq1, nek1, ctx->vtcm_size) != 0) {
         return -1;
     }
     const bool   fused   = octx->op_params[8] >= 11;  // variant 11: softmax and both packs in one worker dispatch
     const size_t br_want = (size_t) octx->op_params[12], bc_want = (size_t) octx->op_params[13];
     if (br_want && bc_want && br_want % hmx_ceil_div(HMX_FP16_TILE_N_ROWS, G) == 0 && bc_want % 64 == 0 && bc_want < nek1 &&
-        fa_look_vtcm_usage(G, DK, DV, br_want, bc_want) <= ctx->vtcm_size) {
+        fa_look_vtcm_usage(G, DK, DV, br_want, bc_want, pipe_blk) <= ctx->vtcm_size) {
         Br = br_want;
         Bc = bc_want;
     }
