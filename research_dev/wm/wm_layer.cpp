@@ -12,6 +12,7 @@
 // WM_BALLAST_MB=N: N MB of unused buffers (256 MB each) are allocated before all others.
 // WM_BUF_LAYERS=N (with WM_LAYERS): N layers' fp16 tensors share one buffer (default 1: a buffer per layer).
 // WM_ONE=1: all steps as one graph, one submission to the NPU per pass (one STEP line per pass).
+// WM_REST_MS=R WM_BURST=B (with WM_ONE): R ms of idle after every B passes (default 1).
 // Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=8: a whole layer as one op against its four ops. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
 // WM_WFILL=V: every f16 input (the weights of a linear step with f32 input) holds the one value V, not random numbers.
@@ -909,6 +910,8 @@ int main(int argc, char ** argv) {
         for (ggml_tensor * o : outs) {
             ggml_build_forward_expand(all, o);
         }
+        const int rest_ms = getenv("WM_REST_MS") ? atoi(getenv("WM_REST_MS")) : 0;
+        const int burst   = getenv("WM_BURST") && atoi(getenv("WM_BURST")) > 0 ? atoi(getenv("WM_BURST")) : 1;
         for (int pass = 0; now_ms() < t_end && pass < passes; pass++) {
             const double t0 = now_ms();
             if (ggml_backend_graph_compute(be, all) != GGML_STATUS_SUCCESS) {
@@ -917,6 +920,9 @@ int main(int argc, char ** argv) {
             }
             ggml_backend_synchronize(be);
             printf("STEP %d 0 all_%zu_steps %.3f %.3f 0.000\n", pass, steps.size(), t0, now_ms() - t0);
+            if (rest_ms > 0 && (pass + 1) % burst == 0) {  // stays cold over minutes while the buffers are held
+                usleep(1000 * rest_ms);
+            }
         }
         ggml_backend_free(be);
         return 0;

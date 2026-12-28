@@ -235,3 +235,19 @@ VM settings and display state read the same before and after the reboot (`wm-fas
 `state_post0.txt`); changed: memory layout, swap (1.1 GB used -> 0), the set of running apps.
 The good state does not keep by itself: a minute after my runs the kernel had shrunk the page pools from 4.0 GB to
 0.1 GB, so released buffers go back to everyone. Weights that are to stay fast have to be allocated once and kept.
+
+## Weights kept in one process: the speed holds; two passes over 24 layers
+
+OnePlus 15, 9 - 20 minutes after the reboot, run without waiting for a free phone (the user's instruction); no
+program of another user was seen in any 3 s sample, the clock was never cut.
+
+| 24 Waypoint layers, one op per layer, inside the NPU | result |
+|---|---|
+| two passes per layer (`waypoint_2pass_layer1.txt`), three cold runs | 67.65, 67.75, 69.15 -> 67.75 ms; 24 x 2.677 = 64.2 ms (+5.4 %) |
+| one process for 4 min, bursts of 20 passes, 20 s idle between (`WM_BURST=20 WM_REST_MS=20000`, `hold.py`) | 56.05 - 56.32 ms in 11 bursts of 12 (first 56.31, last 56.32); one burst 53.74 ms |
+| the same for 1 min, 10 s idle | 55.85 - 55.96 ms in 5 bursts of 6; one burst 53.34 ms |
+| the same with the buffers allocated last layer first | 55.91 - 56.01 ms; the fast layers are the last 12, not the first 11 |
+
+Kept weights keep their speed (+6.4 % over 52.8 ms, 11 layers at 2.20 - 2.28 ms, 13 at 2.35 - 2.55 ms). The split
+follows the memory, not the position in the pass. Not explained: about one burst in twelve runs 4 % faster with 20 - 23
+layers at full speed on the same memory.
