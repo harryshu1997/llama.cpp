@@ -20,14 +20,16 @@ def mlp(k1, H, n2, rows, act, mc, nc1, nc2, ks, name, lay=9):
     par[0] = EPS if lay & 256 else 0
     s = [src(1, k1, H), src(0, k1, rows), src(1, H, n2)] + ([src(0, n2, rows)] if lay & 128 else [])
     return f"29 0 {n2} {rows} 1 1 16 {' '.join(map(str, par))} {len(s)} {' '.join(s)} {name}"
-def attn26(heads, dk, rows, keys, name, br=0, bc=0):
-    """Attention on tile-order tensors (fa-look.h, variant 26): q, k (tiles transposed), v and the output are F16 [heads * dk, rows padded to 32]."""
+def attn26(heads, dk, rows, keys, name, br=0, bc=0, kv_heads=0, mask=0):
+    """Attention on tile-order tensors (fa-look.h, variant 26): q and the output are F16 [heads * dk, rows padded to 32],
+    k (tiles transposed) and v F16 [kv_heads * dk, keys padded to 32]; kv_heads 0 = heads. mask = h: two passes together,
+    the first half of the rows does not see the last h keys, the second half not the first h."""
     import struct
     pad = lambda x: (x + 31) // 32 * 32
-    par = [0] * 16; par[0] = struct.unpack('<i', struct.pack('<f', dk ** -0.5))[0]; par[3] = 10; par[4] = par[5] = heads; par[6] = rows; par[7] = keys; par[8] = 26
-    par[12] = br; par[13] = bc
-    w = heads * dk
-    return f"74 1 {w} {pad(rows)} 1 1 16 {' '.join(map(str, par))} 3 {src(1, w, pad(rows))} {src(1, w, pad(keys))} {src(1, w, pad(keys))} {name}"
+    par = [0] * 16; par[0] = struct.unpack('<i', struct.pack('<f', dk ** -0.5))[0]; par[3] = 10; par[4] = heads; par[5] = kv_heads or heads; par[6] = rows; par[7] = keys; par[8] = 26
+    par[12] = br; par[13] = bc; par[15] = mask
+    w = heads * dk; wk = par[5] * dk
+    return f"74 1 {w} {pad(rows)} 1 1 16 {' '.join(map(str, par))} 3 {src(1, w, pad(rows))} {src(1, wk, pad(keys))} {src(1, wk, pad(keys))} {name}"
 def mlp_bytes(k1, H, n2, mc, nc1, nc2, ks):  # fast memory the fused MLP asks for (wm_mlp)
     Hs = H // ks
     return 2 * nc1 * k1 * 2 + 2 * nc2 * Hs * 2 + mc * k1 * 2 + mc * Hs * 2 + -(-n2 // nc2) * mc * nc2 * 2 + 16 * k1 * 4 + 16384
@@ -39,5 +41,5 @@ if __name__ == '__main__':
     assert lin(1536, 1536, 2640, 0, 0, 0, 'q_m2640') == L['q_m2640']
     assert lin(8960, 1536, 2640, 3, 864, 64, 'down_m2640_ks8_mc864_nc64_lay3', ks=8) == L['down_m2640_ks8_mc864_nc64_lay3'], L['down_m2640_ks8_mc864_nc64_lay3']
     assert mlp(2048, 9216, 2048, 12090, 0, 512, 64, 64, 4, 'x').startswith('29 0 2048 12090 1 1 16 0 0 0 0 0 0 0 64 9 4 512 64 0 0 0 0 3 1 2048 9216 1 1 2 4096 37748736 37748736 0 2048 12090')
-    assert attn26(16, 128, 12090, 12209, 'x').startswith('74 1 2048 12096 1 1 16 1035273459 0 0 10 16 16 12090 12209 26 0 0 0 0 0 0 0 3 1 2048 12096 1 1 2 4096 49545216 49545216 1 2048 12224')
+    assert attn26(16, 128, 12090, 12209, 'x', 768, 832, kv_heads=8).startswith('74 1 2048 12096 1 1 16 1035273459 0 0 10 16 8 12090 12209 26 0 0 0 768 832 0 0 3 1 2048 12096 1 1 2 4096 49545216 49545216 1 1024 12224 1 1 2 2048 25034752 25034752 1 1024')
     print('gen_steps self-check OK')

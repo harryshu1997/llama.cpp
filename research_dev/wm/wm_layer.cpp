@@ -7,7 +7,7 @@
 //   STEP pass index name start_ms(wall clock) run_ms sensor_read_ms sensor values...
 // A step name with "_linkK" (and "_lsS", default source 1, attention 0) takes the output tensor of op step K as its source
 // S: the hand-off then goes through the same memory on the phone, with no host in between.
-// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=2: tile-order layouts (op param 8),
+// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
 // WM_WFILL=V: every f16 input (the weights of a linear step with f32 input) holds the one value V, not random numbers.
 // WM_WZERO=P: a share P of the f16 inputs, at random places, is 0 (the others keep their random values). WM_XFILL=V: every f32 input = V.
@@ -599,17 +599,64 @@ int main(int argc, char ** argv) {
         ggml_backend_free(be);
         return bad ? 7 : 0;
     }
+    if (check == 7) {  // step 0: tile-order attention for one pass; step 1: the same for two passes in one call (2x the query
+        // rows, h more keys, op param 15 = h). Pass 1 = first half of the rows on the keys without the last h, pass 2 = second
+        // half on the keys without the first h: each computed by step 0 on its slice of step 1's inputs.
+        ggml_tensor * a = outs[0], * b = outs[1];
+        const size_t  qb = ggml_nbytes(a->src[0]), ob = ggml_nbytes(a);
+        const int64_t h = b->src[1]->ne[1] - a->src[1]->ne[1];  // the mask of step 1 (op param 15) must hide exactly these
+        if (steps.size() != 2 || ggml_nbytes(b->src[0]) != 2 * qb || ggml_nbytes(b) != 2 * ob || h <= 0 || h % 32) {
+            printf("CHECK two passes: the two steps do not fit: FAIL\n");
+            return 7;
+        }
+        std::vector<uint8_t> in[3], y(2 * ob), z(2 * ob, 0);
+        for (int si = 0; si < 3; si++) {
+            in[si].resize(ggml_nbytes(b->src[si]));
+            ggml_backend_tensor_get(b->src[si], in[si].data(), 0, in[si].size());
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            ggml_backend_tensor_set(a->src[0], in[0].data() + pass * qb, 0, qb);
+            for (int si = 1; si < 3; si++) {  // keys and values by row tile: pass 2 starts h / 32 row tiles later
+                const size_t tile_row = (size_t) (a->src[si]->ne[0] / 32) * 2048;
+                ggml_backend_tensor_set(a->src[si], in[si].data() + pass * (h / 32) * tile_row, 0, ggml_nbytes(a->src[si]));
+            }
+            ggml_backend_tensor_set(a, z.data(), 0, ob);  // zeros: an op the NPU refuses writes nothing
+            ggml_backend_graph_compute(be, steps[0].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(a, y.data() + pass * ob, 0, ob);
+        }
+        ggml_backend_tensor_set(b, z.data(), 0, 2 * ob);
+        ggml_backend_graph_compute(be, steps[1].gf);
+        ggml_backend_synchronize(be);
+        ggml_backend_tensor_get(b, z.data(), 0, 2 * ob);
+        int bad = 0;
+        for (int pass = 0; pass < 2; pass++) {  // same tile order on both sides: compare value by value
+            const ggml_fp16_t * py = (const ggml_fp16_t *) (y.data() + pass * ob), * pz = (const ggml_fp16_t *) (z.data() + pass * ob);
+            double err = 0, ref = 0, mx = 0;
+            for (size_t j = 0; j < ob / 2; j++) {
+                const double d = (double) ggml_fp16_to_fp32(pz[j]) - ggml_fp16_to_fp32(py[j]);
+                err += d * d, ref += (double) ggml_fp16_to_fp32(py[j]) * ggml_fp16_to_fp32(py[j]), mx = fabs(d) > mx ? fabs(d) : mx;
+            }
+            const bool ok = ref > 0 && err / ref < 1e-5 && err == err;
+            bad += !ok;
+            printf("CHECK %s, pass %d against %s on its own keys: %zu values, error %.3g of the signal, largest difference %.3g (rms of the reference %.3g): %s\n",
+                   steps[1].name.c_str(), pass + 1, steps[0].name.c_str(), ob / 2, err / ref, mx, sqrt(ref / (ob / 2)), ok ? "OK" : "FAIL");
+        }
+        ggml_backend_free(be);
+        return bad ? 7 : 0;
+    }
     if (check == 6) {  // pairs: one step on m rows and on 2m rows; both halves of the 2m-row output must equal the m-row output
         int bad = 0;
         for (size_t i = 0; i + 1 < steps.size(); i += 2) {
             ggml_tensor * a = outs[i], * b = outs[i + 1];
             for (int k = 0; k < GGML_MAX_SRC && a->src[k] && b->src[k]; k++) {  // the m-row f32 inputs, twice, into the 2m-row inputs
                 ggml_tensor * sa = a->src[k], * sb = b->src[k];
-                if (sa->type == GGML_TYPE_F32 && sb->type == GGML_TYPE_F32 && sa->ne[0] == sb->ne[0] && 2 * sa->ne[1] == sb->ne[1]) {
-                    std::vector<float> v(ggml_nelements(sa));
-                    ggml_backend_tensor_get(sa, v.data(), 0, v.size() * 4);
-                    ggml_backend_tensor_set(sb, v.data(), 0, v.size() * 4);
-                    ggml_backend_tensor_set(sb, v.data(), v.size() * 4, v.size() * 4);
+                // f32 rows, or fp16 in tile order (m a multiple of 32: whole row tiles): the m-row bytes twice
+                if (sa->type == sb->type && sa->ne[0] == sb->ne[0] && 2 * sa->ne[1] == sb->ne[1]) {
+                    std::vector<uint8_t> v(ggml_nbytes(sa));
+                    ggml_backend_tensor_get(sa, v.data(), 0, v.size());
+                    ggml_backend_tensor_set(sb, v.data(), 0, v.size());
+                    ggml_backend_tensor_set(sb, v.data(), v.size(), v.size());
                 }
             }
             const bool    f16 = a->type == GGML_TYPE_F16;  // tile-order fp16 output [n, rows padded to 32]

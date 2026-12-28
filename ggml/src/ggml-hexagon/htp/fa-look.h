@@ -330,6 +330,9 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     //   dst F16 [heads * DV, query rows padded to 32]   as a linear layer reads it
     // op params 4..7 = heads, kv heads, query rows, keys.  The G heads of a key / value head are stacked in the row block
     // (each on whole row tiles), not interleaved row by row.
+    // op param 15 = h > 0: two query groups, the first and the second half of the query rows (two passes over the same
+    // weights computed together, the second pass one frame later): the first group does not see the last h keys, the
+    // second not the first h keys.  Their scores are set to the lowest fp16 before the softmax, which gives P = 0.
     const bool tio = octx->op_params[8] == 26;
     if (tio) {
         neq2 = (uint32_t) octx->op_params[4], n_kv_heads = (uint32_t) octx->op_params[5];
@@ -359,7 +362,9 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     }
     const size_t   g_br  = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
     const uint32_t n_blk = (nek1 + Bc - 1) / Bc;
-    if (n_blk < 2 || (tio && Br % 32)) {
+    const uint32_t mask_h = tio ? (uint32_t) octx->op_params[15] : 0;
+    // every row needs a visible key in the first key block: a block of hidden keys only would give P = 1 there
+    if (n_blk < 2 || (tio && Br % 32) || (mask_h && (mask_h % 32 || neq1 % 64 || mask_h >= Bc))) {
         return -1;
     }
 
@@ -557,6 +562,17 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                         const bool     has_k2  = b + 2 < n_blk;
 
                         hmx_queue_pop(hq);  // QK(b)
+                        if (mask_h) {  // hidden keys of each query group inside this key block, whole score tiles
+                            for (uint32_t rt = 0; rt < G * q_rt; ++rt) {
+                                const bool   second = q_start / 32 + rt % q_rt >= neq1 / 64;
+                                const size_t lo = hex_smax(second ? 0 : nek1 - mask_h, (size_t) b * Bc);
+                                const size_t hi = hex_smin(second ? mask_h : nek1, (size_t) b * Bc + kv_rows);
+                                if (lo < hi) {
+                                    hvx_splat_u16_a(sp_tiles[b & 1] + (rt * n_tiles_per_bc + (lo - (size_t) b * Bc) / 32) * HMX_FP16_TILE_N_ELMS, 0xfbff,
+                                                    (uint32_t) ((hi - lo) / 32 * HMX_FP16_TILE_N_ELMS));
+                                }
+                            }
+                        }
                         FA_LAP(4);
                         if (has_k2) {
                             LOOK_T_K(b + 2);
