@@ -3,13 +3,13 @@
 //   convolution for one output picture and kt = 1 a plain 3 x 3 one
 // Pictures are F16 in tile order, one matrix row per pixel: x [c, kt * W * H], W a multiple of 32. The weights are the matrix
 // of the same product after an explicit unfold: F16 in tile order [kt * 9 * c, n], inputs ordered (picture, dy, dx, channel).
-// op params: [1] W, [2] H, [3] kt, [4] 1, 2 = the fast algorithms below, [5] steps fused with them, [11] output channels per pass over the picture.
+// op params: [1] W, [2] H, [3] kt, [4] 1, 2 = the fast algorithms below, 3 = 1 x 1, 4 = packing, [5] steps fused with them, [11] output channels per pass over the picture.
 //
 // Nothing is unfolded in memory. A row or a picture up or down is another tile address; only a step to the left or right
 // moves pixels inside a tile, so fast memory holds every input tile three times (shifted by -1, 0, +1 pixels). A ring of
 // WC_R picture rows slides down the picture: rows y - 1 .. y + 1 are read by the matrix unit, y + 2 is being shifted by the
 // vector threads, y + 3 is on its way from memory. The weights (0.5 - 2.7 MB per pass) stay in fast memory for the pass.
-// shortcut: the direct form has no fused steps; W a multiple of 32 (44 x 80 pictures need padding); add when a decoder is wired up.
+// shortcut: the direct form has no fused steps, ring or upsampling; add if a decoder ever needs it (vae_export.py uses the fast forms).
 #ifndef WM_CONV_H
 #define WM_CONV_H
 
@@ -102,7 +102,12 @@ static void wc_shift_fn(unsigned int n, unsigned int i, void * data) {
 //   1  the new pictures (the last 1 or 2 of x) come raw from src[3]; norm and SiLU run on them in fast memory, once, and the
 //      result is written into x: the next output channels and the next pictures read it there (the decoder's picture cache)
 //   2  every picture of x is raw and goes through norm and SiLU on the way in, nothing is written back (needs nc = n)
-//   4  bias        8  dst += the last source (same shape)
+//   4  bias        8  dst += the last source (same shape; dst itself is allowed)
+//   16 x is half as wide and high: nearest 2x upsampling in front of the convolution (kt = 1, no norm)
+// op param [6]: x is a ring of ne[1] / (W H) pictures and the oldest one read is picture [6] of it. The new pictures of a video
+// decoder overwrite the oldest ones; with one pass over the output channels (nc = n) the ring may be as short as 2 pictures.
+// op param [7]: picture width without its padding (0 = W): results beyond it are written as zeros, so a padded picture has the
+// zero border the convolution expects (norm and SiLU keep zeros).
 // src[2] = F16 [c + n]: gamma of the c inputs, bias of the n outputs (read with any of 1, 2, 4).
 #define WX_R 4
 
@@ -207,6 +212,8 @@ typedef struct {
     atomic_uint        n_done;         // threads through with their share of act: the sums read neighbour tiles
     void (*after_act)(void *);         // run once on the calling thread then
     void *             after_arg;
+    bool               up;             // raw holds half as many pixels per row, every one is used twice
+    uint32_t           cut;            // vectors of the last row tile that belong to the picture
 } wx_vec_t;
 
 static void wx_vec_fn(unsigned int n, unsigned int i, void * data) {
@@ -327,6 +334,9 @@ static void wx_vec_fn(unsigned int n, unsigned int i, void * data) {
 #define M(p_, j) m[(p_) * ps + (j)]
             WX_RESULTS(M, ID, o);
 #undef M
+            for (uint32_t j = x + 1 == wt ? a->cut : 16; j < 16; ++j) {
+                o[j] = zero;
+            }
         }
     } else if (a->prod) {
         const uint32_t all = 2 * wt * nt;
@@ -345,6 +355,9 @@ static void wx_vec_fn(unsigned int n, unsigned int i, void * data) {
             }
 #undef M
 #undef D
+            for (uint32_t j = x + 1 == wt ? a->cut : 16; j < 16; ++j) {
+                o[j] = zero;
+            }
         }
     }
     if (a->act) {
@@ -355,7 +368,19 @@ static void wx_vec_fn(unsigned int n, unsigned int i, void * data) {
             a->after_act(a->after_arg);
         }
     }
-    if (a->raw && !a->pair) {
+    if (a->raw && a->up) {  // vector v of row tile x = pixel 16 x + v of the small picture, twice
+        const uint32_t all = wt * ct;
+        const size_t   ps  = (size_t) a->wb * ct * 16;
+        for (uint32_t u = all * i / n; u < all * (i + 1) / n; ++u) {
+            const uint32_t     c = u % ct, x = u / ct;
+            const HVX_Vector * m = a->raw + (size_t) ((x / 2) * ct + c) * 16 + (x % 2) * 8;
+            const HVX_Vector * q = x % 2 ? m - 1 : m + 15 - nb, * e = x % 2 ? m - 8 + nb : m + 8;  // vectors before and after
+            HVX_Vector *       o = a->sums + ((size_t) (x / 4) * ct + c) * 16 + (x % 4) * 4;
+#define M(v) ((v) & 1 ? Q6_Vh_vshuffo_VhVh(m[(v) >> 1], m[(v) >> 1]) : Q6_Vh_vshuffe_VhVh(m[(v) >> 1], m[(v) >> 1]))
+            WX_SUMS(M, ID, x ? Q6_Vh_vshuffo_VhVh(*q, *q) : zero, x + 1 < wt ? Q6_Vh_vshuffe_VhVh(*e, *e) : zero, o, ps);
+#undef M
+        }
+    } else if (a->raw && !a->pair) {
         const uint32_t all = a->kt * wt * ct;
         const size_t   ps  = (size_t) a->wb * a->kt * ct * 16;  // vectors from one point to the next
         for (uint32_t u = all * i / n; u < all * (i + 1) / n; ++u) {
@@ -435,18 +460,29 @@ static void wx_job_fn(void * data) {
     g_wm_ph[1] += hex_get_cycles() - t0;
 }
 
+// n pictures' rows between fast memory (side by side) and a ring of R pictures, from picture first on
+static uint32_t wx_ring(wm_dma_t * d, uint8_t * fast, uint8_t * ring, uint32_t first, uint32_t R, uint32_t n, size_t pic, size_t row, bool back) {
+    uint32_t seq = 0;
+    for (uint32_t i = 0, k; i < n; i += k) {
+        const uint32_t at = (first + i) % R;
+        k                 = pic >> 24 ? 1 : hex_smin(n - i, R - at);  // the engine's strides have 24 bits
+        seq = back ? wm_push(d, ring + at * pic, fast + i * row, pic, row, row, k) : wm_push(d, fast + i * row, ring + at * pic, row, pic, row, k);
+    }
+    return seq;
+}
+
 typedef struct {
     wm_dma_t * d;
     uint8_t *  dst;
     void *     src;
     size_t     pic, row;
-    uint32_t   n;
+    uint32_t   first, R, n;
     uint32_t * seq;
 } wx_back_t;
 
 static void wx_back_fn(void * p) {
     const wx_back_t * b = (const wx_back_t *) p;
-    *b->seq = wm_push(b->d, b->dst, b->src, b->pic, b->row, b->row, b->n);
+    *b->seq = wx_ring(b->d, (uint8_t *) b->src, b->dst, b->first, b->R, b->n, b->pic, b->row, true);
 }
 
 static int wm_conv_x4(struct htp_ops_context * octx, uint32_t W, uint32_t H, uint32_t kt, uint32_t c, uint32_t n, uint32_t nc, bool pair, uint32_t fuse) {
@@ -456,7 +492,11 @@ static int wm_conv_x4(struct htp_ops_context * octx, uint32_t W, uint32_t H, uin
     const uint32_t pics = pair ? 4 : kt, opics = pair ? 2 : 1;  // pictures read and made
     const uint32_t n_act = (fuse & 2) ? pics : (fuse & 1) ? opics : 0, old = pics - n_act;
     const uint8_t * const rd = (fuse & 1) ? (const uint8_t *) octx->src[3]->data : NULL, * const res = (fuse & 8) ? (const uint8_t *) octx->src[(fuse & 1) ? 4 : 3]->data : NULL;
-    const size_t   row = (size_t) wt * ct * WM_TILE, slot = (size_t) np * wbt * run * WM_TILE, p_size = (size_t) np * wbt * (nc / 32) * WM_TILE, o_size = (size_t) opics * wt * (nc / 32) * WM_TILE;
+    const bool     up = fuse & 16;
+    const uint32_t swt = up ? hmx_ceil_div(W / 2, 32) : wt, sh = up ? H / 2 : H;  // the pictures of x: row tiles and rows
+    const size_t   row = (size_t) swt * ct * WM_TILE, pic = sh * row;
+    const uint32_t R = x->ne[1] / (swt * 32 * sh), first = (uint32_t) octx->op_params[6], valid = octx->op_params[7] ? (uint32_t) octx->op_params[7] : W;
+    const size_t   slot = (size_t) np * wbt * run * WM_TILE, p_size = (size_t) np * wbt * (nc / 32) * WM_TILE, o_size = (size_t) opics * wt * (nc / 32) * WM_TILE;
     uint8_t *       p      = (uint8_t *) ctx->vtcm_base;
     uint8_t * const ring   = vtcm_seq_alloc(&p, WX_R * slot);
     uint8_t * const raw    = vtcm_seq_alloc(&p, 2 * pics * row);
@@ -473,7 +513,7 @@ static int wm_conv_x4(struct htp_ops_context * octx, uint32_t W, uint32_t H, uin
         ((__fp16 *) gb)[2 * i] = ((__fp16 *) gb)[2 * i + 1] = (i < c ? (fuse & 3) : (fuse & 4)) ? ((const __fp16 *) octx->src[2]->data)[i] : (__fp16) 0;
     }
     wm_dma_t        d  = { ctx->dma[0], 0, 0 };
-    const uint8_t * xd = (const uint8_t *) x->data;
+    uint8_t * const xd = (uint8_t *) x->data;
     wx_job_t        job[2];
     uint32_t        in_seq[2] = { 0, 0 }, out_seq[2] = { 0, 0 }, act_seq = 0;
     bool            act = false, back = false;  // this pass: norm and SiLU on the input, and written back
@@ -490,10 +530,10 @@ static int wm_conv_x4(struct htp_ops_context * octx, uint32_t W, uint32_t H, uin
             if ((y) >= 2) {                                                                                                         \
                 wm_wait(&d, act_seq);  /* row y - 2 is still being written back from this place */                                  \
             }                                                                                                                       \
-            in_seq[(y) % 2] = wm_push(&d, WX_RAW(y) + old * row, rd + (size_t) (y) * row, row, (size_t) H * row, row, n_act);       \
+            in_seq[(y) % 2] = wx_ring(&d, WX_RAW(y) + old * row, (uint8_t *) rd + (size_t) (y) * row, 0, n_act, n_act, pic, row, false); \
         }                                                                                                                           \
         if (from_x) {                                                                                                               \
-            in_seq[(y) % 2] = wm_push(&d, WX_RAW(y), xd + (size_t) (y) * row, row, (size_t) H * row, row, from_x);                  \
+            in_seq[(y) % 2] = wx_ring(&d, WX_RAW(y), xd + (size_t) (up ? (y) / 2 : (y)) * row, first, R, from_x, pic, row, false);  \
         }                                                                                                                           \
     } while (0)
 // the sums of input row yi (if inside the picture) and the results of output row yo (if any), in one pass of the vector
@@ -510,11 +550,11 @@ static int wm_conv_x4(struct htp_ops_context * octx, uint32_t W, uint32_t H, uin
         WM_LAP(2);                                                                                                                  \
         wx_vec_t v_ = { (yi) < H ? (const HVX_Vector *) WX_RAW(yi) : NULL, (HVX_Vector *) WX_SLOT(yi),                               \
                         (yo) < H ? (const HVX_Vector *) (prod + (size_t) ((yo) % 2) * p_size) : NULL, (HVX_Vector *) (out + (size_t) ((yo) % 2) * o_size), \
-                        wt, wbt, kt, ct, (cols), pair, res != NULL, NULL, n_act, gb, gb + ct + n0 / 32, 0, NULL, NULL };                             \
+                        wt, wbt, kt, ct, (cols), pair, res != NULL, NULL, n_act, gb, gb + ct + n0 / 32, 0, NULL, NULL, up, hmx_ceil_div(valid % 32 ? valid % 32 : 32, 2) };                             \
         if (act && (yi) < H) {                                                                                                      \
             v_.act = (HVX_Vector *) (WX_RAW(yi) + old * row);                                                                       \
             if (back) {  /* the write-back starts while the sums are being made */                                                  \
-                wb = (wx_back_t) { &d, (uint8_t *) x->data + ((size_t) old * H + (yi)) * row, v_.act, (size_t) H * row, row, n_act, &act_seq }; \
+                wb = (wx_back_t) { &d, xd + (size_t) (yi) * row, v_.act, pic, row, first + old, R, n_act, &act_seq }; \
                 v_.after_act = wx_back_fn, v_.after_arg = &wb;                                                                      \
             }                                                                                                                       \
         }                                                                                                                           \
@@ -591,6 +631,153 @@ static int wm_conv_x4(struct htp_ops_context * octx, uint32_t W, uint32_t H, uin
     return 0;
 }
 
+// 1 x 1 convolution over kt pictures of a ring (op param [4] = 3), with bias: every output pixel = W . (its channels in the kt
+// pictures, 1). Weights [kt * c + 32, n], the last 32 inputs are the bias tile (its first input holds the bias). When n is a
+// multiple of the channels of dst, the outputs are that many pictures one after the other (a time convolution that doubles the
+// number of pictures).
+typedef struct {
+    __fp16 *       c;
+    const __fp16 * a, * one, * b, * scales;
+    uint32_t       wt, kt, ct, nt;
+} w1_job_t;
+
+static void w1_job_fn(void * data) {
+    const w1_job_t * job = (const w1_job_t *) data;
+    const uint32_t   ct = job->ct, range = 2048u * ct - 1;
+    Q6_bias_mxmem2_A((void *) job->scales);
+    for (uint32_t i = 0; i < job->wt; ++i) {
+        const __fp16 * w = job->b;
+        for (uint32_t j = 0; j < job->nt; ++j) {
+            Q6_mxclracc_hf();
+            for (uint32_t t = 0; t < job->kt; ++t, w += (size_t) ct * WM_ELMS) {
+                Q6_activation_hf_mxmem_RR_deep((unsigned int) (job->a + (size_t) (t * job->wt + i) * ct * WM_ELMS), range);
+                Q6_weight_hf_mxmem_RR((unsigned int) w, range);
+            }
+            Q6_activation_hf_mxmem_RR_deep((unsigned int) job->one, 2047);
+            Q6_weight_hf_mxmem_RR((unsigned int) w, 2047);
+            w += WM_ELMS;
+            Q6_mxmem_AR_after_hf(job->c + (size_t) (i * job->nt + j) * WM_ELMS, 0);
+        }
+    }
+}
+
+static int wm_conv_1(struct htp_ops_context * octx, uint32_t W, uint32_t H, uint32_t kt) {
+    struct htp_context * const      ctx = octx->ctx;
+    const struct htp_tensor * const w = octx->src[0], * const x = octx->src[1], * const dst = octx->dst;
+    const uint32_t c = x->ne[0], n = w->ne[1], nd = dst->ne[0], wt = W / 32, ct = c / 32, nt = n / 32, K = kt * ct + 1;
+    if (!wm_tensor_ok(x, true, c) || !wm_tensor_ok(dst, true, nd) || c % 32 || nd % 32 || n % nd || ct > 32 || w->ne[0] != K * 32 || x->ne[1] % (W * H) ||
+        x->ne[1] < kt * W * H || dst->ne[1] != n / nd * W * H) {
+        WM_FAIL("wm-conv: 1 x 1: shapes do not fit: c %u n %u W %u H %u kt %u", c, n, W, H, kt);
+    }
+    const size_t    row = (size_t) wt * ct * WM_TILE, o_size = (size_t) wt * nt * WM_TILE, o_row = (size_t) nd / 32 * WM_TILE;
+    uint8_t *       p      = (uint8_t *) ctx->vtcm_base;
+    __fp16 * const  wv     = (__fp16 *) vtcm_seq_alloc(&p, (size_t) nt * K * WM_TILE);
+    uint8_t * const raw    = vtcm_seq_alloc(&p, 2 * kt * row);
+    uint8_t * const out    = vtcm_seq_alloc(&p, 2 * o_size);
+    __fp16 * const  one    = (__fp16 *) vtcm_seq_alloc(&p, WM_TILE);
+    __fp16 * const  scales = (__fp16 *) vtcm_seq_alloc(&p, 256);
+    if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size) {
+        WM_FAIL("wm-conv: 1 x 1: fast memory overflow");
+    }
+    if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+        return 0;
+    }
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+    for (uint32_t j = 0; j < 16; ++j) {  // rows of (1, 0, 0, ..)
+        ((HVX_Vector *) one)[j] = Q6_V_vand_QR(Q6_Q_vsetq_R(4), 0x3c003c00);
+    }
+    wm_dma_t        d      = { ctx->dma[0], 0, 0 };
+    const uint32_t  first = (uint32_t) octx->op_params[6], R = x->ne[1] / (W * H);
+    uint32_t        in_seq[2] = { 0, 0 }, out_seq[2] = { 0, 0 };
+#define W1_FETCH(y) in_seq[(y) % 2] = wx_ring(&d, raw + (size_t) ((y) % 2) * kt * row, (uint8_t *) x->data + (size_t) (y) * row, first, R, kt, (size_t) H * row, row, false)
+    const uint32_t w_seq = wm_fetch(&d, wv, (const uint8_t *) w->data, K, 0, nt, 0, K);
+    for (uint32_t y = 0; y < hex_smin(H, 2); ++y) {
+        W1_FETCH(y);
+    }
+    wm_wait(&d, w_seq);
+    for (uint32_t y = 0; y < H; ++y) {
+        uint8_t * const o   = out + (size_t) (y % 2) * o_size;
+        w1_job_t        job = { (__fp16 *) o, (const __fp16 *) (raw + (size_t) (y % 2) * kt * row), one, wv, scales, wt, kt, ct, nt };
+        wm_wait(&d, in_seq[y % 2]);
+        if (y >= 2) {
+            wm_wait(&d, out_seq[y % 2]);
+        }
+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(w1_job_fn, &job));
+        hmx_queue_pop(ctx->hmx_queue);
+        for (uint32_t t = 0; t < n / nd; ++t) {
+            out_seq[y % 2] = wm_push(&d, (uint8_t *) dst->data + (size_t) (t * H + y) * wt * o_row, o + t * o_row, o_row, (size_t) nt * WM_TILE, o_row, wt);
+        }
+        if (y + 2 < H) {
+            W1_FETCH(y + 2);
+        }
+    }
+#undef W1_FETCH
+    wm_drain(&d);
+    if (!g_hmx_hold) {
+        hmx_queue_suspend(ctx->hmx_queue);
+    }
+    return 0;
+}
+
+// Rows of a picture padded from [7] to W pixels to rows without padding (op param [4] = 4), or back with zeros in the padding ([5] = 1).
+// src[0] = F16 [c] is added on the way (packing only). Steps of 16 pixels = half a tile, so [7] must be a multiple of 16; the
+// whole picture goes through fast memory at once.
+typedef struct {
+    const HVX_Vector * in;
+    HVX_Vector *       out;
+    const HVX_Vector * add;
+    uint32_t           H, hp, hv, ct;  // half tiles per row: padded, valid
+    bool               back;
+} wp_t;
+
+static void wp_fn(unsigned int n, unsigned int i, void * data) {
+    const wp_t * a = (const wp_t *) data;
+    for (uint32_t y = a->H * i / n; y < a->H * (i + 1) / n; ++y) {
+        for (uint32_t h = 0; h < (a->back ? a->hp : a->hv); ++h) {
+            const uint32_t pad = y * a->hp + h, tight = y * a->hv + h, from = a->back ? tight : pad, to = a->back ? pad : tight;
+            for (uint32_t c = 0; c < a->ct; ++c) {
+                const HVX_Vector * s = a->in + (size_t) (from / 2 * a->ct + c) * 16 + from % 2 * 8;
+                HVX_Vector *       o = a->out + (size_t) (to / 2 * a->ct + c) * 16 + to % 2 * 8;
+                for (int j = 0; j < 8; ++j) {
+                    o[j] = h >= a->hv ? Q6_V_vzero() : a->back ? s[j] : Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(s[j], a->add[c]));
+                }
+            }
+        }
+    }
+}
+
+static int wm_repack(struct htp_ops_context * octx, uint32_t W, uint32_t H) {
+    struct htp_context * const      ctx = octx->ctx;
+    const struct htp_tensor * const add = octx->src[0], * const x = octx->src[1], * const dst = octx->dst;
+    const uint32_t c = x->ne[0], ct = c / 32, valid = (uint32_t) octx->op_params[7];
+    const bool     back = octx->op_params[5] == 1;
+    const uint32_t tight = hex_align_up(valid * H, 32), n_in = back ? tight : W * H, n_out = back ? W * H : tight;
+    const size_t   in_size = (size_t) n_in * c * 2, out_size = (size_t) n_out * c * 2;
+    if (!wm_tensor_ok(x, true, c) || !wm_tensor_ok(dst, true, c) || c % 32 || x->ne[1] != n_in || dst->ne[1] != n_out || !valid || valid % 16 || valid > W ||
+        !add->data || add->type != HTP_TYPE_F16 || add->ne[0] != c || in_size + out_size + (size_t) ct * 128 > ctx->vtcm_size) {
+        WM_FAIL("wm-conv: packing: shapes do not fit: c %u W %u H %u valid %u", c, W, H, valid);
+    }
+    if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+        return 0;
+    }
+    uint8_t *          p   = (uint8_t *) ctx->vtcm_base;
+    uint8_t * const    in  = vtcm_seq_alloc(&p, in_size), * const out = vtcm_seq_alloc(&p, out_size);
+    HVX_Vector * const av  = (HVX_Vector *) vtcm_seq_alloc(&p, (size_t) ct * 128);
+    for (uint32_t i = 0; i < c; ++i) {
+        ((__fp16 *) av)[2 * i] = ((__fp16 *) av)[2 * i + 1] = ((const __fp16 *) add->data)[i];
+    }
+    if (tight != valid * H) {  // the rows that fill the last tile
+        memset(out + out_size - (size_t) ct * WM_TILE, 0, (size_t) ct * WM_TILE);
+    }
+    wm_dma_t     d   = { ctx->dma[0], 0, 0 };
+    const size_t row = (size_t) ct * WM_TILE;
+    wm_wait(&d, wm_push(&d, in, (const uint8_t *) x->data, row, row, row, n_in / 32));
+    wp_t a = { (const HVX_Vector *) in, (HVX_Vector *) out, av, H, W / 16, valid / 16, ct, back };
+    worker_pool_run_func(ctx->worker_pool, wp_fn, &a, octx->n_threads);
+    wm_wait(&d, wm_push(&d, (uint8_t *) dst->data, out, row, row, row, n_out / 32));
+    return 0;
+}
+
 static int wm_conv(struct htp_ops_context * octx) {
     extern int g_mm_nc;
     struct htp_context * const      ctx = octx->ctx;
@@ -599,18 +786,30 @@ static int wm_conv(struct htp_ops_context * octx) {
     if (!w || !x || w->type != HTP_TYPE_F16 || !w->data || w->data % 128 || !W || W % 32 || !H || (kt != 1 && kt != 3) || !nc || nc % 32) {
         WM_FAIL("wm-conv: weights F16 in tile order, W a multiple of 32, 1 or 3 pictures");
     }
+    if (octx->op_params[4] == 3) {
+        return wm_conv_1(octx, W, H, kt);
+    }
+    if (octx->op_params[4] == 4) {
+        return wm_repack(octx, W, H);
+    }
     const uint32_t c = x->ne[0], n = dst->ne[0];
     const uint32_t fast = (uint32_t) octx->op_params[4], pics = fast == 2 ? 4 : kt, opics = fast == 2 ? 2 : 1;
-    if (!wm_tensor_ok(x, true, c) || !wm_tensor_ok(dst, true, n) || c % 32 || n % 32 || nc > n || fast > 2 || (fast == 2 && kt != 3) || x->ne[1] != pics * W * H ||
+    if (!wm_tensor_ok(x, true, c) || !wm_tensor_ok(dst, true, n) || c % 32 || n % 32 || nc > n || fast > 2 || (fast == 2 && kt != 3) || (!fast && x->ne[1] != pics * W * H) ||
         dst->ne[1] != opics * W * H || w->ne[0] != (fast == 2 ? 72 : kt * (fast ? 18 : 9)) * c || w->ne[1] != n) {
         WM_FAIL("wm-conv: shapes do not fit: c %u n %u W %u H %u kt %u nc %u", c, n, W, H, kt, nc);
     }
     const uint32_t fuse = (uint32_t) octx->op_params[5];
     if (fuse) {
         const struct htp_tensor * const gb = octx->src[2], * const raw = (fuse & 1) ? octx->src[3] : NULL, * const res = (fuse & 8) ? octx->src[(fuse & 1) ? 4 : 3] : NULL;
-        if (!fast || fuse > 15 || (fuse & 3) == 3 || ((fuse & 2) && nc != n) || !gb || !gb->data || gb->type != HTP_TYPE_F16 || gb->ne[0] != c + n ||
+        if (!fast || fuse > 31 || (fuse & 3) == 3 || ((fuse & 2) && nc != n) || ((fuse & 16) && (fuse & 3 || kt != 1 || H % 2)) || !gb || !gb->data || gb->type != HTP_TYPE_F16 || gb->ne[0] != c + n ||
             ((fuse & 1) && (!wm_tensor_ok(raw, true, c) || raw->ne[1] != opics * W * H)) || ((fuse & 8) && (!wm_tensor_ok(res, true, n) || res->ne[1] != dst->ne[1]))) {
             WM_FAIL("wm-conv: fused steps %u do not fit", fuse);
+        }
+    }
+    if (fast) {
+        const uint32_t pic = fuse & 16 ? hex_align_up(W / 2, 32) * (H / 2) : W * H, R = x->ne[1] / pic, valid = (uint32_t) octx->op_params[7];
+        if (x->ne[1] % pic || R < ((fuse & 1) && nc == n ? pics - opics : pics) || octx->op_params[6] < 0 || valid > W || valid % 2 || (valid && valid + 32 <= W)) {
+            WM_FAIL("wm-conv: a ring of %u pictures, %u needed, valid width %u of %u", R, pics, valid, W);
         }
     }
     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {

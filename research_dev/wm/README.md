@@ -968,3 +968,49 @@ every value written, no other value touched, pixels of length 0.03 - 30. `WM_CHE
 Real decoder, all of it with the phone's arithmetic simulated on the server CPU (as step 23, against fp32): picture a 64.8 dB
 (90.4 % of the 8-bit values equal, largest step 5), b 70.7 dB (94.8 %, 4); step 23 alone 65.6 / 71.4, official fp16 70.1 / 76.5.
 Not done: upsampling, time_conv, 1 x 1 shortcuts, the middle attention, the head (3 outputs), 44 x 80 pictures, long runs.
+
+## Step 25: the whole Matrix-Game decoder on the NPU, real pictures (`vae_export.py`, `wm_vae.cpp`, `vae_check.py`)
+
+The official Wan 2.1 decoder with its own weights, streaming (picture caches, special first latent), 44 x 80 latents to 352 x 640
+pictures. `vae_export.py` turns the checkpoint into transformed tile-order weights and a list of ops, `wm_vae.cpp` runs it on the
+phone latent by latent, `vae_check.py` compares the pictures with the fp32 decoder. New in `htp/wm-conv.h`:
+- the picture cache is a ring: the new pictures overwrite the oldest ones, nothing is moved (op param 6);
+- nearest 2x upsampling inside the following convolution (op param 5, bit 16): each vector of the small picture is used twice, the
+  large picture never exists in memory;
+- 1 x 1 convolutions and the 3 x 1 x 1 time convolution with their bias (op param 4 = 3);
+- pictures of width 80 are padded to 96, results beyond 80 are written as zeros (op param 7); the middle attention gets the
+  3,520 pixels without the padding (op param 4 = 4) and then runs on the transformer's kernels.
+The first 1 x 1 x 1 convolution (16 channels, 3,520 pixels) and the conversion to 8-bit RGBA run on the CPU (0.7 and 2 ms per latent).
+
+Whole decoder, NPU, 6 latents = 21 pictures, medians of 5 cold starts (range +- 1 %), measured:
+
+| latent | pictures | NPU ms | with the host's work |
+|---|---|---|---|
+| first | 1 | 115 | 117 |
+| second (still at full clock) | 4 | 220 | 222 |
+| third .. sixth | 4 each | 225, 231, 238, 242 | 228, 234, 241, 245 |
+
+Block of 12 pictures (latents 2 - 4): 0.68 s, 56 ms per picture; step 24 had derived 0.60 s without what was missing. The time
+grows inside a run because the heat limiter lowers the clock of the matrix-heavy ops within a second (2036 -> 1710 - 1830 MHz);
+at full clock every op takes what it took alone. Share of one latent:
+
+| part | ms | % |
+|---|---|---|
+| residual blocks 96 channels, 352 x 640 | 71.0 | 31 |
+| residual blocks 192 channels, 176 x 320 | 61.1 | 27 |
+| residual blocks 384 channels, 88 x 160 | 45.8 | 20 |
+| residual blocks 384 channels, 44 x 80 | 13.8 | 6 |
+| three upsampling convolutions | 18.1 | 8 |
+| output convolution | 9.2 | 4 |
+| 192 -> 384 with its shortcut, time convolution, attention, input | 8.8 | 4 |
+
+Accuracy against the fp32 decoder: 65.0 dB (62.9 .. 68.1 per picture), 90.6 % of the 8-bit values equal, largest step 5; official
+fp16 71.3 dB, 95.5 %, 5; the simulation of the phone's arithmetic had said 66.0 dB. Rounding to 8 bits alone is 58.9 dB.
+
+Found on the way: the transfer engine's strides have 24 bits. A 192-channel picture of 176 x 320 is 21.6 MB, so fetching two new
+pictures with one 2-D transfer silently read the second one from a wrong place (steps 23 and 24 timed such pictures, their
+checks used small ones; same bytes, so the times stand). Large pictures are now moved one by one.
+
+Run: `vae_export.py VAE.pth LATENTS.npy DIR`, DIR to the phone, `wm_vae DIR DIR/pics.f16`, `vae_check.py ref ..` and `cmp ..`.
+Checks: `WM_CHECK=10`, `11`, `12` 6 of 6, 10 of 10, 13 of 13. Memory 2.5 GB (2.2 GB pictures and caches).
+Not done: long runs, decoding next to the transformer in one process.
