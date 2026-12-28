@@ -1324,6 +1324,25 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
                     pds[i].pmu[6] = (uint32_t) g_tb[2];
                     pds[i].pmu[7] = (uint32_t) (g_tb[0] >> 10);
                 }
+#ifdef HTP_PROBE_ADDR  // probe (first 64 ops): slots 0, 1, 2, 6 = address here, physical page, breaks, pages of the first input
+                static uint32_t probe_ops;
+                if (probe_ops < 64 && octx->src[0]) {
+                    const uint32_t va = octx->src[0]->data, n = octx->src[0]->size;
+                    uint64_t       pa = qurt_lookup_physaddr_64(va);
+                    uint32_t       brk = 0;  // 4 KB steps where the physical address does not follow the virtual one
+                    pds[i].pmu[0] = va;
+                    pds[i].pmu[1] = (uint32_t) (pa >> 12);
+                    for (uint32_t o = 4096; o < n; o += 4096) {
+                        const uint64_t q = qurt_lookup_physaddr_64(va + o);
+                        brk += q != pa + 4096;
+                        pa = q;
+                    }
+                    pds[i].pmu[2] = brk;
+                    pds[i].pmu[6] = n >> 12;
+                    pds[i].pmu[7] = 0xADD0;
+                    probe_ops++;
+                }
+#endif
             }
         }
 

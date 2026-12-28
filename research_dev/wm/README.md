@@ -172,3 +172,28 @@ free blocks stayed at 32 KB or less and the 24 layers at 65 - 67 ms (one op per 
 run; the kernel's free memory (0.44 GB) lies in unmovable page blocks (4,101 of 7,761), which a compaction cannot
 touch. Waiting between the allocations (`WM_ALLOC_GAP_MS=300`, `1500`) changes nothing either. Open: emptying the
 pools (kernel shrinkers) or a reboot.
+
+## Which memory is fast: not the buffer layout, the pages the kernel hands out
+
+24 Waypoint layers, one op per layer, inside the NPU (`lay24.py`, `addr24.py`; drivers switches `WM_BUF_LAYERS`,
+`WM_BALLAST_MB`; probe library built with `-DHTP_PROBE_ADDR=ON`):
+
+| layout of the 2.3 GB of weights | total | layers at 2.2 - 2.5 ms |
+|---|---|---|
+| a buffer per layer (default) | 64.8 - 67.1 ms | 10 - 11 of 24 |
+| 4 layers per buffer | 66.4 ms | 10 |
+| 12 layers per buffer | 64.2 ms | 11 |
+| one buffer, 24 offsets | 67.2 ms | 10 |
+| a buffer per layer, taken from the heap "system" directly (no rpcmem) | 64.0 ms | 11 |
+
+- On the NPU side every layer's weights are one contiguous range (0 breaks in 22,528 pages), 98 MB apart, all with
+  the same distance between address and physical address. Layers 0, 8, 16 have the same address bits below 16 MB
+  and take 2.23, 2.42, 3.02 ms. Offset and position do not decide the speed.
+- 12 layers alone: 2.66 ms per layer (6 of 12 at 2.20 - 2.47 ms). After 1.3 GB of unused buffers taken first:
+  2.93 ms (4 at 2.43 - 2.45 ms, 8 at 2.8 - 4.0 ms). After 2.6 or 3.8 GB: 3.11 / 2.96 ms, none under 2.6 ms. So the
+  speed belongs to the pages a buffer gets on the host side, and the phone now has about 1.1 GB of good ones
+  (0.4 GB at full speed), whoever asks first.
+- Not available: the heap "qcom,system" (permission denied for the shell user); the page frame numbers of these
+  mappings (`/proc/PID/pagemap` reports them as holes); the NPU's translation entries (`qurt_tlb_entry_query`
+  keeps the library from loading).
+- Open: empty the heap's page pools or reboot, then re-measure; or allocate the weights once, early, and keep them.

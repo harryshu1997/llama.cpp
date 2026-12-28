@@ -9,6 +9,8 @@
 // S: the hand-off then goes through the same memory on the phone, with no host in between.
 // WM_ALLOC_REV=1 (with WM_LAYERS): the layers' buffers are allocated last layer first.
 // WM_ALLOC_GAP_MS=N: wait N ms after every input buffer allocation.
+// WM_BALLAST_MB=N: N MB of unused buffers (256 MB each) are allocated before all others.
+// WM_BUF_LAYERS=N (with WM_LAYERS): N layers' fp16 tensors share one buffer (default 1: a buffer per layer).
 // WM_ONE=1: all steps as one graph, one submission to the NPU per pass (one STEP line per pass).
 // Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=8: a whole layer as one op against its four ops. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
@@ -105,6 +107,7 @@ int main(int argc, char ** argv) {
     std::vector<bool>                    own;  // outputs that another step reads: memory of their own
     std::ifstream                        f(argv[1]);
     const int                            layers = getenv("WM_LAYERS") ? atoi(getenv("WM_LAYERS")) : 1;
+    const int                            buf_layers = getenv("WM_BUF_LAYERS") && atoi(getenv("WM_BUF_LAYERS")) > 0 ? atoi(getenv("WM_BUF_LAYERS")) : 1;
     std::map<std::string, int>           grp;  // input -> buffer: 0 = shared by all layers, 1 + layer = f16 inputs of that layer
     std::vector<std::string>             lines;
     for (std::string line; std::getline(f, line);) {
@@ -151,7 +154,7 @@ int main(int argc, char ** argv) {
             }
             if (!shared.count(k)) {
                 shared[k] = ggml_new_tensor_4d(ctx, (ggml_type) st, sne[0], sne[1], sne[2], sne[3]);
-                grp[k]    = layers > 1 && st == GGML_TYPE_F16 ? 1 + rep : 0;
+                grp[k]    = layers > 1 && st == GGML_TYPE_F16 ? 1 + rep / buf_layers : 0;
             }
             out->src[i] = shared[k];
         }
@@ -200,6 +203,12 @@ int main(int argc, char ** argv) {
     }
     shared_out = GGML_PAD(shared_out, pad);
     out_bytes += shared_out;
+    for (int mb = getenv("WM_BALLAST_MB") ? atoi(getenv("WM_BALLAST_MB")) : 0; mb > 0; mb -= 256) {
+        if (!ggml_backend_alloc_buffer(be, (size_t) 256 << 20)) {  // held to the end, never used: takes memory first
+            fprintf(stderr, "ballast allocation failed\n");
+            return 5;
+        }
+    }
     ggml_backend_buffer_t              b_out = ggml_backend_alloc_buffer(be, GGML_PAD(out_bytes, pad));
     std::vector<ggml_backend_buffer_t> b_ins(gbytes.size(), nullptr);
     const bool                         rev = getenv("WM_ALLOC_REV") != nullptr;  // last layer's buffer first: does a layer's speed follow its memory?
@@ -208,6 +217,9 @@ int main(int argc, char ** argv) {
         b_ins[g] = gbytes[g] ? ggml_backend_alloc_buffer(be, gbytes[g]) : nullptr;
         if (getenv("WM_ALLOC_GAP_MS")) {  // time for the kernel to refill its pool of large pages before the next buffer
             usleep(1000 * atoi(getenv("WM_ALLOC_GAP_MS")));
+        }
+        if (b_ins[g]) {  // which host mapping holds which group's inputs
+            printf("BUF %zu %p %zu\n", g, ggml_backend_buffer_get_base(b_ins[g]), gbytes[g]);
         }
         if ((gbytes[g] && !b_ins[g]) || !b_out) {
             fprintf(stderr, "buffer allocation failed (input buffer %zu of %zu bytes; all inputs %zu, outputs %zu bytes)\n", g, gbytes[g], in_bytes, out_bytes);
