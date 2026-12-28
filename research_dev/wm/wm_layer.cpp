@@ -13,7 +13,7 @@
 // WM_BUF_LAYERS=N (with WM_LAYERS): N layers' fp16 tensors share one buffer (default 1: a buffer per layer).
 // WM_ONE=1: all steps as one graph, one submission to the NPU per pass (one STEP line per pass).
 // WM_REST_MS=R WM_BURST=B (with WM_ONE): R ms of idle after every B passes (default 1).
-// Env: WM_BACKEND=NAME (default HTP0). WM_CHECK=10: convolution pairs (steps/check_conv.txt). WM_CHECK=11: direct and fast convolution (steps/check_convx.txt). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=8: a whole layer as one op against its four ops. WM_CHECK=2: tile-order layouts (op param 8),
+// Env: WM_BACKEND=NAME (default HTP0). WM_CHECK=10: convolution pairs (steps/check_conv.txt). WM_CHECK=11: direct and fast convolution (steps/check_convx.txt). WM_CHECK=12: the fused forms (steps/check_convf.txt). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=8: a whole layer as one op against its four ops. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
 // WM_WFILL=V: every f16 input (the weights of a linear step with f32 input) holds the one value V, not random numbers.
 // WM_WZERO=P: a share P of the f16 inputs, at random places, is 0 (the others keep their random values). WM_XFILL=V: every f32 input = V.
@@ -72,6 +72,26 @@ static inline size_t tile_at(int64_t r, int64_t c, int64_t k) {
 // the same element in a tile written transposed (layout bit 64; what the attention kernel reads keys in)
 static inline size_t tile_at_w(int64_t r, int64_t c, int64_t k) {
     return ((r / 32) * (k / 32) + c / 32) * 1024 + ((c % 32) / 2) * 64 + 2 * (r % 32) + (c & 1);
+}
+
+// Weights [F, N] of the fast convolution (wm-conv.h, param 4 = 1 or 2 = pair) from the plain ones [9 T C, N], both tile order.
+static std::vector<ggml_fp16_t> conv_fast_weights(const std::vector<ggml_fp16_t> & w, int64_t T, int64_t C, int64_t N, int64_t F, bool pair) {
+    const double             G[6][3] = { { 1. / 4, 0, 0 }, { -1. / 6, -1. / 6, -1. / 6 }, { -1. / 6, 1. / 6, -1. / 6 }, { 1. / 24, 1. / 12, 1. / 6 }, { 1. / 24, -1. / 12, 1. / 6 }, { 0, 0, 1 } };
+    const double             U[4][3] = { { 1, 0, 0 }, { .5, .5, .5 }, { .5, -.5, .5 }, { 0, 0, 1 } };
+    std::vector<ggml_fp16_t> g(F * N);
+    for (int64_t n = 0; n < N; n++) {
+        for (int64_t k = 0; k < F; k++) {  // weights are pairs of inputs by outputs, inputs ordered as wm-conv.h says
+            const int64_t c = k % C, t = pair ? 0 : k / C % T, dy = pair ? k / C % 3 : k / C / T % 3, u = pair ? k / C / 3 % 4 : 0, p = pair ? k / C / 12 : k / C / T / 3;
+            double        v = 0;
+            for (int dx = 0; dx < 3; dx++) {
+                for (int64_t s = pair ? 0 : t; s < (pair ? 3 : t + 1); s++) {
+                    v += G[p][dx] * (pair ? U[u][s] : 1) * ggml_fp16_to_fp32(w[tile_at_w(n, ((s * 3 + dy) * 3 + dx) * C + c, 9 * T * C)]);
+                }
+            }
+            g[tile_at_w(n, k, F)] = ggml_fp32_to_fp16((float) v);
+        }
+    }
+    return g;
 }
 
 static double now_ms() {
@@ -892,31 +912,16 @@ int main(int argc, char ** argv) {
     }
     if (check == 11) {  // pairs: the direct convolution, then a fast one (op param 4 = 1 or 2) with the transformed weights of the first; both against double
         int          bad     = 0;                // (param 4 = 2 makes two pictures: the direct step then runs twice, one input picture further)
-        const auto   at      = [](int64_t r, int64_t c, int64_t n) { return (size_t) (((r / 32) * (n / 32) + c / 32) * 1024 + (r % 32) / 2 * 64 + (c % 32) * 2 + (r & 1)); };
-        const auto   wat     = [](int64_t n, int64_t k, int64_t K) { return (size_t) (((n / 32) * (K / 32) + k / 32) * 1024 + (k % 32) / 2 * 64 + (n % 32) * 2 + (k & 1)); };
-        const double G[6][3] = { { 1. / 4, 0, 0 }, { -1. / 6, -1. / 6, -1. / 6 }, { -1. / 6, 1. / 6, -1. / 6 }, { 1. / 24, 1. / 12, 1. / 6 }, { 1. / 24, -1. / 12, 1. / 6 }, { 0, 0, 1 } };
-        const double U[4][3] = { { 1, 0, 0 }, { .5, .5, .5 }, { .5, -.5, .5 }, { 0, 0, 1 } };
         for (size_t i = 0; i + 1 < steps.size(); i += 2) {
             const int32_t *          par = outs[i + 1]->op_params;
             const bool               pair = par[4] == 2;
             const int64_t            W = par[1], H = par[2], T = par[3], C = outs[i + 1]->src[1]->ne[0], N = outs[i]->ne[0], K = 9 * T * C, F = outs[i + 1]->src[0]->ne[0], P = W * H;
-            std::vector<ggml_fp16_t> x(ggml_nelements(outs[i + 1]->src[1])), w(K * N), g(F * N), r[2];
+            std::vector<ggml_fp16_t> x(ggml_nelements(outs[i + 1]->src[1])), w(K * N), r[2];
             ggml_backend_tensor_get(outs[i + 1]->src[1], x.data(), 0, x.size() * 2);
             for (int64_t j = 0; j < K * N; j++) {
                 w[j] = ggml_fp32_to_fp16((float) ((rand() / (double) RAND_MAX * 2 - 1) / sqrt((double) K)));
             }
-            for (int64_t n = 0; n < N; n++) {
-                for (int64_t k = 0; k < F; k++) {  // weights are pairs of inputs by outputs, inputs ordered as wm-conv.h says
-                    const int64_t c = k % C, t = pair ? 0 : k / C % T, dy = pair ? k / C % 3 : k / C / T % 3, u = pair ? k / C / 3 % 4 : 0, p = pair ? k / C / 12 : k / C / T / 3;
-                    double        v = 0;
-                    for (int dx = 0; dx < 3; dx++) {
-                        for (int64_t s = pair ? 0 : t; s < (pair ? 3 : t + 1); s++) {
-                            v += G[p][dx] * (pair ? U[u][s] : 1) * ggml_fp16_to_fp32(w[wat(n, ((s * 3 + dy) * 3 + dx) * C + c, K)]);
-                        }
-                    }
-                    g[wat(n, k, F)] = ggml_fp32_to_fp16((float) v);
-                }
-            }
+            const std::vector<ggml_fp16_t> g = conv_fast_weights(w, T, C, N, F, pair);
             ggml_backend_tensor_set(outs[i]->src[0], w.data(), 0, w.size() * 2);
             ggml_backend_tensor_set(outs[i + 1]->src[0], g.data(), 0, g.size() * 2);
             for (int f = 0; f < 2; f++) {
@@ -940,11 +945,11 @@ int main(int argc, char ** argv) {
                 for (int64_t k = 0; k < K; k++) {
                     const int64_t c = k % C, qx = px + k / C % 3 - 1, qy = py + k / C / 3 % 3 - 1, t = k / C / 9 + o;
                     if (qx >= 0 && qx < W && qy >= 0 && qy < H) {
-                        v += (double) ggml_fp16_to_fp32(x[at((t * H + qy) * W + qx, c, C)]) * ggml_fp16_to_fp32(w[wat(n, k, K)]);
+                        v += (double) ggml_fp16_to_fp32(x[tile_at((t * H + qy) * W + qx, c, C)]) * ggml_fp16_to_fp32(w[tile_at_w(n, k, K)]);
                     }
                 }
                 for (int f = 0; f < 2; f++) {
-                    const double e = ggml_fp16_to_fp32(r[f][at((o * H + py) * W + px, n, N)]) - v;
+                    const double e = ggml_fp16_to_fp32(r[f][tile_at((o * H + py) * W + px, n, N)]) - v;
                     err[f] += e * e;
                 }
                 ref += v * v;
@@ -957,6 +962,101 @@ int main(int argc, char ** argv) {
             const bool ok = sqrt(err[0] / ref) < 1e-3 && sqrt(err[1] / ref) < 4e-3 && far < 0.05 && !unwritten;
             bad += !ok;
             printf("CHECK %s: error against double: direct %.3g, fast %.3g; largest difference of any value %.3g rms: %s\n", steps[i + 1].name.c_str(), sqrt(err[0] / ref), sqrt(err[1] / ref), far, ok ? "OK" : "FAIL");
+        }
+        ggml_backend_free(be);
+        return bad ? 7 : 0;
+    }
+    if (check == 12) {  // fast convolutions with fused norm, SiLU, bias, residual (op param 5) against double precision
+        int        bad = 0;
+        const auto rnd = [](double lim) { return (rand() / (double) RAND_MAX * 2 - 1) * lim; };
+        for (size_t i = 0; i < steps.size(); i++) {
+            ggml_tensor *            o = outs[i], * x = o->src[1], * raw = o->op_params[5] & 1 ? o->src[3] : nullptr;
+            const int32_t *          par = o->op_params;
+            const int                fuse = par[5];
+            const bool               pair = par[4] == 2;
+            const int64_t            W = par[1], H = par[2], T = par[3], C = x->ne[0], N = o->ne[0], K = 9 * T * C, F = o->src[0]->ne[0], P = W * H;
+            const int64_t            pics = pair ? 4 : T, opics = pair ? 2 : 1, first = fuse & 2 ? 0 : fuse & 1 ? pics - opics : pics;  // first picture that comes raw
+            std::vector<ggml_fp16_t> w(K * N), gb(C + N), xs(P * pics * C), rs(raw ? P * opics * C : 0), h(fuse & 8 ? P * opics * N : 0), y(P * opics * N, 0x7e00), back(xs.size());
+            std::vector<double>      act(xs.size());
+            for (auto & v : w) {
+                v = ggml_fp32_to_fp16((float) (rnd(1) / sqrt((double) K)));
+            }
+            for (int64_t k = 0; k < C + N; k++) {
+                gb[k] = ggml_fp32_to_fp16((float) (k < C ? 0.9 + rnd(0.6) : rnd(1)));
+            }
+            for (auto & v : h) {
+                v = ggml_fp32_to_fp16((float) rnd(1));
+            }
+            std::vector<double> px(C);
+            for (int64_t r = 0; r < P * pics; r++) {
+                const bool   is_raw = r / P >= first;
+                const double size = is_raw ? pow(10, rnd(1.5)) : 1;  // pixels of very different length
+                double       ss = 0;
+                for (int64_t c = 0; c < C; c++) {
+                    const ggml_fp16_t v = ggml_fp32_to_fp16((float) rnd(size));
+                    px[c]               = ggml_fp16_to_fp32(v);
+                    ss += px[c] * px[c];
+                    (is_raw && raw ? rs[tile_at(r - first * P, c, C)] : xs[tile_at(r, c, C)]) = v;
+                    if (is_raw && raw) {
+                        xs[tile_at(r, c, C)] = 0x7e00;  // NaN until the kernel writes it
+                    }
+                }
+                for (int64_t c = 0; c < C; c++) {
+                    const double v = is_raw ? px[c] / sqrt(ss / C) * ggml_fp16_to_fp32(gb[c]) : px[c];
+                    act[r * C + c] = is_raw ? v / (1 + exp(-v)) : v;
+                }
+            }
+            const std::vector<ggml_fp16_t> g = conv_fast_weights(w, T, C, N, F, pair);
+            ggml_backend_tensor_set(o->src[0], g.data(), 0, g.size() * 2);
+            ggml_backend_tensor_set(x, xs.data(), 0, xs.size() * 2);
+            ggml_backend_tensor_set(o->src[2], gb.data(), 0, gb.size() * 2);
+            if (raw) {
+                ggml_backend_tensor_set(raw, rs.data(), 0, rs.size() * 2);
+            }
+            if (fuse & 8) {
+                ggml_backend_tensor_set(o->src[raw ? 4 : 3], h.data(), 0, h.size() * 2);
+            }
+            ggml_backend_tensor_set(o, y.data(), 0, y.size() * 2);
+            ggml_backend_graph_compute(be, steps[i].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(o, y.data(), 0, y.size() * 2);
+            ggml_backend_tensor_get(x, back.data(), 0, back.size() * 2);
+            double err = 0, ref = 0, aerr = 0, aref = 0, amax = 0;
+            size_t nan = 0, touched = 0;
+            for (const ggml_fp16_t v : y) {
+                nan += (v & 0x7c00) == 0x7c00;
+            }
+            for (int64_t r = 0; r < P * pics; r++) {  // written back: the new pictures, all of them; everything else unchanged
+                for (int64_t c = 0; c < C; c++) {
+                    const ggml_fp16_t v = back[tile_at(r, c, C)];
+                    if (raw && r / P >= first) {
+                        const double e = ggml_fp16_to_fp32(v) - act[r * C + c];
+                        nan += (v & 0x7c00) == 0x7c00;
+                        aerr += e * e, aref += act[r * C + c] * act[r * C + c], amax = std::max(amax, fabs(e));
+                    } else {
+                        touched += v != xs[tile_at(r, c, C)];
+                    }
+                }
+            }
+            for (int64_t s = 0; s < 6000; s++) {
+                const int64_t n = rand() % N, t0 = rand() % opics, qx = s % 4 == 0 ? (s % 8 ? 0 : W - 1) : rand() % W, qy = s % 4 == 2 ? (s % 8 == 2 ? 0 : H - 1) : rand() % H;
+                double        v = 0;
+                for (int64_t k = 0; k < K; k++) {
+                    const int64_t c = k % C, ax = qx + k / C % 3 - 1, ay = qy + k / C / 3 % 3 - 1, t = k / C / 9 + t0;
+                    if (ax >= 0 && ax < W && ay >= 0 && ay < H) {
+                        v += act[((t * H + ay) * W + ax) * C + c] * ggml_fp16_to_fp32(w[tile_at_w(n, k, K)]);
+                    }
+                }
+                ref += v * v;  // error in units of the convolution alone
+                const size_t j = tile_at((t0 * H + qy) * W + qx, n, N);
+                v += (fuse & 4 ? ggml_fp16_to_fp32(gb[C + n]) : 0) + (fuse & 8 ? ggml_fp16_to_fp32(h[j]) : 0);
+                const double e = ggml_fp16_to_fp32(y[j]) - v;
+                err += e * e;
+            }
+            const bool ok = sqrt(err / ref) < 4e-3 && (!raw || sqrt(aerr / aref) < 1.5e-3) && !nan && !touched;
+            bad += !ok;
+            printf("CHECK %s: error against double: result %.3g, activations written back %.3g (largest %.3g); not written %zu, wrongly written %zu: %s\n", steps[i].name.c_str(), sqrt(err / ref),
+                   raw ? sqrt(aerr / aref) : 0.0, amax, nan, touched, ok ? "OK" : "FAIL");
         }
         ggml_backend_free(be);
         return bad ? 7 : 0;

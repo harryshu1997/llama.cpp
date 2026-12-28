@@ -934,3 +934,37 @@ Rounding a picture to 8 bits alone is 58.9 dB. The phone's rounding is a little 
 random data: 1.6e-3 / 2.3e-3 on the phone, 1.1e-3 / 1.9e-3 simulated); no picture was decoded on the phone yet. The decoder's output does
 not go back into the model (the next block sees latents), so its error does not grow over a long run.
 Not done: everything of the decoder that is no convolution (bias, norm, SiLU, upsampling, attention, picture cache).
+
+## Step 24: norm, SiLU, bias and residual inside the decoder's convolution (`htp/wm-conv.h`, op param 5)
+
+A residual block of the Wan decoder is twice RMS norm - SiLU - 3 x 3 x 3 convolution (+ bias), then + input. As steps of their own the
+norm, the SiLU and the sum each read and write whole pictures. Now one op does all of it:
+- the new pictures come raw, are normalised and activated once in fast memory and written back in passing: the next output channels
+  and the next pictures read them there (the decoder's own picture cache);
+- the bias is added to one of the 24 products (it reaches every output once), the residual when a result tile is written.
+
+SiLU: 16 segments of a quadratic from a table (`silu_table.py`). The polynomial of the transformer kernels is too coarse here: with
+it the decoded picture falls from 70.1 to 62.8 dB, with the table to 68.4 (direct convolutions, official fp16 = 70.1).
+
+NPU alone, cold, ms per output picture, medians of two runs (`convf_decoders.txt`):
+
+| shape | convolution alone | + norm, SiLU, bias | + residual as well |
+|---|---|---|---|
+| 192 -> 192, 176 x 320 | 2.01 | 2.28 | 2.32 |
+| 96 -> 96, 352 x 640 | 1.92 | 2.82 | 2.98 |
+| 384 -> 384, 88 x 160 | 4.01 | 4.11 | 4.13 |
+| 192 -> 384, 88 x 160 | 1.41 | 1.55 | - |
+
+Matrix-Game block of 12 pictures (derived, times x counts): 0.60 s with everything fused; the bare convolutions are 0.50 s, separate
+passes would add at least 0.26 s (bytes / 67 GB/s, the rate the 96-channel kernel reaches), 0.76 s together.
+What limits: 192 and 384 channels the matrix unit, 96 channels the vector threads (activation 40 cycles per vector and thread).
+Two things made the difference: vector code written stage by stage over 2 - 8 vectors (chain by chain every step waits for the one
+before it; the activation took 76 instead of 45 cycles), and the residual queued right behind the write-out of the same
+buffer with the transfer's order bit (8.05 -> 5.95 ms per two pictures at 96 channels).
+
+Checks: `WM_CHECK=12` (`check_convf.txt`) 13 of 13 against double precision: results 1.8 - 2.6e-3, activations written back 5.3e-4,
+every value written, no other value touched, pixels of length 0.03 - 30. `WM_CHECK=10`, `11` 6 of 6 and 10 of 10. Layers unchanged
+(14.40 / 1.63 ms).
+Real decoder, all of it with the phone's arithmetic simulated on the server CPU (as step 23, against fp32): picture a 64.8 dB
+(90.4 % of the 8-bit values equal, largest step 5), b 70.7 dB (94.8 %, 4); step 23 alone 65.6 / 71.4, official fp16 70.1 / 76.5.
+Not done: upsampling, time_conv, 1 x 1 shortcuts, the middle attention, the head (3 outputs), 44 x 80 pictures, long runs.

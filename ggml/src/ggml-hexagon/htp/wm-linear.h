@@ -124,6 +124,12 @@ static inline uint32_t wm_push(wm_dma_t * d, void * dst, const void * src, size_
     return d->pushed++;
 }
 
+// A transfer into fast memory that the transfers queued before it still read
+static inline uint32_t wm_push_after(wm_dma_t * d, void * dst, const void * src, size_t dst_stride, size_t src_stride, size_t row, size_t n_rows) {
+    dma_queue_push_2d_order(d->q, dma_make_ptr(dst, src), dst_stride, src_stride, row, n_rows, 1);
+    return d->pushed++;
+}
+
 static inline void wm_wait(wm_dma_t * d, uint32_t seq) {
     while ((int32_t) (d->popped - seq) <= 0) {
         dma_queue_pop(d->q);

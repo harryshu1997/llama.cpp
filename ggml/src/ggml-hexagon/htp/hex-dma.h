@@ -163,7 +163,8 @@ static inline bool dma_queue_push_single_1d(dma_queue * q, dma_ptr dptr, size_t 
     return true;
 }
 
-static inline bool dma_queue_push_single_2d(dma_queue * q, dma_ptr dptr, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows) {
+// order 1: the transfer starts only when all transfers queued before it are complete (it may overwrite what they read)
+static inline bool dma_queue_push_2d_order(dma_queue * q, dma_ptr dptr, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows, uint32_t order) {
     if (((q->push_idx + 1) & q->idx_mask) == q->pop_idx) {
         FARF(HIGH, "dma-push: queue full\n");
         return false;
@@ -179,7 +180,7 @@ static inline bool dma_queue_push_single_2d(dma_queue * q, dma_ptr dptr, size_t 
     desc->dst_bypass     = dma_dst_l2_bypass_on;
     desc->src_comp       = 0;
     desc->dst_comp       = 0;
-    desc->order          = 0;
+    desc->order          = order;
     desc->done           = 0;
     desc->src_stride     = src_stride;
     desc->dst_stride     = dst_stride;
@@ -212,6 +213,10 @@ static inline bool dma_queue_push_single_2d(dma_queue * q, dma_ptr dptr, size_t 
     // FARF(ERROR, "dma-push: i %u row-size %u nrows %d dst %p src %p\n", q->push_idx, row_size, nrows, dptr.dst, dptr.src);
     q->push_idx = (q->push_idx + 1) & q->idx_mask;
     return true;
+}
+
+static inline bool dma_queue_push_single_2d(dma_queue * q, dma_ptr dptr, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows) {
+    return dma_queue_push_2d_order(q, dptr, dst_stride, src_stride, row_size, nrows, 0);
 }
 
 static inline dma_ptr dma_queue_pop(dma_queue * q) {
