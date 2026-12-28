@@ -1,0 +1,659 @@
+// wm_layer.cpp   replays a list of NPU operators in order, again and again, and logs the phone's sensors after every step.
+// Meant for the operator sequence of one Cosmos 3 Edge transformer layer at world-model size: the steps come from
+// gen_ops.py (same line format as test-backend-ops --test-file: op type ne0..3 n_params p... n_src [type ne0..3 nb0..3]... name).
+// The steps are NOT chained: every step gets random inputs of its real shape (inputs of one shape are shared between
+// steps), and all outputs share one region. The NPU does the same work in the same order as the layer would.
+// A step-file line "sleep US NAME" is an idle step. Usage: wm_layer STEPS.txt SECONDS "SENSOR FILES"; one line per step:
+//   STEP pass index name start_ms(wall clock) run_ms sensor_read_ms sensor values...
+// A step name with "_linkK" (and "_lsS", default source 1, attention 0) takes the output tensor of op step K as its source
+// S: the hand-off then goes through the same memory on the phone, with no host in between.
+// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=2: tile-order layouts (op param 8),
+// see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
+// WM_WFILL=V: every f16 input (the weights of a linear step with f32 input) holds the one value V, not random numbers.
+// WM_WZERO=P: a share P of the f16 inputs, at random places, is 0 (the others keep their random values). WM_XFILL=V: every f32 input = V.
+// WM_WHEAD=P: the first share P of every f16 input (memory order) is 0: the same share of zeros as WM_WZERO, in one block.
+// WM_WMANT=M / WM_XMANT=M: every f16 input / every f32 input keeps only the top M mantissa bits of its fp16 value (mant.h).
+// WM_WQ4=1: every f16 input goes through ggml's Q4_0 and back (16 levels times one fp16 scale per GGUF block = one hidden
+// channel x 32 input channels of a tile; the input is in pack_w order). Applied before WM_WMANT; works with WM_WFILE too.
+// Every run prints the bits that differ between neighbouring f16 input words (memory order), the 12-22 toggle metric.
+// WM_LAYERS=N: the step file is run as N layers in a row; every layer has f16 inputs (weights, history keys and values)
+// of its own in a buffer of its own, the f32 inputs (activations) are shared: the memory and the weight stream of a whole
+// model pass. Prints MEM lines (buffer sizes, process memory).
+// WM_DUMP=PREFIX: run one pass and write the first WM_DUMP_N (default 4M) values of every step's output to PREFIX_<step>.bin, then exit
+// (output comparison between backends: the inputs are the same numbers in every build of this driver).
+// WM_WFILE=PATH: every f16 input takes its values from that raw little-endian fp16 file (memory order): real weights.
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "mant.h"
+#include <algorithm>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+// --- tile order of the NPU's matrix unit (htp_rs/wm-linear.h); host copies for the output checks ---
+// weights: row-major F16 [k per row, n rows] -> [column tile][depth tile][2,048 bytes], vector d / 2 = depths d, d + 1 of 32 columns
+static void pack_w(const ggml_fp16_t * w, ggml_fp16_t * t, int64_t k, int64_t n) {
+    const int64_t kt = k / 32;
+    for (int64_t ct = 0; ct < n / 32; ct++) {
+        for (int64_t ki = 0; ki < kt; ki++) {
+            ggml_fp16_t * tile = t + (ct * kt + ki) * 1024;
+            for (int j = 0; j < 16; j++) {
+                for (int c = 0; c < 32; c++) {
+                    const ggml_fp16_t * row  = w + (ct * 32 + c) * k + ki * 32;
+                    tile[j * 64 + 2 * c]     = row[2 * j];
+                    tile[j * 64 + 2 * c + 1] = row[2 * j + 1];
+                }
+            }
+        }
+    }
+}
+
+// activations: element (row r, column c) of a matrix with k columns: tile (r / 32, c / 32), vector (r % 32) / 2, lane 2 (c % 32) + (r & 1)
+static inline size_t tile_at(int64_t r, int64_t c, int64_t k) {
+    return ((r / 32) * (k / 32) + c / 32) * 1024 + ((r % 32) / 2) * 64 + 2 * (c % 32) + (r & 1);
+}
+
+// the same element in a tile written transposed (layout bit 64; what the attention kernel reads keys in)
+static inline size_t tile_at_w(int64_t r, int64_t c, int64_t k) {
+    return ((r / 32) * (k / 32) + c / 32) * 1024 + ((c % 32) / 2) * 64 + 2 * (r % 32) + (c & 1);
+}
+
+static double now_ms() {
+    timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+struct step {
+    std::string   name;
+    ggml_cgraph * gf;  // null: an idle step of us microseconds (step-file line "sleep US NAME")
+    long          us;
+    int           link = -1, ls = 1;  // name with _linkK: source ls of this step is the output tensor of op step K (a real hand-off)
+};
+
+int main(int argc, char ** argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s STEPS.txt SECONDS \"SENSOR FILES\"\n", argv[0]);
+        return 2;
+    }
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    ggml_backend_load_all();
+    const char *   bn = getenv("WM_BACKEND") ? getenv("WM_BACKEND") : "HTP0";  // GPUOpenCL: a GPU load next to an NPU run
+    ggml_backend_t be = ggml_backend_dev_init(ggml_backend_dev_by_name(bn), nullptr);
+    if (!be) {
+        fprintf(stderr, "no %s backend\n", bn);
+        return 3;
+    }
+    ggml_context * ctx = ggml_init({ 64u << 20, nullptr, true });
+
+    std::vector<step>                    steps;
+    std::map<std::string, ggml_tensor *> shared;  // inputs by type, shape and position among equal inputs of a node
+    std::vector<ggml_tensor *>           outs;
+    std::vector<bool>                    own;  // outputs that another step reads: memory of their own
+    std::ifstream                        f(argv[1]);
+    const int                            layers = getenv("WM_LAYERS") ? atoi(getenv("WM_LAYERS")) : 1;
+    std::map<std::string, int>           grp;  // input -> buffer: 0 = shared by all layers, 1 + layer = f16 inputs of that layer
+    std::vector<std::string>             lines;
+    for (std::string line; std::getline(f, line);) {
+        lines.push_back(line);
+    }
+    for (int rep = 0; rep < layers; rep++) {
+    const int base = (int) outs.size();
+    for (const std::string & line : lines) {
+        if (line.rfind("sleep ", 0) == 0) {
+            step               z = { "", nullptr, 0 };
+            std::istringstream zs(line.substr(6));
+            zs >> z.us >> z.name;
+            steps.push_back(z);
+            continue;
+        }
+        std::istringstream is(line);
+        long               op, type, np, ns;
+        int64_t            ne[4];
+        int32_t            par[16] = { 0 };
+        if (!(is >> op >> type >> ne[0] >> ne[1] >> ne[2] >> ne[3] >> np) || np > 16) {
+            continue;
+        }
+        for (long i = 0; i < np; i++) {
+            is >> par[i];
+        }
+        ggml_tensor * out = ggml_new_tensor_4d(ctx, (ggml_type) type, ne[0], ne[1], ne[2], ne[3]);
+        out->op           = (ggml_op) op;
+        out->flags       |= GGML_TENSOR_FLAG_COMPUTE;  // set by ggml_build_forward_expand in a normal graph; the NPU backend skips nodes without it
+        memcpy(out->op_params, par, sizeof(par));
+        is >> ns;
+        std::map<std::string, int> seen;
+        for (long i = 0; i < ns; i++) {
+            long    st;
+            int64_t sne[4], snb[4];
+            is >> st >> sne[0] >> sne[1] >> sne[2] >> sne[3] >> snb[0] >> snb[1] >> snb[2] >> snb[3];
+            char key[128];
+            snprintf(key, sizeof(key), "%ld:%lld:%lld:%lld:%lld", st, (long long) sne[0], (long long) sne[1], (long long) sne[2], (long long) sne[3]);
+            std::string k = std::string(key) + "#" + std::to_string(seen[key]++);
+            if (op == GGML_OP_MUL_MAT && (par[8] & 1) && i != 1) {
+                k += "t";  // weights in tile order: a tensor of their own, next to the row-major one of the same shape
+            }
+            if (layers > 1 && st == GGML_TYPE_F16) {
+                k += "L" + std::to_string(rep);
+            }
+            if (!shared.count(k)) {
+                shared[k] = ggml_new_tensor_4d(ctx, (ggml_type) st, sne[0], sne[1], sne[2], sne[3]);
+                grp[k]    = layers > 1 && st == GGML_TYPE_F16 ? 1 + rep : 0;
+            }
+            out->src[i] = shared[k];
+        }
+        step s = { "", nullptr, 0 };
+        if (!(is >> s.name)) {
+            fprintf(stderr, "bad step line: %s\n", line.c_str());
+            return 4;
+        }
+        const size_t lk = s.name.find("_link"), lsp = s.name.find("_ls");
+        if (lk != std::string::npos) {
+            s.link = base + atoi(s.name.c_str() + lk + 5);
+            s.ls   = lsp != std::string::npos ? atoi(s.name.c_str() + lsp + 3) : (op == GGML_OP_FLASH_ATTN_EXT ? 0 : 1);
+            if (s.link < 0 || s.link >= (int) outs.size() || s.ls >= ns || outs[s.link]->type != out->src[s.ls]->type ||
+                !ggml_are_same_shape(outs[s.link], out->src[s.ls])) {
+                fprintf(stderr, "bad link in step %s\n", s.name.c_str());
+                return 4;
+            }
+            out->src[s.ls] = outs[s.link];
+            own.resize(outs.size() + 1, false);
+            own[s.link] = true;
+        }
+        own.resize(outs.size() + 1, false);
+        s.gf = ggml_new_graph_custom(ctx, 8, false);
+        ggml_graph_add_node(s.gf, out);
+        steps.push_back(s);
+        outs.push_back(out);
+    }
+    }
+
+    // inputs side by side in one buffer, every output at the start of a second one
+    const size_t pad = 4096;
+    size_t       in_bytes = 0, out_bytes = 0;
+    std::vector<size_t> gbytes(layers + 1, 0), goff(layers + 1, 0);
+    for (auto & kv : shared) {
+        in_bytes += GGML_PAD(ggml_nbytes(kv.second), pad);
+        gbytes[grp[kv.first]] += GGML_PAD(ggml_nbytes(kv.second), pad);
+    }
+    const int check = getenv("WM_CHECK") ? atoi(getenv("WM_CHECK")) : 0;
+    size_t shared_out = 0;  // check 2 and linked outputs: side by side; the other outputs share one region at the start
+    for (size_t i = 0; i < outs.size(); i++) {
+        if (check == 2 || own[i]) {
+            out_bytes += GGML_PAD(ggml_nbytes(outs[i]), pad);
+        } else {
+            shared_out = ggml_nbytes(outs[i]) > shared_out ? ggml_nbytes(outs[i]) : shared_out;
+        }
+    }
+    shared_out = GGML_PAD(shared_out, pad);
+    out_bytes += shared_out;
+    ggml_backend_buffer_t              b_out = ggml_backend_alloc_buffer(be, GGML_PAD(out_bytes, pad));
+    std::vector<ggml_backend_buffer_t> b_ins;
+    for (size_t g = 0; g < gbytes.size(); g++) {
+        b_ins.push_back(gbytes[g] ? ggml_backend_alloc_buffer(be, gbytes[g]) : nullptr);
+        if ((gbytes[g] && !b_ins[g]) || !b_out) {
+            fprintf(stderr, "buffer allocation failed (input buffer %zu of %zu bytes; all inputs %zu, outputs %zu bytes)\n", g, gbytes[g], in_bytes, out_bytes);
+            return 5;
+        }
+    }
+    uint32_t                 x   = 2463534242u;
+    const float              xscale = getenv("WM_XSCALE") ? (float) atof(getenv("WM_XSCALE")) : 1.0f;
+    const char *             wfill  = getenv("WM_WFILL");
+    const char *             xfill  = getenv("WM_XFILL");
+    const float              wzero  = getenv("WM_WZERO") ? (float) atof(getenv("WM_WZERO")) : 0.0f;
+    const float              whead  = getenv("WM_WHEAD") ? (float) atof(getenv("WM_WHEAD")) : 0.0f;
+    const int                wmant  = getenv("WM_WMANT") ? atoi(getenv("WM_WMANT")) : -1;
+    const bool               wq4    = getenv("WM_WQ4") != nullptr;
+    std::vector<uint8_t>     q4(1024 / 32 * 18);  // one tile = 32 Q4_0 blocks (fp16 scale + 16 bytes of codes each)
+    std::vector<float>       g32(1024);
+    size_t                   nq4 = 0, cq4 = 0, tgb = 0, tgn = 0;
+    const int                xmant  = getenv("WM_XMANT") ? atoi(getenv("WM_XMANT")) : -1;
+    size_t                   nwm = 0, nxm = 0, cwm = 0, cxm = 0;  // values rounded, values changed by it
+    if (wmant > 10 || xmant > 10) {
+        fprintf(stderr, "WM_WMANT / WM_XMANT: 0 to 10 mantissa bits\n");
+        return 9;
+    }
+    uint32_t                 zs     = 88172645u;  // places of the zeros: a stream of its own, the values stay those of the random run
+    size_t                   n16 = 0, z16 = 0;
+    FILE *                   wfile = getenv("WM_WFILE") ? fopen(getenv("WM_WFILE"), "rb") : nullptr;
+    unsigned long long       wsum  = 0;
+    if (getenv("WM_WFILE") && !wfile) {
+        fprintf(stderr, "WM_WFILE: cannot open %s\n", getenv("WM_WFILE"));
+        return 9;
+    }
+    if (wfill) {
+        fprintf(stderr, "WM_WFILL: f16 inputs = %g\n", atof(wfill));
+    }
+    const size_t             blk = 1 << 20;
+    std::vector<float>       r32(blk);
+    std::vector<ggml_fp16_t> r16(blk);
+    for (auto & kv : shared) {
+        ggml_tensor * t = kv.second;
+        const int g = grp[kv.first];
+        ggml_backend_tensor_alloc(b_ins[g], t, (char *) ggml_backend_buffer_get_base(b_ins[g]) + goff[g]);
+        goff[g] += GGML_PAD(ggml_nbytes(t), pad);
+        if (wfile && t->type == GGML_TYPE_F16) {
+            rewind(wfile);
+            wsum = 0;
+        }
+        for (size_t done = 0, n = ggml_nelements(t); done < n; done += blk) {  // uniform in [-1, 1], as test-backend-ops
+            const size_t c = n - done < blk ? n - done : blk;
+            for (size_t i = 0; i < c; i++) {
+                x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+                r32[i] = (float) (x >> 8) / 8388608.0f - 1.0f;
+            }
+            if (t->type == GGML_TYPE_F16 && wfill) {
+                r32.assign(blk, (float) atof(wfill));
+            }
+            if (t->type == GGML_TYPE_F32 && xfill) {
+                r32.assign(blk, (float) atof(xfill));
+            }
+            if (t->type == GGML_TYPE_F16 && whead > 0.0f) {
+                const size_t lim = (size_t) (whead * n);
+                for (size_t i = 0; i < c && done + i < lim; i++) {
+                    r32[i] = 0.0f;
+                    z16++;
+                }
+                n16 += c;
+            }
+            if (t->type == GGML_TYPE_F16 && wzero > 0.0f) {
+                for (size_t i = 0; i < c; i++) {
+                    zs ^= zs << 13, zs ^= zs >> 17, zs ^= zs << 5;
+                    if ((zs >> 8) < (uint32_t) (wzero * 16777216.0f)) {
+                        r32[i] = 0.0f;
+                        z16++;
+                    }
+                }
+                n16 += c;
+            }
+            if (t->type == GGML_TYPE_F32 && xscale != 1.0f) {
+                for (size_t i = 0; i < c; i++) {
+                    r32[i] *= xscale;
+                }
+            }
+            if (t->type == GGML_TYPE_F16 && wfile) {
+                if (fread(r16.data(), 2, c, wfile) != c) {
+                    fprintf(stderr, "WM_WFILE: the file is shorter than the %zu values of the input\n", n);
+                    return 9;
+                }
+                for (size_t i = 0; i < c; i++) {
+                    wsum += r16[i];
+                }
+                if (done + c == n) {
+                    fprintf(stderr, "WM_WFILE %s: %zu f16 values, word sum %llu\n", getenv("WM_WFILE"), n, wsum);
+                }
+            } else if (t->type == GGML_TYPE_F16) {
+                ggml_fp32_to_fp16_row(r32.data(), r16.data(), c);
+            } else if (xmant >= 0) {  // the kernel turns the f32 activations into fp16: round what it will see
+                ggml_fp32_to_fp16_row(r32.data(), r16.data(), c);
+                for (size_t i = 0; i < c; i++) {
+                    const ggml_fp16_t v = mant_round(r16[i], xmant);
+                    cxm += v != r16[i];
+                    r16[i] = v;
+                }
+                nxm += c;
+                ggml_fp16_to_fp32_row(r16.data(), r32.data(), c);
+            }
+            if (t->type == GGML_TYPE_F16 && wq4) {
+                if (c % 1024) {
+                    fprintf(stderr, "WM_WQ4: %zu values is not a whole number of tiles\n", c);
+                    return 9;
+                }
+                for (size_t o = 0; o < c; o += 1024) {  // tile word j * 64 + 2 * ch + b -> GGUF block ch, element 2 * j + b
+                    for (int i = 0; i < 1024; i++) {
+                        g32[(i % 64 / 2) * 32 + (i / 64) * 2 + i % 2] = ggml_fp16_to_fp32(r16[o + i]);
+                    }
+                    ggml_quantize_chunk(GGML_TYPE_Q4_0, g32.data(), q4.data(), 0, 1, 1024, nullptr);
+                    ggml_get_type_traits(GGML_TYPE_Q4_0)->to_float(q4.data(), g32.data(), 1024);
+                    for (int ch = 0; nq4 == 0 && o == 0 && ch < 32; ch++) {  // self-check on the first tile: a block holds at most 16 values
+                        std::vector<float> u(g32.begin() + ch * 32, g32.begin() + ch * 32 + 32);
+                        std::sort(u.begin(), u.end());
+                        if (std::unique(u.begin(), u.end()) - u.begin() > 16) {
+                            fprintf(stderr, "WM_WQ4: more than 16 values in a block\n");
+                            return 9;
+                        }
+                    }
+                    for (int i = 0; i < 1024; i++) {
+                        const ggml_fp16_t v = ggml_fp32_to_fp16(g32[(i % 64 / 2) * 32 + (i / 64) * 2 + i % 2]);
+                        cq4 += v != r16[o + i];
+                        r16[o + i] = v;
+                    }
+                }
+                nq4 += c;
+            }
+            if (t->type == GGML_TYPE_F16) {
+                for (size_t i = 0; wmant >= 0 && i < c; i++) {
+                    const ggml_fp16_t v = mant_round(r16[i], wmant);
+                    cwm += v != r16[i];
+                    r16[i] = v;
+                }
+                nwm += wmant >= 0 ? c : 0;
+                for (size_t i = 1; i < c; i++) {
+                    tgb += __builtin_popcount((uint16_t) (r16[i] ^ r16[i - 1]));
+                }
+                tgn += c - 1;
+                ggml_backend_tensor_set(t, r16.data(), done * 2, c * 2);
+            } else {
+                ggml_backend_tensor_set(t, r32.data(), done * 4, c * 4);
+            }
+        }
+    }
+    if (wq4) {
+        fprintf(stderr, "WM_WQ4: %zu f16 inputs, %zu changed\n", nq4, cq4);
+    }
+    if (tgn) {
+        fprintf(stderr, "f16 inputs: %.2f bits differ between neighbouring words\n", (double) tgb / tgn);
+    }
+    if (wmant >= 0 || xmant >= 0) {
+        fprintf(stderr, "WM_WMANT %d: %zu f16 inputs, %zu changed; WM_XMANT %d: %zu f32 inputs, %zu changed\n", wmant, nwm, cwm, xmant, nxm, cxm);
+    }
+    if (wzero > 0.0f || whead > 0.0f || xfill) {
+        fprintf(stderr, "WM_WZERO %g WM_WHEAD %g: %zu of %zu f16 inputs are 0 (%.2f %%); WM_XFILL %s\n", wzero, whead, z16, n16, n16 ? 100.0 * z16 / n16 : 0.0, xfill ? xfill : "off");
+    }
+    size_t o_off = shared_out;
+    for (size_t i = 0; i < outs.size(); i++) {
+        const bool mine = check == 2 || own[i];
+        ggml_backend_tensor_alloc(b_out, outs[i], (char *) ggml_backend_buffer_get_base(b_out) + (mine ? o_off : 0));
+        o_off += mine ? GGML_PAD(ggml_nbytes(outs[i]), pad) : 0;
+    }
+    printf("READY steps %zu inputs %.0f MB outputs %.0f MB\n", steps.size(), in_bytes / 1048576.0, out_bytes / 1048576.0);
+    if (layers > 1) {
+        printf("MEM layers %d: f16 inputs of one layer %.1f MB, of all layers %.1f MB in %d buffers; shared f32 inputs %.1f MB; outputs %.1f MB\n", layers,
+               gbytes[1] / 1048576.0, (in_bytes - gbytes[0]) / 1048576.0, layers, gbytes[0] / 1048576.0, out_bytes / 1048576.0);
+        std::ifstream st("/proc/self/status");
+        for (std::string l; std::getline(st, l);) {
+            if (l.rfind("VmRSS", 0) == 0 || l.rfind("VmHWM", 0) == 0 || l.rfind("RssAnon", 0) == 0 || l.rfind("RssFile", 0) == 0 || l.rfind("RssShmem", 0) == 0) {
+                printf("MEM %s\n", l.c_str());
+            }
+        }
+    }
+
+    // check of the fused activation (env WM_CHECK=1): the steps come in pairs, the same linear layer without and with the
+    // squared ReLU in its output store; the second output must be the clamped square of the first. The plain linear layer
+    // is checked against the phone CPU by test-backend-ops.
+    // check of the tile-order layouts (env WM_CHECK=2). A step with op param 8 = 0 is a reference (stock kernel; a name
+    // with "chain" takes the previous reference output as its input). A step with op param 8 != 0 is tested against the
+    // last reference: its tile-order weights and input are packed here from the row-major tensors of the same shape, and
+    // a tile-order output is unpacked before the comparison.
+    if (check == 2) {
+        int                bad = 0;
+        std::vector<float> yref;
+        int64_t            ref_n = 0, ref_m = 0;
+        auto report = [&](const std::string & name, const std::vector<float> & y, const std::vector<float> & r) {
+            double err = 0, ref = 0, mx = 0, nz = 0;
+            for (size_t j = 0; j < y.size(); j++) {
+                const double e = (double) y[j] - r[j];
+                err += e * e, ref += (double) r[j] * r[j], nz += y[j] != 0;
+                mx = fabs(e) > mx ? fabs(e) : mx;
+            }
+            const bool ok = y.size() == r.size() && ref > 0 && err / ref < 1e-5 && err == err;
+            bad += !ok;
+            printf("CHECK %s: %zu values, %.1f %% non-zero, error %.3g of the signal, largest difference %.3g (rms of the reference %.3g): %s\n",
+                   name.c_str(), y.size(), 100.0 * nz / y.size(), err / ref, mx, sqrt(ref / y.size()), ok ? "OK" : "FAIL");
+        };
+        ggml_tensor *      att_ref = nullptr;
+        std::vector<float> yatt;
+        for (size_t i = 0; i < steps.size(); i++) {
+            ggml_tensor * out = outs[i];
+            const int     lay = out->op_params[8];
+            if (out->op == GGML_OP_FLASH_ATTN_EXT) {
+                // variant 26 (tile-order tensors) against the last other variant: Q, K, V are packed here from its inputs
+                if (lay == 26 && !att_ref) {
+                    printf("CHECK %s: no reference attention step before it: FAIL\n", steps[i].name.c_str());
+                    return 7;
+                }
+                if (lay == 26) {
+                    const int64_t H = out->op_params[4], Hk = out->op_params[5], nq = out->op_params[6], nk = out->op_params[7];
+                    const int64_t DK = out->src[0]->ne[0] / H, DV = out->src[2]->ne[0] / Hk;
+                    if (steps[i].link < 0) {
+                        std::vector<float>       q(ggml_nelements(att_ref->src[0]));
+                        std::vector<ggml_fp16_t> t(ggml_nelements(out->src[0]), 0);
+                        ggml_backend_tensor_get(att_ref->src[0], q.data(), 0, q.size() * 4);
+                        for (int64_t h = 0; h < H; h++) {
+                            for (int64_t r = 0; r < nq; r++) {
+                                for (int64_t d = 0; d < DK; d++) {
+                                    t[tile_at(r, h * DK + d, H * DK)] = ggml_fp32_to_fp16(q[d + DK * (r + nq * h)]);
+                                }
+                            }
+                        }
+                        ggml_backend_tensor_set(out->src[0], t.data(), 0, t.size() * 2);
+                    }
+                    for (int si = 1; si <= 2; si++) {
+                        const int64_t            D = si == 1 ? DK : DV;
+                        std::vector<ggml_fp16_t> a(ggml_nelements(att_ref->src[si])), t(ggml_nelements(out->src[si]), 0);
+                        ggml_backend_tensor_get(att_ref->src[si], a.data(), 0, a.size() * 2);
+                        for (int64_t g = 0; g < Hk; g++) {
+                            for (int64_t r = 0; r < nk; r++) {
+                                for (int64_t d = 0; d < D; d++) {
+                                    t[si == 1 ? tile_at_w(r, g * D + d, Hk * D) : tile_at(r, g * D + d, Hk * D)] = a[d + D * (r + nk * g)];
+                                }
+                            }
+                        }
+                        ggml_backend_tensor_set(out->src[si], t.data(), 0, t.size() * 2);
+                    }
+                    ggml_backend_graph_compute(be, steps[i].gf);
+                    ggml_backend_synchronize(be);
+                    std::vector<ggml_fp16_t> o(ggml_nelements(out));
+                    std::vector<float>       y(yatt.size());
+                    ggml_backend_tensor_get(out, o.data(), 0, o.size() * 2);
+                    for (int64_t r = 0; r < nq; r++) {  // the reference output is [DV, heads, rows]: one row of heads * DV per token
+                        for (int64_t c = 0; c < H * DV; c++) {
+                            y[r * H * DV + c] = ggml_fp16_to_fp32(o[tile_at(r, c, H * DV)]);
+                        }
+                    }
+                    report(steps[i].name, y, yatt);
+                    yref = yatt, ref_n = H * DV, ref_m = nq;  // a following "chain" reference step continues from the reference output
+                } else {
+                    ggml_backend_graph_compute(be, steps[i].gf);
+                    ggml_backend_synchronize(be);
+                    att_ref = out;
+                    yatt.resize(ggml_nelements(out));
+                    ggml_backend_tensor_get(out, yatt.data(), 0, yatt.size() * 4);
+                    yref = yatt, ref_n = out->ne[0] * out->ne[1], ref_m = out->ne[2];
+                    printf("REF %s: variant %d\n", steps[i].name.c_str(), lay);
+                }
+                continue;
+            }
+            if (lay == 0) {
+                if (steps[i].name.find("chain") != std::string::npos) {
+                    if ((size_t) ggml_nelements(out->src[1]) != yref.size()) {
+                        printf("CHECK %s: chain input does not fit the previous reference: FAIL\n", steps[i].name.c_str());
+                        return 7;
+                    }
+                    ggml_backend_tensor_set(out->src[1], yref.data(), 0, yref.size() * 4);
+                }
+                ggml_backend_graph_compute(be, steps[i].gf);
+                ggml_backend_synchronize(be);
+                yref.resize(ggml_nelements(out));
+                ggml_backend_tensor_get(out, yref.data(), 0, yref.size() * 4);
+                ref_n = out->ne[0], ref_m = out->ne[1];
+                printf("REF %s: %lld x %lld\n", steps[i].name.c_str(), (long long) ref_n, (long long) ref_m);
+                continue;
+            }
+            for (int si = 0; si < 3; si += 2) {  // weights: src 0, and src 2 of the fused MLP
+                ggml_tensor * wt = out->src[si];
+                if (!wt || !(lay & 1)) {
+                    continue;
+                }
+                ggml_tensor * plain = nullptr;
+                for (auto & kv : shared) {
+                    if (kv.second->type == GGML_TYPE_F16 && kv.second != wt && kv.first.back() != 't' && kv.second->ne[0] == wt->ne[0] &&
+                        kv.second->ne[1] == wt->ne[1]) {
+                        plain = kv.second;
+                    }
+                }
+                if (!plain) {
+                    printf("CHECK %s: no row-major weights of shape %lld x %lld: FAIL\n", steps[i].name.c_str(), (long long) wt->ne[0], (long long) wt->ne[1]);
+                    return 7;
+                }
+                std::vector<ggml_fp16_t> a(ggml_nelements(wt)), b(ggml_nelements(wt));
+                ggml_backend_tensor_get(plain, a.data(), 0, a.size() * 2);
+                pack_w(a.data(), b.data(), wt->ne[0], wt->ne[1]);
+                ggml_backend_tensor_set(wt, b.data(), 0, b.size() * 2);
+            }
+            ggml_tensor * xin = out->src[1];
+            ggml_tensor * xf  = nullptr;  // the f32 input this step stands for
+            for (auto & kv : shared) {
+                if (kv.second->type == GGML_TYPE_F32 && kv.second->ne[0] == xin->ne[0] &&
+                    (lay & 2 ? GGML_PAD(kv.second->ne[1], 32) == xin->ne[1] : kv.second == xin)) {
+                    xf = kv.second;
+                }
+            }
+            if (!xf && steps[i].link < 0) {
+                printf("CHECK %s: no f32 input to pack: FAIL\n", steps[i].name.c_str());
+                return 7;
+            }
+            const int64_t      k = xf ? xf->ne[0] : 0, m = xf ? xf->ne[1] : 0;
+            std::vector<float> xv(k * m);
+            if (xf) {
+                ggml_backend_tensor_get(xf, xv.data(), 0, xv.size() * 4);
+            }
+            if ((lay & 2) && steps[i].link < 0) {  // a linked input was written by the step before, on the phone
+                std::vector<ggml_fp16_t> t(ggml_nelements(xin), 0);
+                for (int64_t r = 0; r < m; r++) {
+                    for (int64_t c = 0; c < k; c++) {
+                        t[tile_at(r, c, k)] = ggml_fp32_to_fp16(xv[r * k + c]);
+                    }
+                }
+                ggml_backend_tensor_set(xin, t.data(), 0, t.size() * 2);
+            }
+            if (lay & 32) {  // conversion only: the reference is the input itself
+                yref = xv, ref_n = k, ref_m = m;
+            }
+            if (ggml_backend_graph_compute(be, steps[i].gf) != GGML_STATUS_SUCCESS) {
+                printf("CHECK %s: compute failed: FAIL\n", steps[i].name.c_str());
+                return 7;
+            }
+            ggml_backend_synchronize(be);
+            const int64_t      n = out->ne[0];
+            std::vector<float> y(n * ref_m);
+            if (n != ref_n || out->ne[1] < ref_m) {
+                printf("CHECK %s: output %lld x %lld against reference %lld x %lld: FAIL\n", steps[i].name.c_str(), (long long) n, (long long) out->ne[1],
+                       (long long) ref_n, (long long) ref_m);
+                return 7;
+            }
+            if (out->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> t(ggml_nelements(out));
+                ggml_backend_tensor_get(out, t.data(), 0, t.size() * 2);
+                size_t pad_nz = 0;  // rows past the last real one must be zeros for a tile-order reader
+                for (int64_t r = 0; r < out->ne[1]; r++) {
+                    for (int64_t c = 0; c < n; c++) {
+                        const ggml_fp16_t v = t[lay & 64 ? tile_at_w(r, c, n) : tile_at(r, c, n)];
+                        if (r < ref_m) {
+                            y[r * n + c] = ggml_fp16_to_fp32(v);
+                        } else {
+                            pad_nz += (v & 0x7fff) != 0;
+                        }
+                    }
+                }
+                if (pad_nz) {
+                    printf("NOTE %s: %zu non-zero values in the padding rows\n", steps[i].name.c_str(), pad_nz);
+                }
+            } else {
+                ggml_backend_tensor_get(out, y.data(), 0, y.size() * 4);
+            }
+            report(steps[i].name, y, yref);
+        }
+        ggml_backend_free(be);
+        return bad ? 7 : 0;
+    }
+    if (check == 1) {
+        int bad = 0;
+        for (size_t i = 0; i + 1 < steps.size(); i += 2) {
+            const size_t       n = ggml_nelements(outs[i]);
+            std::vector<float> y(n), z(n);
+            ggml_backend_graph_compute(be, steps[i].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(outs[i], y.data(), 0, n * 4);
+            ggml_backend_graph_compute(be, steps[i + 1].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(outs[i + 1], z.data(), 0, n * 4);
+            double err = 0, ref = 0, nz = 0;
+            for (size_t j = 0; j < n; j++) {
+                const double r = y[j] > 0 ? (double) y[j] * y[j] : 0.0;
+                err += (z[j] - r) * (z[j] - r), ref += r * r, nz += z[j] != 0;
+            }
+            const bool ok = ref > 0 && err / ref < 1e-6;
+            bad += !ok;
+            printf("CHECK %s vs %s: %zu values, %.1f %% non-zero, error %.3g of the signal: %s\n", steps[i + 1].name.c_str(), steps[i].name.c_str(), n, 100.0 * nz / n, err / ref, ok ? "OK" : "FAIL");
+        }
+        ggml_backend_free(be);
+        return bad ? 7 : 0;
+    }
+
+    if (const char * dump = getenv("WM_DUMP")) {  // one pass; the first WM_DUMP_N (default 4M) values of every step's output go to WM_DUMP_<step>.bin (raw, the output's type)
+        const size_t cap = getenv("WM_DUMP_N") ? (size_t) atoll(getenv("WM_DUMP_N")) : ((size_t) 4 << 20);
+        for (size_t i = 0, o = 0; i < steps.size(); i++) {
+            if (!steps[i].gf) {
+                continue;
+            }
+            if (ggml_backend_graph_compute(be, steps[i].gf) != GGML_STATUS_SUCCESS) {
+                fprintf(stderr, "step %s failed\n", steps[i].name.c_str());
+                return 6;
+            }
+            ggml_backend_synchronize(be);
+            const size_t      all = (size_t) ggml_nelements(outs[o]), n = all < cap ? all : cap, b = n * ggml_type_size(outs[o]->type);
+            std::vector<char> buf(b);
+            ggml_backend_tensor_get(outs[o], buf.data(), 0, b);
+            FILE * df = fopen((std::string(dump) + "_" + std::to_string(i) + ".bin").c_str(), "wb");
+            if (!df || fwrite(buf.data(), 1, b, df) != b) {
+                fprintf(stderr, "WM_DUMP: cannot write step %zu\n", i);
+                return 9;
+            }
+            fclose(df);
+            printf("DUMP %zu %s type %d values %zu\n", i, steps[i].name.c_str(), (int) outs[o]->type, n);
+            o++;
+        }
+        ggml_backend_free(be);
+        return 0;
+    }
+
+    std::vector<std::string> sensors;
+    {
+        std::istringstream is(argv[3]);
+        for (std::string p; is >> p;) {
+            sensors.push_back(p);
+        }
+    }
+    const double t_end  = now_ms() + atof(argv[2]) * 1e3;
+    const int    passes = getenv("WM_PASSES") ? atoi(getenv("WM_PASSES")) : 1 << 30;
+    for (int pass = 0; now_ms() < t_end && pass < passes; pass++) {
+        for (size_t i = 0; i < steps.size(); i++) {
+            const double t0 = now_ms();
+            if (!steps[i].gf) {
+                usleep(steps[i].us);
+            } else if (ggml_backend_graph_compute(be, steps[i].gf) != GGML_STATUS_SUCCESS) {
+                fprintf(stderr, "step %s failed\n", steps[i].name.c_str());
+                return 6;
+            }
+            if (steps[i].gf) {
+                ggml_backend_synchronize(be);
+            }
+            const double t1 = now_ms();
+            std::string  vals;
+            for (auto & p : sensors) {
+                char      b[24] = "nan";
+                const int fd    = open(p.c_str(), O_RDONLY);
+                if (fd >= 0) {
+                    const ssize_t n = read(fd, b, sizeof(b) - 1);
+                    b[n > 0 ? n : 0] = 0;
+                    close(fd);
+                }
+                vals += " " + std::string(b, strcspn(b, "\n"));
+            }
+            printf("STEP %d %zu %s %.3f %.3f %.3f%s\n", pass, i, steps[i].name.c_str(), t0, t1 - t0, now_ms() - t1, vals.c_str());
+        }
+    }
+    ggml_backend_free(be);
+    return 0;
+}
