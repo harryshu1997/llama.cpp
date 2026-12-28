@@ -7,7 +7,7 @@
 //   STEP pass index name start_ms(wall clock) run_ms sensor_read_ms sensor values...
 // A step name with "_linkK" (and "_lsS", default source 1, attention 0) takes the output tensor of op step K as its source
 // S: the hand-off then goes through the same memory on the phone, with no host in between.
-// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=2: tile-order layouts (op param 8),
+// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
 // WM_WFILL=V: every f16 input (the weights of a linear step with f32 input) holds the one value V, not random numbers.
 // WM_WZERO=P: a share P of the f16 inputs, at random places, is 0 (the others keep their random values). WM_XFILL=V: every f32 input = V.
@@ -563,6 +563,36 @@ int main(int argc, char ** argv) {
                 ggml_backend_tensor_get(out, y.data(), 0, y.size() * 4);
             }
             report(steps[i].name, y, yref);
+        }
+        ggml_backend_free(be);
+        return bad ? 7 : 0;
+    }
+    if (check == 3) {  // pairs: one linear step without and with the fused GELU / SiLU (op param 6 = 2 / 3), both F16 outputs in tile order
+        int bad = 0;
+        for (size_t i = 0; i + 1 < steps.size(); i += 2) {
+            const size_t             n = ggml_nelements(outs[i]);
+            std::vector<ggml_fp16_t> y(n), z(n);
+            ggml_backend_graph_compute(be, steps[i].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(outs[i], y.data(), 0, n * 2);
+            ggml_backend_graph_compute(be, steps[i + 1].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(outs[i + 1], z.data(), 0, n * 2);
+            double err = 0, ref = 0, mx = 0, err_q = 0, x2 = 0;
+            size_t mid = 0;
+            const bool silu = outs[i + 1]->op_params[6] == 3;
+            for (size_t j = 0; j < n; j++) {
+                const double x = ggml_fp16_to_fp32(y[j]);
+                const double r = silu ? x / (1.0 + exp(-x)) : 0.5 * x * (1.0 + tanh(0.79788456080286535588 * x * (1.0 + 0.044715 * x * x)));  // ggml's formulas
+                const double q = silu ? r : x / (1.0 + exp(-1.702 * x));  // the stock NPU GELU operator's formula
+                const double d = ggml_fp16_to_fp32(z[j]) - r;
+                err += d * d, ref += r * r, err_q += (q - r) * (q - r), x2 += x * x, mid += fabs(x) < 4;
+                mx = fabs(d) > mx ? fabs(d) : mx;
+            }
+            const bool ok = ref > 0 && err / ref < 1e-5 && err == err;
+            bad += !ok;
+            printf("CHECK %s vs %s(%s): %zu values, input rms %.3g, %.1f %% inside +-4, error %.3g of the signal, largest difference %.3g; the stock formula x*sigmoid(1.702x) would be off by %.3g of the signal: %s\n",
+                   steps[i + 1].name.c_str(), silu ? "SiLU" : "GELU", steps[i].name.c_str(), n, sqrt(x2 / n), 100.0 * mid / n, err / ref, mx, err_q / ref, ok ? "OK" : "FAIL");
         }
         ggml_backend_free(be);
         return bad ? 7 : 0;

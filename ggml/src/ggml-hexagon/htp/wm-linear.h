@@ -16,7 +16,9 @@
 //   32  conversion only: f32 input -> fp16 tile order output (no weights used)
 //   64  with 4, without 16: every output tile is written transposed, which is the layout the attention kernel reads
 //       keys in (fa-look.h, variant 26); the column block must be a multiple of 64
-// Other params as on the stock path: [6] 1 = squared ReLU on the output, [7] column block of the second matrix (fused
+// Other params as on the stock path: [6] 1 = squared ReLU on the output, 2 = GELU, 3 = SiLU on the output (2 and 3 with
+// tile-order output only: the vector threads apply it to the output tiles in fast memory while the matrix unit runs
+// the next chunk), [7] column block of the second matrix (fused
 // MLP), [9] depth slabs (fused MLP: slabs of the hidden width), [10] row block, [11] column block.
 // shortcut: F16 weights, 2-D, the caller gives the block sizes; anything else is refused, use the stock kernel.
 #ifndef WM_LINEAR_H
@@ -106,6 +108,9 @@ static inline uint32_t wm_fetch(wm_dma_t * d, void * dst, const uint8_t * mat, u
 // Vector-thread pass over tiles: n_runs runs of run_vec vectors, src_step / dst_step vectors from one run to the next.
 // mode 1: squared ReLU on the way, with the rounding of the stock path (product in qf32, one rounding to fp16).
 // mode 2: every pair of tiles is written transposed (rows = keys, columns = features become the weight layout).
+// mode 3 / 4: GELU (tanh form, as ggml computes it on the CPU) / SiLU on the way, in fp16 multiplies and adds only:
+// act(x) = max(x, 0) + e(|x|), e a polynomial on [0, U] and constant beyond (wm_act; fitted and checked by
+// research_dev/wm/gelu_fit.py: GELU 1.1e-7, SiLU 3.6e-7 of the signal energy, fp16 rounding alone is 4.2e-8).
 typedef struct {
     const HVX_Vector *        src;
     HVX_Vector *              dst;
@@ -138,6 +143,27 @@ static inline void wm_transpose_pair(HVX_Vector * restrict o, const HVX_Vector *
 #undef WM_ROUND
 }
 
+typedef struct {
+    uint16_t u, scale;  // fp16 bits of U and 2 / U
+    uint16_t c[11];     // fp16 bits of the coefficients of t^0 .. t^deg, t = min(|x|, U) * 2 / U - 1 (GELU deg 8, SiLU deg 10)
+} wm_act_t;
+static const wm_act_t wm_act[2] = {
+    { 0x4400, 0x3800, { 0xa9cf, 0x3189, 0xb2f7, 0xa492, 0x34dd, 0xb394, 0xa5b7, 0x2d3a, 0xa4c4 } },                    // GELU, U 4
+    { 0x4900, 0x3266, { 0xa84a, 0x3049, 0xb3c0, 0x3347, 0xb039, 0x2d85, 0x3425, 0xba23, 0x3645, 0x351b, 0xb3cc } },  // SiLU, U 10
+};
+
+// One vector of mode 3 / 4. qf16 steps (deg is a constant at both call sites, so no loop is left): the IEEE fp16
+// multiply and add are several times slower on the vector unit (up + GELU 5.56 ms with them).
+static inline HVX_Vector wm_act_vec(HVX_Vector x, const HVX_Vector * cv, const int deg, HVX_Vector mag, HVX_Vector cu, HVX_Vector cs) {
+    const HVX_Vector u   = Q6_Vhf_vmin_VhfVhf(Q6_V_vand_VV(x, mag), cu);
+    const HVX_Vector t   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(u, cs), Q6_Vh_vsplat_R(0x3c00)));
+    HVX_Vector       acc = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(cv[deg], t), cv[deg - 1]);
+    for (int k = deg - 2; k >= 0; --k) {
+        acc = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(acc, t), cv[k]);
+    }
+    return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(acc, Q6_Vhf_vmax_VhfVhf(x, Q6_V_vzero())));
+}
+
 static void wm_vec_fn(unsigned int n, unsigned int i, void * data) {
     const wm_vec_job_t *      a    = (const wm_vec_job_t *) data;
     struct htp_thread_trace * tr   = a->traces ? &a->traces[i] : NULL;
@@ -154,6 +180,22 @@ static void wm_vec_fn(unsigned int n, unsigned int i, void * data) {
             for (size_t v = 0; v < a->run_vec; ++v) {
                 const HVX_Vector x = Q6_Vhf_vmax_VhfVhf(s[v], zero);
                 o[v]               = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(x, x));
+            }
+        } else if (a->mode >= 3) {
+            const wm_act_t * c   = &wm_act[a->mode - 3];
+            const HVX_Vector mag = Q6_Vh_vsplat_R(0x7fff), cu = Q6_Vh_vsplat_R(c->u), cs = Q6_Vh_vsplat_R(c->scale);
+            HVX_Vector       cv[11];
+            for (int k = 0; k < 11; ++k) {
+                cv[k] = Q6_Vh_vsplat_R(c->c[k]);
+            }
+            if (a->mode == 3) {
+                for (size_t v = 0; v < a->run_vec; ++v) {
+                    o[v] = wm_act_vec(s[v], cv, 8, mag, cu, cs);
+                }
+            } else {
+                for (size_t v = 0; v < a->run_vec; ++v) {
+                    o[v] = wm_act_vec(s[v], cv, 10, mag, cu, cs);
+                }
             }
         } else {
             for (size_t v = 0; v < a->run_vec; ++v) {
@@ -178,7 +220,8 @@ typedef struct {
     struct htp_context * ctx;
     wm_dma_t *           d;
     const struct htp_tensor * dst;
-    bool     out_t, out_dma, sq, tr;
+    bool     out_t, out_dma, tr;
+    int      act;        // wm_vec_fn mode applied to every output tile: 0 none, 1 squared ReLU, 3 GELU, 4 SiLU
     uint32_t n_tiles;    // column tiles of the whole output
     int      n_threads;
 } wm_out_t;
@@ -194,12 +237,12 @@ static void wm_store(const wm_out_t * o, __fp16 * tiles, uint32_t mr, uint32_t n
     }
     uint8_t * dst = (uint8_t *) o->dst->data + ((size_t) (mr / 32) * o->n_tiles + c0 / 32) * WM_TILE;
     if (!o->out_dma) {
-        wm_vec_pass(o->ctx, tiles, dst, n_rt, (size_t) n_ct * 16, (size_t) n_ct * 16, (size_t) o->n_tiles * 16, o->tr ? 2 : o->sq, o->n_threads);
+        wm_vec_pass(o->ctx, tiles, dst, n_rt, (size_t) n_ct * 16, (size_t) n_ct * 16, (size_t) o->n_tiles * 16, o->tr ? 2 : o->act, o->n_threads);
         g_tb[1] += (uint64_t) n_rt * n_ct * WM_TILE;
         return;
     }
-    if (o->sq) {
-        wm_vec_pass(o->ctx, tiles, tiles, n_rt, (size_t) n_ct * 16, (size_t) n_ct * 16, (size_t) n_ct * 16, 1, o->n_threads);
+    if (o->act) {
+        wm_vec_pass(o->ctx, tiles, tiles, n_rt, (size_t) n_ct * 16, (size_t) n_ct * 16, (size_t) n_ct * 16, o->act, o->n_threads);
     }
     wm_push(o->d, dst, tiles, (size_t) o->n_tiles * WM_TILE, (size_t) n_ct * WM_TILE, (size_t) n_ct * WM_TILE, n_rt);
 }
@@ -237,7 +280,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     const uint32_t k = convert ? x->ne[0] : w->ne[0], n = convert ? x->ne[0] : w->ne[1];
     const bool tr = lay & 64;
     if (!wm_tensor_ok(x, in_t, k) || !wm_tensor_ok(dst, out_t, n) || k % 32 || n % 32 || (convert && in_t) ||
-        (tr && (!out_t || out_dma || convert || g_mm_act == 1 || g_mm_nc % 64))) {
+        (tr && (!out_t || out_dma || convert || g_mm_act != 0 || g_mm_nc % 64)) || (g_mm_act >= 2 && (!out_t || convert)) || g_mm_act > 3) {
         WM_FAIL("wm-linear: tensor shapes or types do not fit layout %d", lay);
     }
     const uint32_t m  = in_t && !out_t ? dst->ne[1] : x->ne[1];  // rows to compute (tile-order tensors are padded to 32)
@@ -303,7 +346,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
 
     wm_dma_t       d   = { ctx->dma[0], 0, 0 };
-    const wm_out_t o   = { ctx, &d, dst, out_t, out_dma, g_mm_act == 1, tr, n_tiles, n_threads };
+    const wm_out_t o   = { ctx, &d, dst, out_t, out_dma, tr, g_mm_act >= 2 ? g_mm_act + 1 : g_mm_act, n_tiles, n_threads };
     const uint32_t n_t = hmx_ceil_div(m, mc) * ks;  // streams: (row block, slab)
     const uint8_t * const wd = (const uint8_t *) w->data, * const xd = (const uint8_t *) x->data;
     const size_t   x_stride = x->nb[1] / sizeof(float);
@@ -446,7 +489,7 @@ static int wm_mlp(struct htp_ops_context * octx) {
     g_mm_og            = 0;
 
     wm_dma_t       d = { ctx->dma[0], 0, 0 };
-    const wm_out_t o = { ctx, &d, dst, out_t, out_dma, false, false, n2_tiles, n_threads };
+    const wm_out_t o = { ctx, &d, dst, out_t, out_dma, false, 0, n2_tiles, n_threads };
     const uint8_t * const w1d = (const uint8_t *) w1->data, * const w2d = (const uint8_t *) w2->data;
     wm_job_t job[2];
     uint32_t seq1[2] = { 0, 0 }, seq2[2] = { 0, 0 };

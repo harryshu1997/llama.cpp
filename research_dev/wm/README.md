@@ -13,3 +13,13 @@ Build the NPU library (inside ghcr.io/snapdragon-toolchain/arm64-android:v0.3, r
 `sh research_dev/wm/build_skel.sh` -> /b/libggml-htp-v81.so. Build the driver against the phone-side libraries:
 `clang++ -O2 -std=c++17 -static-libstdc++ -I ggml/include research_dev/wm/wm_layer.cpp -L <libs> -lggml -lggml-base`.
 Run on the phone: `LD_LIBRARY_PATH=<dir> ADSP_LIBRARY_PATH=<dir with the NPU library> GGML_HEXAGON_NHVX=8 ./wm_layer STEPS.txt SECONDS "SENSOR FILES"`.
+
+## Steps on this branch (OnePlus 15, one layer, time inside the NPU, cold = passes at the full clock only)
+
+| step | Matrix-Game 2.0 | Waypoint-1.5 | check |
+|---|---|---|---|
+| baseline (tile-order kernels) | 27.43 ms | 2.966 ms | - |
+| 1a: GELU / SiLU inside the up kernel's output step | 24.67 ms (-10.1 %) | 2.822 ms (-4.9 %) | error 1.1e-7 / 4.4e-7 of the signal against the exact function |
+
+Tools: `med.py RAW` tabulates a replay log (cold passes only, first clock cut); `gelu_fit.py` fits and checks the
+activation polynomials; `WM_CHECK=3 ./wm_layer steps/check_act.txt 5 ""` checks the fused activation on the phone.
