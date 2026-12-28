@@ -1,6 +1,7 @@
 # gen_steps.py: builds the step lines of the linear kernels (wm-linear.h) for wm_layer.cpp. Import and call lin() / mlp();
 # run as a script for the self-check against the committed step files.
 import os
+EPS = 925353388  # float bits of 1e-6: epsilon of the RMS norm fused into the input conversion (layout bit 256), as the norm steps have it
 def src(t, ne0, ne1):  # one source: type (0 f32, 1 fp16), 2-D shape, strides
     b = 2 if t else 4
     return f"{t} {ne0} {ne1} 1 1 {b} {b * ne0} {b * ne0 * ne1} {b * ne0 * ne1}"
@@ -8,12 +9,14 @@ def lin(k, n, rows, lay, mc, nc, name, act=0, ks=0):
     """dst = W x (+ residual with lay & 128). lay bits as in wm-linear.h; lay 0 = stock kernel."""
     pad = (rows + 31) // 32 * 32
     par = [0] * 16; par[6] = act; par[8] = lay; par[9] = ks; par[10] = mc if lay else 0; par[11] = nc if lay else 0
+    par[0] = EPS if lay & 256 else 0
     out = f"29 1 {n} {pad} 1 1" if lay & 4 else f"29 0 {n} {rows} 1 1"
     s = [src(1, k, n), src(1, k, pad) if lay & 2 else src(0, k, rows)] + ([src(0, n, rows)] if lay & 128 else [])
     return f"{out} 16 {' '.join(map(str, par))} {len(s)} {' '.join(s)} {name}"
 def mlp(k1, H, n2, rows, act, mc, nc1, nc2, ks, name, lay=9):
     """dst = W2 act(W1 x) (+ residual with lay & 128), f32 in and out."""
     par = [0] * 16; par[6] = act; par[7] = nc2; par[8] = lay; par[9] = ks; par[10] = mc; par[11] = nc1
+    par[0] = EPS if lay & 256 else 0
     s = [src(1, k1, H), src(0, k1, rows), src(1, H, n2)] + ([src(0, n2, rows)] if lay & 128 else [])
     return f"29 0 {n2} {rows} 1 1 16 {' '.join(map(str, par))} {len(s)} {' '.join(s)} {name}"
 def mlp_bytes(k1, H, n2, mc, nc1, nc2, ks):  # fast memory the fused MLP asks for (wm_mlp)

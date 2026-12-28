@@ -17,6 +17,8 @@
 //   64  with 4, without 16: every output tile is written transposed, which is the layout the attention kernel reads
 //       keys in (fa-look.h, variant 26); the column block must be a multiple of 64
 //  128  f32 output: the store adds the residual = the op's last source (src[2]; fused MLP: src[3])
+//  256  f32 input: RMS norm of every row inside the input conversion (epsilon = op_params[0], float bits), so the norm
+//       before a projection needs no pass of its own; not with depth slabs (the conversion must see the whole row)
 // Other params as on the stock path: [6] 1 = squared ReLU on the output, 2 = GELU, 3 = SiLU on the output (2 and 3 with
 // tile-order output only: the vector threads apply it to the output tiles in fast memory while the matrix unit runs
 // the next chunk), [7] column block of the second matrix (fused
@@ -278,6 +280,15 @@ static int wm_res_on(const struct htp_tensor * res, const struct htp_tensor * ds
     return 0;
 }
 
+// Layout bit 256: epsilon of the RMS norm the input conversion applies (0 = none)
+static float wm_norm_eps(const struct htp_ops_context * octx) {
+    float eps = 0;
+    if (octx->op_params[8] & 256) {
+        memcpy(&eps, &octx->op_params[0], sizeof(eps));
+    }
+    return eps;
+}
+
 // ---- one linear layer ----
 static int wm_linear(struct htp_ops_context * octx) {
     extern int g_mm_mc, g_mm_nc, g_mm_ks;
@@ -297,6 +308,10 @@ static int wm_linear(struct htp_ops_context * octx) {
     }
     const uint32_t m  = in_t && !out_t ? dst->ne[1] : x->ne[1];  // rows to compute (tile-order tensors are padded to 32)
     const uint32_t mc = (uint32_t) g_mm_mc, nc = convert ? n : (uint32_t) g_mm_nc, ks = g_mm_ks > 1 ? (uint32_t) g_mm_ks : 1;
+    const float norm_eps = wm_norm_eps(octx);
+    if ((lay & 256) && (in_t || convert || ks > 1 || !(norm_eps > 0))) {
+        WM_FAIL("wm-linear: the fused norm needs an f32 input, one depth slab and an epsilon");
+    }
     if (!mc || !nc || mc % 32 || nc % 32 || nc > n || k % (32 * ks) || (in_t && x->ne[1] < hex_align_up(m, 32)) || (convert && (m & 1)) ||
         (out_t && dst->ne[1] < hex_align_up(m, 32)) || (!out_t && dst->ne[1] != m)) {
         WM_FAIL("wm-linear: bad block sizes mc %u nc %u slabs %u for m %u k %u n %u", mc, nc, ks, m, k, n);
@@ -407,8 +422,10 @@ static int wm_linear(struct htp_ops_context * octx) {
             if (in_t) {
                 wm_wait(&d, WM_A(t));  // its first weight chunk was fetched ahead
             } else {
+                g_mm_norm_eps = norm_eps;
                 transfer_activation_chunk_threaded(ctx, a16[0], (const float *) xd + (size_t) WM_MR(t) * x_stride + (size_t) s * ksz, n_rows, ksz,
                                                    x_stride, act_threads, ksz, a32);
+                g_mm_norm_eps = 0;
                 w_seq[g % 2] = WM_W(t, 0, g % 2);
             }
         }
@@ -469,6 +486,10 @@ static int wm_mlp(struct htp_ops_context * octx) {
     if (w2->ne[0] != H || !wm_tensor_ok(x, in_t, k1) || !wm_tensor_ok(dst, out_t, n2) || k1 % 32 || H % 32 || n2 % 32) {
         WM_FAIL("wm-mlp: tensor shapes or types do not fit layout %d", lay);
     }
+    const float norm_eps = wm_norm_eps(octx);
+    if ((lay & 256) && (in_t || !(norm_eps > 0))) {
+        WM_FAIL("wm-mlp: the fused norm needs an f32 input and an epsilon");
+    }
     const uint32_t m  = in_t && !out_t ? dst->ne[1] : x->ne[1];
     const uint32_t mc = (uint32_t) g_mm_mc, nc1 = (uint32_t) g_mm_nc, nc2 = (uint32_t) g_mm_og, ks = g_mm_ks > 1 ? (uint32_t) g_mm_ks : 1;
     if (!mc || !nc1 || !nc2 || mc % 32 || nc1 % 32 || nc2 % 32 || H % (32 * ks) || nc1 > H / ks || nc2 > n2 ||
@@ -526,8 +547,10 @@ static int wm_mlp(struct htp_ops_context * octx) {
             wm_wait(&d, wm_fetch(&d, x16, (const uint8_t *) x->data, k1_tiles, mr / 32, n_rt, 0, k1_tiles));
         } else {
             wm_drain(&d);
+            g_mm_norm_eps = norm_eps;
             transfer_activation_chunk_threaded(ctx, x16, (const float *) x->data + (size_t) mr * (x->nb[1] / sizeof(float)), n_rows, k1,
                                                x->nb[1] / sizeof(float), act_threads, k1, a32);
+            g_mm_norm_eps = 0;
         }
         seq1[g1 % 2] = WM_W1(0, 0, g1 % 2);
         for (uint32_t s = 0; s < ks; ++s) {
