@@ -216,3 +216,22 @@ blocks of 64 KB - 1 MB, 1.0 GB in blocks of 2 and 4 MB, of which 0.6 GB lies in 
 buffers cannot use. That leaves about 0.4 GB of large blocks = four layers of 97 MB, and four layers are fast, before
 and after. Reading: fast = buffers on blocks of 2 MB or more, +9 % on 64 KB blocks, +20 - 80 % on 4 KB pages.
 Open: free the file cache too (`drop_caches` = 3) and compact, or reboot.
+
+## After a reboot: 24 layers at 54.35 ms, +2.9 % over 24 x one layer
+
+Plain reboot of the OnePlus 15 (the user's choice, the other user had agreed; 2026-12-28 05:18 UTC), three cold runs
+from 40 s after boot, same library, driver and step file:
+
+| 24 Waypoint layers, one op per layer | phone up 4 d 22 h | caches dropped + compacted | after the reboot |
+|---|---|---|---|
+| inside the NPU, median of 3 | 64.65 ms | 61.47 ms | 54.35 ms (53.22, 54.35, 56.18) |
+| against 24 x 2.20 = 52.8 ms | +22.4 % | +16.4 % | +2.9 % |
+| layers at 2.30 ms or less / 2.30 - 2.50 ms / slower | 4 / 8 / 12 | 4 / 15 / 5 | 14 / 10 / 0 |
+| fastest layer | 2.19 ms | 2.19 ms | 2.17 ms |
+
+The fast layers are as fast as before (2.17 - 2.20 ms): the NPU is not faster, more of the weights lie in good
+memory. Free memory 4 s after boot: 3.7 GB, 880 blocks of 4 MB. CPU and GPU limits, thermal state, cooling devices,
+VM settings and display state read the same before and after the reboot (`wm-fast/state_pre.txt`,
+`state_post0.txt`); changed: memory layout, swap (1.1 GB used -> 0), the set of running apps.
+The good state does not keep by itself: a minute after my runs the kernel had shrunk the page pools from 4.0 GB to
+0.1 GB, so released buffers go back to everyone. Weights that are to stay fast have to be allocated once and kept.
