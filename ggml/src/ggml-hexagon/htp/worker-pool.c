@@ -33,6 +33,8 @@ typedef struct worker_pool_s {
     atomic_uint n_pending;                       // number of pending jobs
     atomic_uint n_jobs;                          // number of current jobs
     atomic_bool killed;                          // threads need to exit
+    atomic_uint spin;                            // polls of a worker after a job before it sleeps (worker_pool_set_spin)
+    atomic_uint n_asleep;                        // workers inside (or about to enter) the futex wait
 } worker_pool_t;
 
 static void worker_pool_main(void * context) {
@@ -41,12 +43,21 @@ static void worker_pool_main(void * context) {
 
     FARF(HIGH, "worker-pool: thread %u started", me->id);
 
-    unsigned int prev_seqn = 0;
+    unsigned int prev_seqn = 0, polls = 0;
     while (!atomic_load(&pool->killed)) {
         unsigned int seqn = atomic_load(&pool->seqn);
         if (seqn == prev_seqn) {
             // Nothing to do
+            if (polls) {  // the next job is expected within microseconds: do not pay a wake-up for it
+                --polls;
+                asm volatile(" pause(#255)\n");
+                continue;
+            }
+            // counted asleep BEFORE the wait: run_jobs raises seqn first and reads the count second, so a worker
+            // it takes for awake has not started this wait yet and the wait returns at once (seqn has changed)
+            atomic_fetch_add(&pool->n_asleep, 1);
             qurt_futex_wait(&pool->seqn, prev_seqn);
+            atomic_fetch_sub(&pool->n_asleep, 1);
             continue;
         }
 
@@ -63,6 +74,7 @@ static void worker_pool_main(void * context) {
         pool->job[i].func(n, i, pool->job[i].data);
 
         atomic_fetch_sub(&pool->n_pending, 1);
+        polls = atomic_load(&pool->spin);
     }
 
     FARF(HIGH, "worker-pool: thread %u stopped", me->id);
@@ -108,6 +120,8 @@ AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context, uint
     me->next_job  = 0;
     me->seqn      = 0;
     me->killed    = 0;
+    me->spin      = 0;
+    me->n_asleep  = 0;
 
     // launch the workers
     qurt_thread_attr_t attr;
@@ -205,9 +219,11 @@ AEEResult worker_pool_run_jobs(worker_pool_context_t context, worker_pool_job_t 
         atomic_store(&me->n_jobs, n);
         atomic_store(&me->n_pending, n - 1);
 
-        // wake up workers
+        // wake up workers, unless enough of them are awake (polling, or between a job and the wait)
         atomic_fetch_add(&me->seqn, 1);
-        qurt_futex_wake(&me->seqn, n - 1);
+        if (me->n_threads - atomic_load(&me->n_asleep) < n - 1) {
+            qurt_futex_wake(&me->seqn, n - 1);
+        }
     }
 
     // main thread runs job #0
@@ -231,6 +247,15 @@ AEEResult worker_pool_run_func(worker_pool_context_t context, worker_callback_t 
     }
 
     return worker_pool_run_jobs(context, job, n);
+}
+
+// polls > 0: a worker that has run a job polls that many times (about 0.1 microseconds each) for the next one before it
+// sleeps.  For a kernel that dispatches every few microseconds; set it back to 0 when the kernel is done.
+void worker_pool_set_spin(worker_pool_context_t context, unsigned int polls) {
+    worker_pool_t * me = (worker_pool_t *) context;
+    if (me) {
+        atomic_store(&me->spin, polls);
+    }
 }
 
 AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio) {

@@ -284,6 +284,7 @@ static void fa_look_fused_thread(unsigned int n, unsigned int i, void * data) {
             return;  // timing probe: the worker dispatch alone
         }
         if (var >= 32) {  // 32: rows dealt out in groups of 8 (all threads busy, even shares); 33: 32 + row sums on the matrix unit
+            // 34 / 35 / 36: 32 + the workers poll between the key blocks (400 / 100 / 1600 polls) and do not sleep
             (var == 33 ? fa_softmax_tio_5 : fa_softmax_tio_7)(a->n_sm, i, a->sm);
             return;
         }
@@ -468,6 +469,8 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     ou_job[0].l_tiles = ou_job[1].l_tiles = rs ? l_tiles : NULL;
     ou_job[0].ones_tile = ou_job[1].ones_tile = ones_tile;
 
+    // only inside the attention: polling through the whole layer made the linear stages slower (Waypoint layer +4 %)
+    worker_pool_set_spin(wp, factx.variant == 34 ? 400 : factx.variant == 35 ? 100 : factx.variant == 36 ? 1600 : 0);
     memset(g_fa_ph, 0, sizeof(g_fa_ph));
     g_look_mx_busy    = 0;
     uint64_t fa_lap_t = hex_get_cycles();
@@ -855,6 +858,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
         }
     }
 
+    worker_pool_set_spin(wp, 0);
     extern int g_hmx_hold;
     if (!g_hmx_hold) {
         hmx_queue_suspend(hq);

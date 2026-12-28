@@ -286,6 +286,26 @@ differ; whole layer and two-pass layer against the four ops with variant 26: 0 d
 | Waypoint two passes, one op | 2.681 ms | 2.660 ms (-0.8 %; 512 rows already used 8 threads) |
 | Matrix-Game layer | 19.67 ms | 19.23 ms (-2.3 %) |
 
+Step 8 (variant 34, now the default of the whole-layer op; `steps/*_fuse8.txt`): during the attention a worker thread
+that has finished a softmax job polls up to 400 times (`worker_pool_set_spin`) for the next one before it sleeps, and
+the dispatcher skips the wake-up call when enough workers are awake. The jobs come 3 - 15 us apart; a sleep plus
+wake-up cost more than that. Same bits as variant 32 (0 of 262,144 / 4,079,616 values differ; whole layer and two-pass
+layer against the four ops: 0 differ). Cold, median of 3:
+
+| | variant 32 | variant 34 |
+|---|---|---|
+| Waypoint attention | 432 us | 373 us (-13.7 %; variant 26: 553 us, -32.5 %) |
+| Matrix-Game self / cross attention | 5,180 / 1,321 us | 5,000 / 1,166 us (-3.5 % / -11.7 %) |
+| Waypoint layer, one op | 2.050 ms | 2.015 ms (-1.7 %; variant 26: 2.193 ms, -8.1 %) |
+| Waypoint two passes, one op | 2.670 ms | 2.596 ms (-2.8 %) |
+| Matrix-Game layer | 19.18 ms | 18.82 ms (-1.9 %; variant 26: 19.67 ms, -4.3 %) |
+| 24 Waypoint layers (phone up 1 h 57 min, no free 4 MB block) | variant 26: 55.72 ms | 51.44 ms (-7.7 %) |
+
+100 polls: Matrix-Game cross-attention 3 % slower than 400; 1,600 polls: same as 400. Polling through the whole
+layer op and not only the attention: Waypoint layer 2.010 -> 2.095 ms, two passes 2.611 -> 2.681 ms (slower; removed).
+Left to the limit after step 8: Waypoint attention 373 against 283 us, Matrix-Game self 5,000 against 4,020 us, cross
+1,166 against 914 us.
+
 Tried and dropped: scalar stores of the maxima / sums (about 80 cycles each: Matrix-Game 18 % slower); row sums on the
 matrix unit (variant 33, the values of variant 20): softmax phase -0.14 ms, matrix unit +0.45 ms, total +1 % (Waypoint
 +3.7 %); 7 or 6 vector threads (the NPU has 8 hardware threads and the matrix-unit thread needs one): +4.7 / +12.6 %.

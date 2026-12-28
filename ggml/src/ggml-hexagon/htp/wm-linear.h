@@ -626,7 +626,7 @@ static int wm_mlp(struct htp_ops_context * octx) {
 // tile by tile), which the stages before the MLP do not use. Every stage is the kernel of the same name above with the
 // row block = all rows, so the result is the one of the four ops run one after the other.
 // op params: [0] norm epsilon and [1] attention scale (float bits), [2] keys hidden per pass (two passes together) or 0,
-// [3] heads | kv heads << 16, [4] attention variant (0 = 32), [5] keys, [6] activation, [7] down column block, [9] hidden slabs, [10] q,k,v column block,
+// [3] heads | kv heads << 16, [4] attention variant (0 = 34), [5] keys, [6] activation, [7] down column block, [9] hidden slabs, [10] q,k,v column block,
 // [11] up column block, [12] o column block.
 // shortcut: one row block (m <= what fits next to the carried tiles), widths as Waypoint has them; a layer with a
 // cross-attention or more rows needs the stages cut by row block.
@@ -696,7 +696,7 @@ static int wm_layer(struct htp_ops_context * octx) {
                 (size_t) kt * WM_TILE, m / 32);
         wm_drain(&dd);
         // attention: q from the carried tiles, the output back into the same tiles
-        WM_STAGE(&c_q, kh, vh, &c_q, P[4] ? P[4] : 32);
+        WM_STAGE(&c_q, kh, vh, &c_q, P[4] ? P[4] : 34);
         s.op_params[0] = P[1], s.op_params[3] = 10, s.op_params[4] = P[3] & 0xffff, s.op_params[5] = (P[3] >> 16) & 0xffff;
         s.op_params[6] = (int32_t) m, s.op_params[7] = (int32_t) keys, s.op_params[15] = P[2];
         rc = hmx_fa_look_ext(&s) == HTP_STATUS_OK ? 0 : -1;
