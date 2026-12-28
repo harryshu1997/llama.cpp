@@ -5,6 +5,8 @@
                                stream per variant through all 30 layers: error by layer and of the model's output
   real.py free V  BLOCKS       a run of its own in variant V: latents to lat_V.pt (errors feed into the next steps)
 Variants: residual / everything else.  ref f32/f32; r16 fp16/f32; rbf bf16/f32; p32 f32/fp16 (the phone now); p16 fp16/fp16; bfa bf16/bf16 (what the official code runs in, weights apart).
+w16 / s16: p16 with 7 block products instead of 8 in all linear layers (Winograd / Strassen form), wf / sf: in the feed-forward only (VS=p16,sf picks
+the variants of "forced"); real.py test = self-check of that product.
 "everything else fp16" = inputs and outputs of all linear layers of the block, weights fp16 in all variants.
 """
 import os, sys, types, time
@@ -50,7 +52,27 @@ if what == "cond":
 
 H = lambda t: t.to(torch.float16).to(torch.float32)
 B = lambda t: t.to(torch.bfloat16).to(torch.float32)
-VAR = dict(ref=(None, False), r16=(H, False), rbf=(B, False), p32=(None, True), p16=(H, True), bfa=(B, B))
+# one level of a 7-product matrix multiply, rounded as the phone would: the sums of the inputs and of the weights stored in fp16, each
+# product rounded once by the matrix unit, the final sums made in wider numbers and rounded once. form "w" Winograd, "s" Strassen
+def lin7(x, W, form, h, perm=None):
+    if perm is not None: x, W = x[..., perm], W[:, perm]
+    M, K, N = x.shape[-2] // 2, W.shape[1] // 2, W.shape[0] // 2; mul = lambda a, b: h(a @ b.T)
+    A11, A12, A21, A22 = x[..., :M, :K], x[..., :M, K:], x[..., M:, :K], x[..., M:, K:]
+    B11, B21, B12, B22 = W[:N, :K], W[:N, K:], W[N:, :K], W[N:, K:]  # W is [N, K]: B = W^T
+    if form == "w":
+        P1, P2 = mul(A11, B11), mul(A12, B21); P3 = mul(h(A12 - A21 - A22 + A11), B22); P4 = mul(A22, h(B22 - B12 + B11 - B21))
+        P5, P6, P7 = mul(h(A21 + A22), h(B12 - B11)), mul(h(A21 + A22 - A11), h(B22 - B12 + B11)), mul(h(A11 - A21), h(B22 - B12))
+        U = P1 + P6; C = (P1 + P2, U + P5 + P3, U + P7 - P4, U + P7 + P5)
+    else:
+        M1, M2, M3, M4 = mul(h(A11 + A22), h(B11 + B22)), mul(h(A21 + A22), B11), mul(A11, h(B12 - B22)), mul(A22, h(B21 - B11))
+        M5, M6, M7 = mul(h(A11 + A12), B22), mul(h(A21 - A11), h(B11 + B12)), mul(h(A12 - A22), h(B21 + B22))
+        C = (M1 + M4 - M5 + M7, M3 + M5, M2 + M4, M1 - M2 + M3 + M6)
+    return torch.cat([torch.cat([C[0], C[1]], -1), torch.cat([C[2], C[3]], -1)], -2)
+if what == "test":
+    a, w = torch.randn(1, 64, 96, dtype=torch.float64), torch.randn(128, 96, dtype=torch.float64); y = a @ w.T
+    for f in "ws": print(f, "no rounding", float((lin7(a, w, f, lambda t: t) - y).norm() / y.norm()), " rounded", float((lin7(H(a.float()), H(w.float()), f, H) - y).norm() / y.norm()), " one product", float((H(H(a.float()) @ H(w.float()).T) - y).norm() / y.norm()))
+    sys.exit()
+VAR = dict(ref=(None, False), r16=(H, False), rbf=(B, False), p32=(None, True), p16=(H, True), bfa=(B, B), w16=(H, "w"), s16=(H, "s"), wf=(H, "wf"), sf=(H, "sf"))
 ops16 = [False]
 def step(b, x, v, kw):
     """one layer of variant v: the block's forward with the residual rounded after every add"""
@@ -82,9 +104,15 @@ for b in g.model.blocks:
                 l.weight.data = H(l.weight.data)
                 l.register_forward_pre_hook(lambda l, a: ((ops16[0] if callable(ops16[0]) else H)(a[0]),) if ops16[0] else None)
                 l.register_forward_hook(lambda l, a, o: (ops16[0] if callable(ops16[0]) else H)(o) if ops16[0] else None)
+                l.is_ffn = m is b.ffn
+                def f7(x, l=l, plain=l.forward):
+                    f = ops16[0]
+                    if not isinstance(f, str) or (f[1:] == "f" and not l.is_ffn) or x.shape[-2] % 2 or x.shape[-2] < 64: return plain(x)
+                    y = lin7(x, l.weight, f[0], H); return y if l.bias is None else y + l.bias
+                l.forward = f7
 pipe = CausalInferencePipeline(cfg, device="cpu", generator=g, vae_decoder=lambda x, *c: (x.float()[:, :1, :1], list(c)))
 nb = int(sys.argv[-1]); mode = sys.argv[2] if what == "free" else None; state = {}; stats = []; t0 = time.time(); npass = [0]
-vs = [v for v in VAR if v not in ("ref", "bfa")]
+vs = os.environ.get("VS", "r16,rbf,p32,p16").split(",")
 def err(a, r): return float((a - r).double().norm() / r.double().norm())
 def patch(i, b):
     def fwd(x, **kw):

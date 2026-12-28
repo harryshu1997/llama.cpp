@@ -1045,3 +1045,20 @@ What a layer needs at 4.93 cycles per pair with nothing in the way (derived): 11
 memory and 1.5 are times without a product to do (starts and ends of the 8 ops). Below 11.5 ms only fewer products help.
 
 Same bits as before: every step of both layers (`dumpsum.sh`), 21 decoded pictures. `WM_CHECK=9` 6 of 6, `10` 6 of 6, `11` 10 of 10, `12` 13 of 13.
+
+**Fewer products: 7 instead of 8 (Strassen), looked at, not built.** One level on the linear layers, exact in real arithmetic, a known method.
+At most 1.09 ms of the layer for all six linear ops, 0.73 ms (5 %) for up and down (derived, before the extra sums and the smaller
+blocks: 7 input blocks must be in fast memory instead of 4). Error with the real weights, server CPU, the phone's arithmetic
+simulated as in step 21 (`res16_real.py`, variants s16 and sf), 3 blocks, frames against exact fp32, PSNR in dB by block:
+
+| | picture 1 | picture 2 |
+|---|---|---|
+| fp16 as now | 52.2 / 47.3 / 29.9 | 56.6 / 47.5 / 48.3 |
+| 7 products in up and down only | 50.1 / 41.6 / 32.6 | 56.5 / 48.0 / 51.0 |
+| 7 products in all linear layers | 46.7 / 38.0 / 21.8 | 56.2 / 52.0 / 51.1 |
+| all bf16 (the official code's precision) | 33.1 / 25.6 / 16.3 | 44.1 / 35.8 / 36.2 |
+
+So only for up and down. One pass on the exact run's inputs: 1.7e-3 now, 1.7 - 2.0e-3 with 7 products in any form tried.
+
+**8 bit.** The matrix unit needs the same 4.98 cycles per 2 KB of activations for ub x b and f8 x f8, twice the products per cycle (rate
+only: the 64 x 32 tile was assumed, values not checked). That changes the output; its error in the model was not measured.
