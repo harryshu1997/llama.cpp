@@ -7,6 +7,9 @@ the stand-alone GPU kernels. Results: claude-scratch/wm-models/RESULTS_models_op
   `fa-look.h` / `fa-softmax-tile.h` = attention variants.
 - `wm_layer.cpp`: replays a step file on the NPU (or with WM_BACKEND=GPUOpenCL on the GPU), one STEP line per step.
 - `steps/`: one transformer layer of Matrix-Game 2.0 (`mg2_*`) and Waypoint-1.5 (`waypoint_*`).
+  Current version (start here): `mg2_fuse13.txt` (fp16 residual, step 21; decided by the user on 2026-12-28) and
+  `waypoint_layer1.txt` (fp32 residual). Matrix-Game with the fp32 residual: `mg2_fuse12.txt`. Before a new model gets the
+  fp16 residual, measure its largest residual value (fp16 ends at 65,504; Matrix-Game: 1,072).
 - `gpu/clmm.c`: stand-alone tiled fp16 matmul on the GPU; `gpu/shmem.cpp`: NPU + GPU on one shared buffer.
 
 Build the NPU library (inside ghcr.io/snapdragon-toolchain/arm64-android:v0.3, repo mounted at /workspace):
@@ -817,10 +820,10 @@ of cooperative matrices are refused (-13).
 
 Back to back (heat) not measured for one copy; step 19 with two copies lost after 10 s and this GPU part is no faster.
 
-## Step 21: residual stream in fp16 (changes the output; an option, not the default)
+## Step 21: residual stream in fp16 (`mg2_fuse13.txt`, the default since 2026-12-28; changes the output)
 
-The user asked for a test (speed and error); whether to use it is open. The default stays `steps/mg2_fuse12.txt` (fp32
-residual); the fp16 form is `steps/mg2_r16.txt`. Kernel: layout bits 128 + 4 + 16 add an fp16 residual in tile order to
+Chosen by the user after this test. The fp32 form stays as `steps/mg2_fuse12.txt`. Why not bf16 (the official code's
+type): the same bytes, 5 - 8 times the error, and the matrix unit has fp16 instructions only. Kernel: layout bits 128 + 4 + 16 add an fp16 residual in tile order to
 the output tiles, 256 + 2 normalise an fp16 tile-order input in place. The fp32 paths give the same bits as before
 (Matrix-Game steps and the Waypoint layer).
 
