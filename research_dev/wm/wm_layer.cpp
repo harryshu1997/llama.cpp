@@ -610,16 +610,18 @@ int main(int argc, char ** argv) {
                     ggml_backend_tensor_set(sb, v.data(), v.size() * 4, v.size() * 4);
                 }
             }
-            ggml_backend_graph_compute(be, steps[i].gf);
-            ggml_backend_synchronize(be);
-            ggml_backend_graph_compute(be, steps[i + 1].gf);
-            ggml_backend_synchronize(be);
             const bool    f16 = a->type == GGML_TYPE_F16;  // tile-order fp16 output [n, rows padded to 32]
             const int64_t n = a->ne[0], m = f16 ? b->ne[1] / 2 : a->ne[1];
             std::vector<uint8_t> ya(ggml_nbytes(a)), yb(ggml_nbytes(b));
-            ggml_backend_tensor_get(a, ya.data(), 0, ya.size());
+            ggml_backend_graph_compute(be, steps[i].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(a, ya.data(), 0, ya.size());  // the two outputs share one region: read before the next step runs,
+            ggml_backend_tensor_set(b, yb.data(), 0, yb.size());  // and clear it (yb is still zeros; an op the NPU refuses writes nothing)
+            ggml_backend_graph_compute(be, steps[i + 1].gf);
+            ggml_backend_synchronize(be);
             ggml_backend_tensor_get(b, yb.data(), 0, yb.size());
             size_t diff = 0;
+            double err = 0, ref = 0;  // f32 outputs: how far the first m rows of the 2m-row result are from the m-row result
             for (int64_t r = 0; r < m; r++) {
                 for (int64_t c = 0; c < n; c++) {
                     if (f16) {
@@ -628,24 +630,29 @@ int main(int argc, char ** argv) {
                     } else {
                         const uint32_t * pa = (const uint32_t *) ya.data(), * pb = (const uint32_t *) yb.data();
                         diff += pa[r * n + c] != pb[r * n + c] || pa[r * n + c] != pb[(r + m) * n + c];
+                        const double d = (double) ((const float *) pb)[r * n + c] - ((const float *) pa)[r * n + c];
+                        err += d * d, ref += (double) ((const float *) pa)[r * n + c] * ((const float *) pa)[r * n + c];
                     }
                 }
             }
             bad += diff != 0;
-            printf("CHECK %s (2 x %lld rows) vs %s: %zu of %lld values differ in their bits: %s\n", steps[i + 1].name.c_str(), (long long) m, steps[i].name.c_str(), diff,
-                   (long long) (m * n), diff ? "FAIL" : "OK");
+            printf("CHECK %s (2 x %lld rows) vs %s: %zu of %lld values differ in their bits (error %.3g of the signal): %s\n", steps[i + 1].name.c_str(), (long long) m,
+                   steps[i].name.c_str(), diff, (long long) (m * n), ref > 0 ? err / ref : 0.0, diff ? "FAIL" : "OK");
         }
         ggml_backend_free(be);
         return bad ? 7 : 0;
     }
     if (check == 5) {  // the last two steps must agree (f32 outputs): a linked chain of kernels against the fused kernel
-        for (auto & st : steps) {
-            ggml_backend_graph_compute(be, st.gf);
-            ggml_backend_synchronize(be);
-        }
         const size_t       n = ggml_nelements(outs.back());
         std::vector<float> y(n), z(n);
-        ggml_backend_tensor_get(outs[outs.size() - 2], y.data(), 0, n * 4);
+        for (size_t i = 0; i < steps.size(); i++) {
+            ggml_backend_graph_compute(be, steps[i].gf);
+            ggml_backend_synchronize(be);
+            if (i + 2 == steps.size()) {  // the two outputs share one region: read the first before the second is computed,
+                ggml_backend_tensor_get(outs[i], y.data(), 0, n * 4);  // and clear it (an op the NPU refuses writes nothing)
+                ggml_backend_tensor_set(outs.back(), z.data(), 0, n * 4);  // z is still all zeros
+            }
+        }
         ggml_backend_tensor_get(outs.back(), z.data(), 0, n * 4);
         double err = 0, ref = 0, mx = 0;
         for (size_t j = 0; j < n; j++) {

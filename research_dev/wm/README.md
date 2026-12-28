@@ -21,7 +21,7 @@ Run on the phone: `LD_LIBRARY_PATH=<dir> ADSP_LIBRARY_PATH=<dir with the NPU lib
 | baseline (tile-order kernels) | 27.28 ms | 2.974 ms | - |
 | 1a: GELU / SiLU inside the up kernel's output step | 24.57 ms (-9.9 %) | 2.809 ms (-5.5 %) | error 1.1e-7 / 4.4e-7 of the signal against the exact function |
 | 2: q, k, v as one matmul | 24.02 ms (-12.0 %) | 2.714 ms (-8.7 %) | same values as the stock kernel (difference 0) |
-| 3: block sizes of the down kernel (rows 672, columns 512) / Waypoint: up + SiLU + down as one kernel | 23.01 ms (-15.7 %) | 2.554 ms (-14.1 %) | fused kernel = chain of the two kernels (difference 0) |
+| 3: block sizes of the down kernel (rows 672, columns 512) / Waypoint: up + SiLU + down as one kernel | 23.01 ms (-15.7 %) | 2.554 ms (-14.1 %) | fused kernel against the chain of the two kernels: Matrix-Game difference 0, Waypoint 2.3e-7 of the signal (rounding: other slab count) |
 | 4: residual add inside the f32 output store | 22.67 ms (-16.9 %) | 2.468 ms (-17.0 %) | error 6.5e-16 of the signal against separate add |
 
 Rows 3 and 4 come from a second series (step 2 measured again there: 24.13 / 2.718 ms). Host side per layer:
@@ -63,11 +63,15 @@ calls, each with its own keys.
 | one layer, inside the NPU, cold, median of 3 | time | host side |
 |---|---|---|
 | one pass | 2.470 ms | 3.264 ms |
-| two passes, one after the other | 4.942 ms | 6.526 ms |
-| two passes together | 3.464 ms (-29.9 %) | 4.389 ms (-32.7 %) |
+| two passes, one after the other | 4.940 ms | 6.520 ms |
+| two passes together | 3.482 ms (-29.5 %) | 4.407 ms (-32.4 %) |
 
-Together, per step: norm 0.077, qkv 0.320, attention 2 x 0.72, o + residual 0.252, norm 0.078, MLP 1.273 ms.
+Together, per step: norm 0.077, qkv 0.320, attention 2 x 0.73, o + residual 0.257, norm 0.080, MLP 1.292 ms.
 Check (`WM_CHECK=6`, `steps/check_rows_wp.txt`): every 256-row kernel gives the 128-row result twice, bit for bit.
+The MLP needs the same number of hidden slabs as the 128-row kernel for that (4); with 8 slabs it is 0.02 ms faster
+and half of the values differ in the last bit (2.7e-7 of the signal).
+Checks 5 and 6 read the first output before the second step runs and clear the output in between (the two outputs
+share memory; before 2026-12-28 they did not, and reported "difference 0" for whatever ran last).
 
 ## GPU constant memory (`gpu/clmm.c`, `CLMM_SLAB` / `CLMM_UNI`)
 
