@@ -68,3 +68,20 @@ calls, each with its own keys.
 
 Together, per step: norm 0.077, qkv 0.320, attention 2 x 0.72, o + residual 0.252, norm 0.078, MLP 1.273 ms.
 Check (`WM_CHECK=6`, `steps/check_rows_wp.txt`): every 256-row kernel gives the 128-row result twice, bit for bit.
+
+## GPU constant memory (`gpu/clmm.c`, `CLMM_SLAB` / `CLMM_UNI`)
+
+The activations of the tiled matmul read from a `__constant` buffer with the vendor's `max_constant_size` attribute
+instead of an image (all work items of a row block read the same value: the case the vendor's guide calls fastest).
+
+| constant buffer | constant version | image version |
+|---|---|---|
+| 1.5 KB (12 rows x 64 inputs), on chip, uniform access | 2.47 - 2.52 TFLOP/s | 2.36 - 2.40 |
+| 3.1 KB (12 x 128), on chip, uniform | 2.88 - 2.95 | 2.86 - 2.93 |
+| 4.6 KB (12 x 192), no longer on chip | 1.40 | - |
+| 36.9 KB (12 x 1536 = one row block of the up kernel) | 1.24 - 1.35 | 3.07 - 3.18 |
+| 295 KB (96 rows), each row block its own values | 1.28 - 1.42 | 2.61 - 3.17 |
+
+The on-chip constant memory takes a buffer of 3 KB but not of 4.6 KB. One 12-row activation block is 36.9 KB (up)
+or 215 KB (down), one row 3 KB / 17.9 KB. Where the buffer fits, the kernel is as fast as with the image (0 to +8 %);
+where it does not, it is 2.2x slower. Not used. (Scalars and the GELU coefficients are compile-time constants.)

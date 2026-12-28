@@ -7,6 +7,12 @@
 // Self-check: a small product with exactly representable values must match the CPU bit for bit.
 // Jobs start at 64 tokens and double (a long single job makes the driver time out and kill the process).
 // usage: clmm K N R CB [MMAX [MSTART LX LY]]   (LX x LY = work-group size; without it the driver chooses)
+// env CLMM_SLAB=rows: the activations come from the GPU's on-chip constant memory instead of an image: one buffer of
+// `rows` tokens per dispatch, declared __constant with max_constant_size (the vendor's attribute; the compiler moves
+// the buffer on chip only if it fits). All work items of a row read the same activation value, the case the vendor's
+// guide calls fastest. One dispatch per slab, all queued before the wait.
+// env CLMM_UNI=1 (with CLMM_SLAB): timing only, results wrong: every row block reads the first R tokens, so all work
+// items of a dispatch read the same constant (uniform access) and the constant buffer is only R tokens.
 #define CL_TARGET_OPENCL_VERSION 300
 #include <CL/cl.h>
 #include <math.h>
@@ -41,7 +47,31 @@ static const char * SRC =
     "        }\n"
     "    }\n"
     "    for (int r = 0; r < R; r++) for (int j = 0; j < CB; j++) write_imageh(dst, (int2) (xo + j, m0 + r), acc[r][j]);\n"
-    "}\n";
+    "}\n"
+    "#ifdef ACB\n"
+    "__kernel void mmc(__constant half * a __attribute__((max_constant_size(ACB))), __read_only image2d_t wgt, __write_only image2d_t dst, const int kq_n, const int nx,\n"
+    "                  const int ny, const int row0) {\n"
+    "    if (get_global_id(0) >= nx || get_global_id(1) >= ny) return;\n"
+    "    const int xo = get_global_id(0) * CB, m0 = get_global_id(1) * R;\n"
+    "    half4 acc[R][CB];\n"
+    "    for (int r = 0; r < R; r++) for (int j = 0; j < CB; j++) acc[r][j] = (half4) (0.0h);\n"
+    "    for (int kq = 0; kq < kq_n; kq++) {\n"
+    "#pragma unroll\n"
+    "        for (int kk = 0; kk < 4; kk++) {\n"
+    "            half4 w[CB];\n"
+    "#pragma unroll\n"
+    "            for (int j = 0; j < CB; j++) w[j] = read_imageh(wgt, smp, (int2) (xo + j, kq * 4 + kk));\n"
+    "#pragma unroll\n"
+    "            for (int r = 0; r < R; r++) {\n"
+    "                const half s = a[((MI + r) * kq_n + kq) * 4 + kk];\n"
+    "#pragma unroll\n"
+    "                for (int j = 0; j < CB; j++) acc[r][j] += s * w[j];\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    for (int r = 0; r < R; r++) for (int j = 0; j < CB; j++) write_imageh(dst, (int2) (xo + j, row0 + m0 + r), acc[r][j]);\n"
+    "}\n"
+    "#endif\n";
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 
@@ -71,8 +101,42 @@ static cl_mem img(cl_context ctx, cl_mem_flags fl, size_t w, size_t h, void * ho
 
 // one product of M tokens; returns the best time in ms (0 on failure); out (if given) receives the M x N result
 static size_t LWS[2] = { 0, 0 };   // 0: the driver chooses the work-group size
+static int    SLAB = 0, UNI = 0;   // SLAB > 0: constant-memory kernel, this many tokens per dispatch; UNI: see the top
+static double run_const(cl_context ctx, cl_command_queue q, cl_kernel k, int M, int K, int N, int R, int CB, const cl_half * A, const cl_half * W, cl_half * out, int reps) {
+    cl_int err; const int slab = SLAB < M ? SLAB : M, ns = M / slab;
+    cl_mem * b = malloc(sizeof(cl_mem) * ns);
+    for (int i = 0; i < ns; i++) {
+        b[i] = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(cl_half) * (UNI ? R : slab) * K, (void *) (A + (size_t) i * slab * K), &err);
+        if (err) { printf("slab buffer failed %d\n", err); return 0; }
+    }
+    cl_mem iw = img(ctx, CL_MEM_READ_ONLY, N / 4, K, (void *) W, &err); if (err) { printf("weight image failed %d\n", err); return 0; }
+    cl_mem io = img(ctx, CL_MEM_WRITE_ONLY, N / 4, M, NULL, &err);      if (err) { printf("dst image failed %d\n", err); return 0; }
+    const int kq = K / 4, nx = N / 4 / CB, ny = slab / R; size_t gws[2] = { (size_t) nx, (size_t) ny };
+    if (LWS[0]) for (int i = 0; i < 2; i++) gws[i] = (gws[i] + LWS[i] - 1) / LWS[i] * LWS[i];
+    clSetKernelArg(k, 1, sizeof(iw), &iw); clSetKernelArg(k, 2, sizeof(io), &io); clSetKernelArg(k, 3, sizeof(kq), &kq); clSetKernelArg(k, 4, sizeof(nx), &nx); clSetKernelArg(k, 5, sizeof(ny), &ny);
+    double best = 1e30;
+    for (int r = 0; r < reps && best > 0; r++) {
+        const double t0 = now();
+        for (int i = 0; i < ns; i++) {
+            const int row0 = i * slab;
+            clSetKernelArg(k, 0, sizeof(cl_mem), &b[i]); clSetKernelArg(k, 6, sizeof(row0), &row0);
+            if (clEnqueueNDRangeKernel(q, k, 2, NULL, gws, LWS[0] ? LWS : NULL, 0, NULL, NULL) != CL_SUCCESS) { printf("enqueue failed\n"); best = 0; break; }
+        }
+        clFinish(q);
+        const double dt = now() - t0; if (dt < best) best = dt;
+        if (dt > 200) break;   // never repeat a long job
+    }
+    if (out && best > 0) {
+        const size_t org[3] = { 0, 0, 0 }, reg[3] = { (size_t) (N / 4), (size_t) M, 1 };
+        if (clEnqueueReadImage(q, io, CL_TRUE, org, reg, 0, 0, out, 0, NULL, NULL) != CL_SUCCESS) { printf("read failed\n"); best = 0; }
+    }
+    for (int i = 0; i < ns; i++) clReleaseMemObject(b[i]);
+    free(b); clReleaseMemObject(iw); clReleaseMemObject(io);
+    return best;
+}
 static double run(cl_context ctx, cl_command_queue q, cl_kernel k, int M, int K, int N, int R, int CB, const cl_half * A, const cl_half * W, cl_half * out, int reps) {
     cl_int err;
+    if (SLAB) return run_const(ctx, q, k, M, K, N, R, CB, A, W, out, reps);
     cl_mem ia = img(ctx, CL_MEM_READ_ONLY, K / 4, M, (void *) A, &err); if (err) { printf("act image failed %d\n", err); return 0; }
     cl_mem iw = img(ctx, CL_MEM_READ_ONLY, N / 4, K, (void *) W, &err); if (err) { printf("weight image failed %d\n", err); return 0; }
     cl_mem io = img(ctx, CL_MEM_WRITE_ONLY, N / 4, M, NULL, &err);      if (err) { printf("dst image failed %d\n", err); return 0; }
@@ -165,15 +229,21 @@ int main(int argc, char ** argv) {
     if (clGetPlatformIDs(1, &pf, NULL) != CL_SUCCESS || clGetDeviceIDs(pf, CL_DEVICE_TYPE_GPU, 1, &dev, NULL) != CL_SUCCESS) { printf("no GPU device\n"); return 1; }
     cl_context ctx = clCreateContext(NULL, 1, &dev, NULL, NULL, &err);
     cl_command_queue q = clCreateCommandQueue(ctx, dev, 0, &err);
-    char opt[64]; snprintf(opt, sizeof(opt), "-DR=%d -DCB=%d", R, CB);
+    SLAB = getenv("CLMM_SLAB") ? atoi(getenv("CLMM_SLAB")) : 0;
+    if (SLAB % R) { printf("CLMM_SLAB must be a multiple of R\n"); return 1; }
+    char opt[96]; int no = snprintf(opt, sizeof(opt), "-DR=%d -DCB=%d", R, CB);
+    UNI = SLAB && getenv("CLMM_UNI");
+    if (SLAB) snprintf(opt + no, sizeof(opt) - no, " -DACB=%d -DMI=%s", (UNI ? R : SLAB) * K * 2, UNI ? "0" : "m0");
     cl_program p = clCreateProgramWithSource(ctx, 1, &SRC, NULL, &err);
     if (clBuildProgram(p, 1, &dev, opt, NULL, NULL) != CL_SUCCESS) {
         static char log[4096]; clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, sizeof(log) - 1, log, NULL);
         printf("MM R%d CB%d build failed: %.400s\n", R, CB, log); return 2;
     }
-    cl_kernel k = clCreateKernel(p, "mm", &err);
+    cl_kernel k = clCreateKernel(p, SLAB ? "mmc" : "mm", &err);
+    if (err) { printf("kernel failed %d\n", err); return 2; }
+    if (SLAB) printf("MM constant memory: %d tokens per dispatch, constant buffer %d bytes%s\n", SLAB, (UNI ? R : SLAB) * K * 2, UNI ? ", uniform access (timing only)" : "");
 
-    {   // self-check: 2*R tokens, 64 inputs, 8*CB outputs, values n/64 with small n: every sum is exact in fp16
+    if (!UNI) {   // self-check: 2*R tokens, 64 inputs, 8*CB outputs, values n/64 with small n: every sum is exact in fp16
         const int m = 2 * R, kk = 64, n = 8 * CB;
         cl_half * A = malloc(sizeof(cl_half) * m * kk), * W = malloc(sizeof(cl_half) * kk * n), * O = malloc(sizeof(cl_half) * m * n);
         float * Af = malloc(sizeof(float) * m * kk), * Wf = malloc(sizeof(float) * kk * n);
@@ -191,7 +261,7 @@ int main(int argc, char ** argv) {
         free(A); free(W); free(O); free(Af); free(Wf);
     }
 
-    {   // error of the fp16 sums on random data: R tokens, K inputs, 8*CB outputs; against double sums of the same fp16 inputs
+    if (!UNI) {   // error of the fp16 sums on random data: R tokens, K inputs, 8*CB outputs; against double sums of the same fp16 inputs
         const int m = R, n = 8 * CB;
         cl_half * A = malloc(sizeof(cl_half) * m * K), * W = malloc(sizeof(cl_half) * K * n), * O = malloc(sizeof(cl_half) * m * n);
         srand(2);
@@ -212,15 +282,16 @@ int main(int argc, char ** argv) {
     const int MSTART = argc > 6 ? atoi(argv[6]) : 64;
     if (argc > 8) { LWS[0] = (size_t) atoi(argv[7]); LWS[1] = (size_t) atoi(argv[8]); }
     double last = 0; int lastM = 0;
-    for (int M = MSTART / R * R; ; M *= 2) {
-        if (M > MMAX) M = MMAX / R * R;
+    const int step = SLAB ? SLAB : R;   // a product is a whole number of slabs
+    for (int M = MSTART / step * step; ; M *= 2) {
+        if (M > MMAX) M = MMAX / step * step;
         if (last > 0 && last * M / lastM > 150) { printf("MM R%d CB%d: stopping before M=%d (predicted %.0f ms)\n", R, CB, M, last * M / lastM); break; }
         const double t = run(ctx, q, k, M, K, N, R, CB, A, W, NULL, 6);
         if (t <= 0) return 2;
         printf("MM K%d N%d R%d CB%d lws %zux%zu M=%d: %.2f ms = %.2f TFLOP/s (%.2f multiply-add vectors per load)\n", K, N, R, CB, LWS[0], LWS[1], M, t,
                2.0 * M * K * N / t / 1e9, 4.0 * R * CB / (R + 4.0 * CB));
         last = t; lastM = M;
-        if (M >= MMAX / R * R) break;
+        if (M >= MMAX / step * step) break;
     }
     return 0;
 }
