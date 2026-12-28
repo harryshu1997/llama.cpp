@@ -1,0 +1,18 @@
+// elt.comp: the element-wise passes of the feed-forward pair on the GPU (vkmm, env VK_FFN): mode 0 = GELU (tanh form) in
+// place on the fp16 hidden values, mode 1 = f32 residual out = f32 residual in + fp16 product.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer BH { f16vec4 h[]; };
+layout(set = 0, binding = 1) readonly buffer BR { vec4 r[]; };
+layout(set = 0, binding = 2) writeonly buffer BO { vec4 o[]; };
+layout(push_constant) uniform P { uint mode; uint n; uint per; uint pad; } p;   // n vec4 in all, per invocation "per"
+void main() {
+    const uint i0 = gl_GlobalInvocationID.x * p.per, i1 = min(i0 + p.per, p.n);
+    if (p.mode == 0u) {
+        for (uint i = i0; i < i1; i++) { const vec4 x = vec4(h[i]); h[i] = f16vec4(0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x)))); }
+    } else {
+        for (uint i = i0; i < i1; i++) o[i] = r[i] + vec4(h[i]);
+    }
+}
