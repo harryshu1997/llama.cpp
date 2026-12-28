@@ -1107,5 +1107,13 @@ int hmx_fa_look_ext(struct htp_ops_context * octx) {
     return hmx_fa_look(octx);
 }
 
+// Fast memory the kernel asks for when nothing limits its blocks: given at least this much it picks the same blocks
+// (the whole-layer op parks weight chunks of its next stages in the rest while the attention runs)
+size_t hmx_fa_look_need(size_t G, size_t DK, size_t DV, size_t qo_len, size_t kv_len);
+size_t hmx_fa_look_need(size_t G, size_t DK, size_t DV, size_t qo_len, size_t kv_len) {
+    const size_t br_unit = hmx_ceil_div(HMX_FP16_TILE_N_ROWS, G);
+    return fa_look_vtcm_usage(G, DK, DV, qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit, hex_align_down(kv_len / 2, 64));
+}
+
 #endif  // HMX_FA_USE_EXP2_HF
 #endif  // FA_LOOK_H

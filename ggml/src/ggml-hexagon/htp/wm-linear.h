@@ -60,6 +60,8 @@ typedef struct {
     uint32_t       n_row_tiles, n_col_tiles, n_dot_tiles;
     uint32_t       c_stride, a_stride;  // tiles from one row tile to the next, in c and in a
     bool           zero_init;
+    dma_queue *    wq;                  // with wait: this thread's transfer queue (wm_pre_fn)
+    uint32_t       wait;                // transfers to wait for on it before the products: the weights were fetched ahead
 } wm_job_t;
 
 // c (+)= a b for a block of row tiles and column tiles; as core_mma_chunk_fp16, with the row strides of c and a free
@@ -69,6 +71,9 @@ static void wm_job_fn(void * data) {
     __builtin_assume(n_row_tiles > 0);
     __builtin_assume(n_col_tiles > 0);
     __builtin_assume(n_dot_tiles > 0);
+    for (uint32_t i = 0; i < job->wait; ++i) {
+        dma_queue_pop(job->wq);
+    }
     if (g_wm_probe & 1) {
         return;
     }
@@ -137,6 +142,40 @@ static inline uint32_t wm_fetch(wm_dma_t * d, void * dst, const uint8_t * mat, u
 // A weight chunk. Timing probe 2: nothing is fetched, the returned number counts as done.
 static inline uint32_t wm_fetch_w(wm_dma_t * d, void * dst, const uint8_t * mat, uint32_t row_tiles, uint32_t r0, uint32_t n_r, uint32_t t0, uint32_t n_t0) {
     return (g_wm_probe & 2) ? d->pushed - 1 : wm_fetch(d, dst, mat, row_tiles, r0, n_r, t0, n_t0);
+}
+
+// Weight chunks fetched ahead of a stage, by the matrix-unit thread's own transfer engine. A hardware thread has one
+// engine and its transfers complete in the order they were queued: on the caller's engine a chunk queued early would
+// hold up the transfers of the phase it is meant to overlap (an f32 input conversion, the attention). wm_pre_fn runs
+// as a job of the matrix-unit queue and only queues the transfers; the matrix job that reads a chunk waits for it
+// there (wm_job_t.wait), so the chunks must be used in the order they were queued.
+// g_wm_pre_n: set by wm_layer for the stage that follows: the first chunks of that stage's first matrix are queued.
+typedef struct {
+    dma_queue * q;
+    uint32_t    n;
+    struct {
+        void *          dst;
+        const uint8_t * mat;
+        uint32_t        row_tiles, r0, n_r, t0, n_t0;
+    } c[3];
+} wm_pre_req_t;
+static uint32_t g_wm_pre_n;
+
+static void wm_pre_fn(void * data) {
+    const wm_pre_req_t * r = (const wm_pre_req_t *) data;
+    wm_dma_t             d = { r->q, 0, 0 };
+    for (uint32_t i = 0; i < r->n; ++i) {
+        wm_fetch_w(&d, r->c[i].dst, r->c[i].mat, r->c[i].row_tiles, r->c[i].r0, r->c[i].n_r, r->c[i].t0, r->c[i].n_t0);
+    }
+}
+
+// The matrix-unit thread's transfer queue (main.c makes it when the vector threads leave a slot), or NULL
+static inline dma_queue * wm_pre_q(const struct htp_context * ctx) {
+    return ctx->n_threads < HTP_MAX_NTHREADS ? ctx->dma[HTP_MAX_NTHREADS - 1] : NULL;
+}
+
+static void wm_pre_flush_fn(void * data) {
+    dma_queue_flush((dma_queue *) data);
 }
 
 // Vector-thread pass over tiles: n_runs runs of run_vec vectors, src_step / dst_step vectors from one run to the next.
@@ -543,6 +582,10 @@ static int wm_linear(struct htp_ops_context * octx) {
     wm_job_t job[2];
     uint32_t w_seq[2] = { 0, 0 }, a_seq[2] = { 0, 0 };
     uint32_t g = 0;                       // jobs handed to the matrix unit so far; weights and job slot g % 2
+    dma_queue * const pq    = wm_pre_q(ctx);
+    uint32_t          n_pre = hex_smin(g_wm_pre_n, cnt);       // chunks of the current stream fetched ahead (stream 0: by wm_layer)
+    wm_pre_req_t      preq;
+    g_wm_pre_n = 0;
     bool     have_prev = false;
     uint32_t prev_t = 0, prev_i = 0, prev_o = 0;
 
@@ -558,7 +601,9 @@ static int wm_linear(struct htp_ops_context * octx) {
         if (ahead) {
             a_seq[0] = WM_A(0);
         }
-        w_seq[0] = WM_W(0, 0, 0);
+        if (!n_pre) {
+            w_seq[0] = WM_W(0, 0, 0);
+        }
     }
     for (uint32_t t = 0; t < n_t; ++t) {
         const uint32_t n_rows = WM_ROWS(t), n_rt = hmx_ceil_div(n_rows, 32), s = t % ks;
@@ -582,21 +627,40 @@ static int wm_linear(struct htp_ops_context * octx) {
                 WM_LAP(2);
             } else {
                 WM_LAP(2);
+                const bool pre_job = pq && !n_pre;
+                if (pre_job) {
+                    // both weight buffers are idle: the first two chunks travel while the vector threads convert
+                    preq.q = pq, preq.n = hex_smin(cnt, 2);
+                    for (uint32_t i = 0; i < preq.n; ++i) {
+                        preq.c[i].dst = w_til[(g + i) % 2], preq.c[i].mat = wd, preq.c[i].row_tiles = k_tiles, preq.c[i].r0 = i * nc / 32;
+                        preq.c[i].n_r = WM_COLS(i) / 32, preq.c[i].t0 = s * ks_tiles, preq.c[i].n_t0 = ks_tiles;
+                    }
+                    hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_pre_fn, &preq));
+                    n_pre = preq.n;
+                }
                 g_mm_norm_eps = norm_eps;
                 transfer_activation_chunk_threaded(ctx, a16[0], (const float *) xd + (size_t) WM_MR(t) * x_stride + (size_t) s * ksz, n_rows, ksz,
                                                    x_stride, act_threads, ksz, a32);
                 g_mm_norm_eps = 0;
                 WM_LAP(0);
-                w_seq[g % 2] = WM_W(t, 0, g % 2);
+                if (pre_job) {
+                    hmx_queue_pop(ctx->hmx_queue);
+                }
+                if (!n_pre) {
+                    w_seq[g % 2] = WM_W(t, 0, g % 2);
+                }
             }
         }
         for (uint32_t i = 0; i < cnt; ++i) {
             const uint32_t o_idx = ks > 1 ? i : g % n_out;
+            const bool pw = i < n_pre;  // fetched ahead: the job waits for it on its own thread's engine
             WM_LAP(5);
-            wm_wait(&d, w_seq[g % 2]);
+            if (!pw) {
+                wm_wait(&d, w_seq[g % 2]);
+            }
             WM_LAP(2);
             job[g % 2] = (wm_job_t) { out + (size_t) o_idx * (o_size / sizeof(__fp16)), a16[t % n_act], w_til[g % 2], scales, eye, n_rt,
-                                      WM_COLS(i) / 32, ks_tiles, WM_COLS(i) / 32, ks_tiles, s == 0 };
+                                      WM_COLS(i) / 32, ks_tiles, WM_COLS(i) / 32, ks_tiles, s == 0, pq, pw };
             hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_job_fn, &job[g % 2]));
             if (have_prev) {
                 WM_LAP(5);
@@ -604,7 +668,9 @@ static int wm_linear(struct htp_ops_context * octx) {
                 WM_LAP(3);
             }
             if (i + 1 < cnt) {
-                w_seq[(g + 1) % 2] = WM_W(t, i + 1, (g + 1) % 2);
+                if (i + 1 >= n_pre) {
+                    w_seq[(g + 1) % 2] = WM_W(t, i + 1, (g + 1) % 2);
+                }
             } else if (in_t && t + 1 < n_t) {
                 w_seq[(g + 1) % 2] = WM_W(t + 1, 0, (g + 1) % 2);
             }
@@ -620,6 +686,7 @@ static int wm_linear(struct htp_ops_context * octx) {
             prev_t = t, prev_i = i, prev_o = o_idx;
             g++;
         }
+        n_pre = 0;
     }
     WM_LAP(5);
     if (have_prev) {
@@ -711,6 +778,10 @@ static int wm_mlp(struct htp_ops_context * octx) {
     wm_job_t job[2];
     uint32_t seq1[2] = { 0, 0 }, seq2[2] = { 0, 0 };
     uint32_t g1 = 0, g2 = 0, gj = 0;  // W1 chunks, W2 chunks, jobs so far
+    dma_queue * const pq      = wm_pre_q(ctx);
+    const uint32_t    pre_ext = hex_smin(g_wm_pre_n, cu);        // W1 chunks of row block 0 that wm_layer fetched ahead
+    wm_pre_req_t      preq;
+    g_wm_pre_n = 0;
 
 #define WM_C1(j) hex_smin(Hs - (j) * nc1, nc1)
 #define WM_C2(i) hex_smin(n2 - (i) * nc2, nc2)
@@ -720,6 +791,7 @@ static int wm_mlp(struct htp_ops_context * octx) {
     wm_lap_t = hex_get_cycles();
     for (uint32_t mr = 0; mr < m; mr += mc) {
         const uint32_t n_rows = hex_smin(m - mr, mc), n_rt = hmx_ceil_div(n_rows, 32);
+        uint32_t       n_pre  = mr == 0 ? pre_ext : 0;  // W1 chunks of this row block's first slab that are fetched ahead
         WM_LAP(5);
         if (in_t) {
             wm_wait(&d, wm_fetch(&d, x16, (const uint8_t *) x->data, k1_tiles, mr / 32, n_rt, 0, k1_tiles));
@@ -727,29 +799,47 @@ static int wm_mlp(struct htp_ops_context * octx) {
         } else {
             wm_drain(&d);
             WM_LAP(2);
+            const bool pre_job = pq && n_pre < hex_smin(cu, 2);
+            if (pre_job) {
+                // W1's buffers are idle: its first two chunks travel while the vector threads convert
+                preq.q = pq, preq.n = 0;
+                for (; n_pre < hex_smin(cu, 2); ++n_pre, ++preq.n) {
+                    preq.c[preq.n].dst = w1t[(g1 + n_pre) % 2], preq.c[preq.n].mat = w1d, preq.c[preq.n].row_tiles = k1_tiles;
+                    preq.c[preq.n].r0 = n_pre * nc1 / 32, preq.c[preq.n].n_r = WM_C1(n_pre) / 32, preq.c[preq.n].t0 = 0, preq.c[preq.n].n_t0 = k1_tiles;
+                }
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_pre_fn, &preq));
+            }
             g_mm_norm_eps = norm_eps;
             transfer_activation_chunk_threaded(ctx, x16, (const float *) x->data + (size_t) mr * (x->nb[1] / sizeof(float)), n_rows, k1,
                                                x->nb[1] / sizeof(float), act_threads, k1, a32);
             g_mm_norm_eps = 0;
             WM_LAP(0);
+            if (pre_job) {
+                hmx_queue_pop(ctx->hmx_queue);
+            }
         }
-        seq1[g1 % 2] = WM_W1(0, 0, g1 % 2);
+        if (!n_pre) {
+            seq1[g1 % 2] = WM_W1(0, 0, g1 % 2);
+        }
         for (uint32_t s = 0; s < ks; ++s) {
             bool pre2 = false;
             // hidden block of slab s
             for (uint32_t j = 0; j < cu; ++j, ++g1, ++gj) {
+                const bool pw = s == 0 && j < n_pre;  // fetched ahead: the job waits for it on its own thread's engine
                 WM_LAP(5);
-                wm_wait(&d, seq1[g1 % 2]);
+                if (!pw) {
+                    wm_wait(&d, seq1[g1 % 2]);
+                }
                 WM_LAP(2);
                 job[gj % 2] = (wm_job_t) { h16 + (size_t) (j * nc1 / 32) * WM_ELMS, x16, w1t[g1 % 2], scales, eye, n_rt, WM_C1(j) / 32, k1_tiles,
-                                           hs_tiles, k1_tiles, true };
+                                           hs_tiles, k1_tiles, true, pq, pw };
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_job_fn, &job[gj % 2]));
                 if (j > 0) {
                     WM_LAP(5);
                     hmx_queue_pop(ctx->hmx_queue);
                     WM_LAP(3);
                 }
-                if (j + 1 < cu) {
+                if (j + 1 < cu && !(s == 0 && j + 1 < n_pre)) {
                     seq1[(g1 + 1) % 2] = WM_W1(s, j + 1, (g1 + 1) % 2);
                 }
                 if (j + 2 >= cu && !pre2) {
@@ -828,7 +918,8 @@ static int wm_mlp(struct htp_ops_context * octx) {
 // shortcut: one row block (m <= what fits next to the carried tiles), widths as Waypoint has them; a layer with a
 // cross-attention or more rows needs the stages cut by row block.
 #ifdef HMX_FA_USE_EXP2_HF
-int hmx_fa_look_ext(struct htp_ops_context * octx);  // fa-look.h
+int    hmx_fa_look_ext(struct htp_ops_context * octx);  // fa-look.h
+size_t hmx_fa_look_need(size_t G, size_t DK, size_t DV, size_t qo_len, size_t kv_len);
 
 static int wm_layer(struct htp_ops_context * octx) {
     extern int g_mm_mc, g_mm_nc, g_mm_ks;
@@ -876,6 +967,10 @@ static int wm_layer(struct htp_ops_context * octx) {
         g_mm_act = 0, g_mm_og = 0, g_mm_ks = 0, g_mm_mc = (int) m;       \
     } while (0)
 
+    uint8_t * const   vtcm0 = ctx->vtcm_base;
+    dma_queue * const pq    = wm_pre_q(ctx);
+    size_t            r_up = 0, r_att = 0;  // fast memory at the start that holds chunks fetched ahead: up's; up's and o's
+    wm_pre_req_t      preq;
     ctx->vtcm_size = vtcm_all - carry_bytes;  // the stages up to the output projection keep clear of the carried tiles
     g_hmx_hold     = 1;                       // and the matrix unit is not handed back between the stages
     // q, k, v into fast memory, k transposed
@@ -894,6 +989,35 @@ static int wm_layer(struct htp_ops_context * octx) {
                 (size_t) kt * WM_TILE, m / 32);
         wm_drain(&dd);
         WM_LAP(4);
+        // The attention moves 10 MB in 0.26 ms: the bus is idle for half of that time. The first weights of the two
+        // stages after it travel meanwhile (wm_pre_fn) to where those stages read them: fast memory = [first chunk of
+        // up | first two chunks of o | attention ... | carried tiles]. Only when the attention keeps the room for its
+        // largest blocks (same blocks, same bits) and o fits behind up's chunk; else without up's chunk; else not.
+        const uint32_t heads = P[3] & 0xffff, kvh = (P[3] >> 16) & 0xffff, nco = (uint32_t) P[12], ncu = (uint32_t) P[11];
+        if (pq && heads && kvh && heads % kvh == 0 && nco && nco % 32 == 0 && nco < d && ncu && ncu % 32 == 0 && ncu <= H) {
+            const size_t c_o = (size_t) nco * d * sizeof(__fp16), room = vtcm_all - carry_bytes;
+            const size_t att = hmx_fa_look_need(heads / kvh, d / heads, kw / kvh, m, keys);
+            const size_t o_need = 2 * c_o + (size_t) m * d * sizeof(__fp16) + 2 * (size_t) m * nco * sizeof(__fp16) + 2 * WM_TILE +
+                                  (size_t) octx->n_threads * 2 * WM_OR * nco * sizeof(float);
+            r_up = (size_t) ncu * d * sizeof(__fp16);
+            if (r_up + 2 * c_o + att > room || r_up + o_need > room) {
+                r_up = 0;
+            }
+            if (r_up + 2 * c_o + att <= room && r_up + o_need <= room) {
+                r_att          = r_up + 2 * c_o;
+                preq.q         = pq, preq.n = r_up ? 3 : 2;
+                preq.c[0].dst  = vtcm0 + r_up, preq.c[0].r0 = 0, preq.c[0].n_r = nco / 32;
+                preq.c[1].dst  = vtcm0 + r_up + c_o, preq.c[1].r0 = nco / 32, preq.c[1].n_r = hex_smin(d - nco, nco) / 32;
+                preq.c[2].dst  = vtcm0, preq.c[2].r0 = 0, preq.c[2].n_r = ncu / 32;
+                for (int i = 0; i < 3; ++i) {
+                    preq.c[i].mat = (const uint8_t *) (i < 2 ? w_o.data : w_up.data), preq.c[i].row_tiles = d / 32, preq.c[i].t0 = 0, preq.c[i].n_t0 = d / 32;
+                }
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_pre_fn, &preq));
+                hmx_queue_pop(ctx->hmx_queue);
+            }
+        }
+        ctx->vtcm_base = vtcm0 + r_att;
+        ctx->vtcm_size = vtcm_all - carry_bytes - r_att;
         // attention: q from the carried tiles, the output back into the same tiles
         WM_STAGE(&c_q, kh, vh, &c_q, P[4] ? P[4] : 37);
         s.op_params[0] = P[1], s.op_params[3] = 10, s.op_params[4] = P[3] & 0xffff, s.op_params[5] = (P[3] >> 16) & 0xffff;
@@ -902,10 +1026,14 @@ static int wm_layer(struct htp_ops_context * octx) {
     }
     if (rc == 0) {
         // x' = x + o(attention output), f32 rows to the scratch
+        ctx->vtcm_base = vtcm0 + r_up;
+        ctx->vtcm_size = vtcm_all - carry_bytes - r_up;
         WM_STAGE(&w_o, &c_q, x, xs, 1 | 2 | 128);
-        g_mm_nc = P[12];
-        rc = wm_linear(&s);
+        g_mm_nc    = P[12];
+        g_wm_pre_n = r_att ? 2 : 0;
+        rc         = wm_linear(&s);
     }
+    ctx->vtcm_base = vtcm0;
     ctx->vtcm_size = vtcm_all;
     g_hmx_hold     = 0;  // the MLP hands it back when done
     if (rc == 0) {
@@ -920,10 +1048,17 @@ static int wm_layer(struct htp_ops_context * octx) {
         s.src[3] = xs;
         s.op_params[0] = P[0];
         g_mm_act = P[6], g_mm_og = P[7], g_mm_ks = P[9], g_mm_nc = P[11];
-        rc = wm_mlp(&s);
+        g_wm_pre_n = r_up ? 1 : 0;
+        rc         = wm_mlp(&s);
     }
 #undef WM_STAGE
+    g_wm_pre_n = 0;
     if (rc) {
+        if (pq) {  // chunks fetched ahead that no job waited for
+            hmx_queue_flush(ctx->hmx_queue);
+            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_pre_flush_fn, pq));
+            hmx_queue_pop(ctx->hmx_queue);
+        }
         hmx_queue_suspend(ctx->hmx_queue);
         WM_FAIL("wm-layer: a stage failed (d %u m %u keys %u)", d, m, keys);
     }

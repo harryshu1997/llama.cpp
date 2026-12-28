@@ -450,6 +450,13 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         }
         ctx->dma[i]->trace = &ctx->trace[i];
     }
+    // one more for the matrix-unit thread: weight chunks fetched ahead of a stage (wm-linear.h, wm_pre_fn)
+    if (ctx->n_threads < HTP_MAX_NTHREADS) {
+        ctx->dma[HTP_MAX_NTHREADS - 1] = dma_queue_create(16);
+        if (ctx->dma[HTP_MAX_NTHREADS - 1]) {
+            ctx->dma[HTP_MAX_NTHREADS - 1]->trace = &ctx->trace[HTP_MAX_NTHREADS];
+        }
+    }
 
     ctx->ddr_spad_size = 512 * 1024; // 512 KB
     ctx->ddr_spad_base = memalign(128, ctx->ddr_spad_size);
@@ -499,6 +506,10 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
     for (int i = 0; i < ctx->n_threads; i++) {
         dma_queue_delete(ctx->dma[i]);
         ctx->dma[i] = NULL;
+    }
+    if (ctx->n_threads < HTP_MAX_NTHREADS) {
+        dma_queue_delete(ctx->dma[HTP_MAX_NTHREADS - 1]);
+        ctx->dma[HTP_MAX_NTHREADS - 1] = NULL;
     }
     ctx->n_threads = 0;
 
