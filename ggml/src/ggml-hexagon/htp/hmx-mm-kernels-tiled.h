@@ -913,20 +913,27 @@ typedef struct {
     float              * vtcm_f32_act;
 } activation_transfer_task_state_t;
 
-// RMS norm of one f32 row in place, the arithmetic of hvx_fast_rms_norm_f32 (unary-ops.c); n is a multiple of 32
+// RMS norm of two f32 rows in place, the steps of hvx_fast_rms_norm_f32 (unary-ops.c); n is a multiple of 32.
+// Never inlined: qf32 registers carry extra bits that a register copy or a spill drops, so two inlined copies can give a
+// scale some f32 steps apart. One compiled copy gives every conversion path the same rows. Two rows side by side share
+// the waits of the long scale computation and the inverse of n.
 extern float g_mm_norm_eps;  // see main.c
-static inline void mm_rms_norm_row(float * row, uint32_t n, float eps) {
-    HVX_Vector * const v  = (HVX_Vector *) row;
+static __attribute__((noinline)) void mm_rms_norm_row2(float * row0, float * row1, uint32_t n, float eps) {
+    HVX_Vector * const v0 = (HVX_Vector *) row0, * const v1 = (HVX_Vector *) row1;
     const uint32_t     nv = n / 32;
-    HVX_Vector         sum = Q6_V_vsplat_R(0x00000000);
+    HVX_Vector         s0 = Q6_V_vzero(), s1 = Q6_V_vzero();
     for (uint32_t i = 0; i < nv; i++) {
-        sum = Q6_Vqf32_vadd_Vqf32Vqf32(sum, Q6_Vqf32_vmpy_VsfVsf(v[i], v[i]));
+        s0 = Q6_Vqf32_vadd_Vqf32Vqf32(s0, Q6_Vqf32_vmpy_VsfVsf(v0[i], v0[i]));
+        s1 = Q6_Vqf32_vadd_Vqf32Vqf32(s1, Q6_Vqf32_vmpy_VsfVsf(v1[i], v1[i]));
     }
-    sum = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum));
-    const HVX_Vector mean  = Q6_Vqf32_vmpy_VsfVsf(sum, hvx_vec_inverse_f32(hvx_vec_splat_f32((float) n)));
-    const HVX_Vector scale = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(mean, hvx_vec_splat_f32(eps))));
+    const HVX_Vector inv = hvx_vec_inverse_f32(hvx_vec_splat_f32((float) n)), e = hvx_vec_splat_f32(eps);
+    s0 = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(s0)), inv);
+    s1 = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(s1)), inv);
+    const HVX_Vector k0 = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s0, e)));
+    const HVX_Vector k1 = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s1, e)));
     for (uint32_t i = 0; i < nv; i++) {
-        v[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v[i], scale));
+        v0[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v0[i], k0));
+        v1[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1[i], k1));
     }
 }
 
@@ -979,8 +986,8 @@ static void transfer_activation_chunk_fp32_to_fp16_dma_pipelined(
             const float *ptr_in0 = curr_buf + i * k_block;
             const float *ptr_in1 = curr_buf + (i + 1) * k_block;
             if (g_mm_norm_eps > 0) {  // wm-linear.h, layout bit 256: the rows are normalized where they sit in fast memory
-                if (row0_valid) mm_rms_norm_row(curr_buf + i * k_block, k_valid, g_mm_norm_eps);
-                if (row1_valid) mm_rms_norm_row(curr_buf + (i + 1) * k_block, k_valid, g_mm_norm_eps);
+                // an odd last row: its partner in the buffer (old values) is normalized too, but not used below
+                if (row0_valid) mm_rms_norm_row2(curr_buf + i * k_block, curr_buf + (i + 1) * k_block, k_valid, g_mm_norm_eps);
             }
 
             uint32_t c = 0;

@@ -475,6 +475,68 @@ static int wm_act_threads(const struct htp_context * ctx, const uint8_t * p, int
     return fit < 1 ? 1 : hex_smin(n_threads, fit);
 }
 
+// Rows [r0, r1) of a row block's f32 input to fp16 tiles, with the arithmetic of the stock conversion
+// (transfer_activation_chunk_fp32_to_fp16_dma_pipelined), but starting at any even row: the next block is converted in
+// small pieces while the matrix unit works on this one. Thread 0, the caller, leaves its share to the others: its
+// engine has the caller's weight chunks in flight.
+typedef struct {
+    struct htp_context * ctx;
+    __fp16 *             dst;     // the block's tiles in fast memory
+    const uint8_t *      src;     // its first f32 row
+    size_t               stride;  // bytes from row to row
+    uint32_t             r0, r1, n_rows, k;  // even r0, r1; rows from n_rows on are zeros
+    float *              a32;     // per thread HTP_MM_DMA_ACT_MULTIPLIER rows of k
+    float                norm_eps;
+} wm_conv_job_t;
+
+static void wm_conv_fn(unsigned int n, unsigned int i, void * data) {
+    const wm_conv_job_t * a = (const wm_conv_job_t *) data;
+    if (n > 1 && i == 0) {
+        return;
+    }
+    const uint32_t nw = n > 1 ? n - 1 : 1, row = a->k * sizeof(float), step = 2 * nw;
+    dma_queue *    q  = a->ctx->dma[i];
+    float * const  buf = a->a32 + (size_t) i * HTP_MM_DMA_ACT_MULTIPLIER * a->k;
+#define WM_CV_BUF(r)   (buf + (size_t) (((r) - a->r0) / step % 2) * 2 * a->k)
+#define WM_CV_FETCH(r) dma_queue_push(q, dma_make_ptr(WM_CV_BUF(r), a->src + (size_t) (r) * a->stride), row, a->stride, row, hex_smin(a->n_rows - (r), 2))
+    uint32_t r = a->r0 + (n > 1 ? 2 * (i - 1) : 0);
+    if (r < a->r1 && r < a->n_rows) {
+        WM_CV_FETCH(r);
+    }
+    for (; r < a->r1; r += step) {
+        float * const b = WM_CV_BUF(r);
+        if (r < a->n_rows) {
+            dma_queue_pop(q);
+        }
+        if (r + step < a->r1 && r + step < a->n_rows) {
+            WM_CV_FETCH(r + step);
+        }
+        HVX_Vector *       t  = (HVX_Vector *) (a->dst + (size_t) (r / 32) * a->k * 32) + (r % 32) / 2;
+        const HVX_Vector * v0 = (const HVX_Vector *) b, * v1 = (const HVX_Vector *) (b + a->k);
+        const bool         ok0 = r < a->n_rows, ok1 = r + 1 < a->n_rows;
+        if (a->norm_eps > 0 && ok0) {
+            mm_rms_norm_row2(b, b + a->k, a->k, a->norm_eps);  // an odd last row: its partner in the buffer is not used
+        }
+        for (uint32_t c = 0; c < a->k / 32; ++c) {
+            t[c * 16] = hvx_vec_f32_to_f16_shuff(ok0 ? v0[c] : Q6_V_vzero(), ok1 ? v1[c] : Q6_V_vzero());
+        }
+    }
+#undef WM_CV_BUF
+#undef WM_CV_FETCH
+}
+
+// The share of the next block that belongs to column chunk i of cnt, in pieces that give every thread some rows (a pool
+// call costs a few us); returns the rows converted so far. Not inlined: it would cost the chunk loop its registers.
+static __attribute__((noinline)) uint32_t wm_conv_piece(wm_conv_job_t job, uint32_t i, uint32_t cnt, int n_threads) {
+    const uint32_t all = hex_align_up(job.n_rows, 32);
+    job.r1 = i + 1 < cnt ? hex_align_up(all * (i + 1) / cnt, 2) : all;
+    if (job.r1 - job.r0 < 8 * (uint32_t) (n_threads - 1) && (i + 1 < cnt || job.r1 == job.r0)) {
+        return job.r0;
+    }
+    worker_pool_run_func(job.ctx->worker_pool, wm_conv_fn, &job, n_threads);
+    return job.r1;
+}
+
 // ---- one linear layer ----
 static int wm_linear(struct htp_ops_context * octx) {
     extern int g_mm_mc, g_mm_nc, g_mm_ks;
@@ -508,8 +570,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     const uint32_t ksz = k / ks, ks_tiles = ksz / 32, k_tiles = k / 32, n_tiles = n / 32;
     const uint32_t x_rt  = in_t ? x->nb[1] / (32 * sizeof(__fp16)) : k_tiles;  // tiles from one row tile of x to the next (a view may be wider)
     const uint32_t cnt   = hmx_ceil_div(n, nc);
-    const uint32_t n_act = in_t && ks > 1 ? 2 : 1;                         // tile-order input in slabs: the next slab is fetched ahead
-    const bool     ahead = n_act == 2;
+    const bool     ahead = in_t && ks > 1;                                 // tile-order input in slabs: the next slab is fetched ahead
     const uint32_t n_out = ks > 1 ? cnt : (out_t && out_dma ? 3 : 2);      // slabs: every chunk's sums stay; else a rotating few
     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
         return 0;
@@ -517,6 +578,11 @@ static int wm_linear(struct htp_ops_context * octx) {
 
     const size_t w_size = (size_t) nc * ksz * sizeof(__fp16), a_size = (size_t) mc * ksz * sizeof(__fp16);
     const size_t o_size = (size_t) mc * nc * sizeof(__fp16);
+    // f32 input, several row blocks: when a second input buffer fits, the next block is converted during this one
+    const bool   conv2  = !in_t && !convert && ks == 1 && m > mc && n_threads > 1 &&
+                       2 * w_size + 2 * a_size + n_out * o_size + 3 * WM_TILE + ((lay & 128) ? (size_t) n_threads * 2 * WM_OR * nc * sizeof(float) : 0) +
+                               (size_t) n_threads * HTP_MM_DMA_ACT_MULTIPLIER * k * sizeof(float) <= ctx->vtcm_size;
+    const uint32_t n_act = ahead || conv2 ? 2 : 1;
     uint8_t *    p      = (uint8_t *) ctx->vtcm_base;
     __fp16 *     w_til[2], * a16[2] = { NULL, NULL };
     if (convert) {
@@ -588,6 +654,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     g_wm_pre_n = 0;
     bool     have_prev = false;
     uint32_t prev_t = 0, prev_i = 0, prev_o = 0;
+    uint32_t n_conv = 0;  // conv2: rows of block t + 1 converted so far
 
 #define WM_POST_PREV()                                                                                              \
     do {                                                                                                            \
@@ -611,7 +678,7 @@ static int wm_linear(struct htp_ops_context * octx) {
         if (ahead) {
             wm_wait(&d, a_seq[t % 2]);
             WM_LAP(2);
-        } else {
+        } else if (!conv2 || t == 0) {  // conv2: the block was converted, and its first weight chunk queued, during block t - 1
             // one activation buffer: the matrix unit must be done with it, and nothing in flight (an f32 input is
             // converted by the vector threads, whose transfers share the queue)
             if (have_prev) {
@@ -671,7 +738,7 @@ static int wm_linear(struct htp_ops_context * octx) {
                 if (i + 1 >= n_pre) {
                     w_seq[(g + 1) % 2] = WM_W(t, i + 1, (g + 1) % 2);
                 }
-            } else if (in_t && t + 1 < n_t) {
+            } else if ((in_t || conv2) && t + 1 < n_t) {
                 w_seq[(g + 1) % 2] = WM_W(t + 1, 0, (g + 1) % 2);
             }
             if (ahead && i == 0 && t + 1 < n_t) {
@@ -681,6 +748,13 @@ static int wm_linear(struct htp_ops_context * octx) {
                 WM_LAP(5);
                 WM_POST_PREV();
                 WM_LAP(4);
+            }
+            if (conv2 && t + 1 < n_t) {
+                // its buffer is free: the last job of block t - 1 was waited for above
+                const wm_conv_job_t cj = { ctx, a16[(t + 1) % 2], xd + (size_t) WM_MR(t + 1) * x->nb[1], x->nb[1], i ? n_conv : 0, 0, WM_ROWS(t + 1), k, a32, norm_eps };
+                WM_LAP(5);
+                n_conv = wm_conv_piece(cj, i, cnt, n_threads);
+                WM_LAP(0);
             }
             have_prev = true;
             prev_t = t, prev_i = i, prev_o = o_idx;

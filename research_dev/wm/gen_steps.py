@@ -1,7 +1,7 @@
 # gen_steps.py: builds the step lines of the linear kernels (wm-linear.h) for wm_layer.cpp. Import and call lin() / mlp();
 # run as a script for the self-check against the committed step files.
 import os
-EPS = 925353388  # float bits of 1e-6: epsilon of the RMS norm fused into the input conversion (layout bit 256), as the norm steps have it
+EPS = 925353388  # float bits of 1e-5: epsilon of the RMS norm fused into the input conversion (layout bit 256), as the norm steps have it
 def src(t, ne0, ne1):  # one source: type (0 f32, 1 fp16), 2-D shape, strides
     b = 2 if t else 4
     return f"{t} {ne0} {ne1} 1 1 {b} {b * ne0} {b * ne0 * ne1} {b * ne0 * ne1}"

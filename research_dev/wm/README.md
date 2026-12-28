@@ -669,3 +669,33 @@ does the same in about 0.13 ms. One such GPU job every 2.7 ms next to the NPU: l
 down +14 %), next to matrix products on the GPU only +2.4 %. Verdict: no net gain, not combined with the row cut.
 The GPU moves memory at 16 - 27 GB/s against the NPU's 73.5, the next matrix product waits for its result at three
 places per layer, and this kind of GPU load is the one that slows the NPU most.
+
+## Step 17: the next row block is converted while the matrix unit works on this one (`mg2_fuse11.txt`, `conv_blocks.txt`)
+
+An op with f32 input (qkv, xq, up of Matrix-Game) converted each row block in one go, and the matrix unit waited. Now
+a second input buffer is taken when it fits the fast memory (automatic, no layout bit), and the vector threads convert
+the next block in small pieces between the column chunks of the current one (`wm_conv_piece`). Two buffers need
+smaller row blocks: 3 x 896 or 4 x 672 rows instead of 2 x 1,344, so the weights are read once or twice more.
+OnePlus 15, cold, nobody else on the phone; old = library of step 16 with `mg2_fuse9.txt` (7 runs), new (5 runs):
+
+| op | old blocks | old ms | new blocks | new ms |
+|---|---|---|---|---|
+| qkv | 1,344 / 64 | 1.802 | 896 / 192 | 1.702 |
+| xq | 1,344 / 128 | 0.822 | 896 / 192 | 0.706 |
+| up + GELU | 1,344 / 128 | 3.253 | 672 / 256 | 3.131 |
+| whole layer (sum of 8 ops) | | 16.17 | | 15.85 (-2.0 %) |
+
+The Waypoint layer (128 rows, one block) does not use it: 1.619 ms (9 runs) against 1.612 (21 runs). Its runs fall in
+two groups, near 1.57 and 1.62 ms, with any library; three runs per side are too few to see a 2 % change there.
+
+Results are not bit-identical to step 16, on purpose. The fused RMS norm was inlined into the stock conversion; a
+second inlined copy gave 1 of 4 million converted values one fp16 step away, although both copies do the same steps:
+qf32 registers carry extra bits that a register copy or a spill drops, and the compiler places those differently in
+each copy. The norm is now one routine that is never inlined, for two rows at a time (`mm_rms_norm_row2`), so every
+path and block size gives the same bits: `conv_blocks.txt` runs each op with 6 block sizes, and all 6 outputs must have
+one md5 (they do). Against step 16: 69 of 4,055,040 converted values differ by one step; both versions are equally
+close to exact arithmetic (919 against 914 values off by more than half a step). Outputs: relative difference 1.5e-5
+(qkv, xq, up) and 2.3e-4 for the whole Waypoint layer, the size of one fp16 rounding (2e-4).
+
+Bit checks up to step 16 compared the first 4 million values of an output. Repeated for `mg2_fuse9.txt` with all
+values (`WM_DUMP_N=24000000`): step 16 equals the reference library on all 8 ops.
