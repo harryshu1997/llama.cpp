@@ -7,7 +7,7 @@
 //   STEP pass index name start_ms(wall clock) run_ms sensor_read_ms sensor values...
 // A step name with "_linkK" (and "_lsS", default source 1, attention 0) takes the output tensor of op step K as its source
 // S: the hand-off then goes through the same memory on the phone, with no host in between.
-// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=2: tile-order layouts (op param 8),
+// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
 // WM_WFILL=V: every f16 input (the weights of a linear step with f32 input) holds the one value V, not random numbers.
 // WM_WZERO=P: a share P of the f16 inputs, at random places, is 0 (the others keep their random values). WM_XFILL=V: every f32 input = V.
@@ -593,6 +593,56 @@ int main(int argc, char ** argv) {
             bad += !ok;
             printf("CHECK %s vs %s(%s): %zu values, input rms %.3g, %.1f %% inside +-4, error %.3g of the signal, largest difference %.3g; the stock formula x*sigmoid(1.702x) would be off by %.3g of the signal: %s\n",
                    steps[i + 1].name.c_str(), silu ? "SiLU" : "GELU", steps[i].name.c_str(), n, sqrt(x2 / n), 100.0 * mid / n, err / ref, mx, err_q / ref, ok ? "OK" : "FAIL");
+        }
+        ggml_backend_free(be);
+        return bad ? 7 : 0;
+    }
+    if (check == 5) {  // the last two steps must agree (f32 outputs): a linked chain of kernels against the fused kernel
+        for (auto & st : steps) {
+            ggml_backend_graph_compute(be, st.gf);
+            ggml_backend_synchronize(be);
+        }
+        const size_t       n = ggml_nelements(outs.back());
+        std::vector<float> y(n), z(n);
+        ggml_backend_tensor_get(outs[outs.size() - 2], y.data(), 0, n * 4);
+        ggml_backend_tensor_get(outs.back(), z.data(), 0, n * 4);
+        double err = 0, ref = 0, mx = 0;
+        for (size_t j = 0; j < n; j++) {
+            const double d = (double) z[j] - y[j];
+            err += d * d, ref += (double) y[j] * y[j], mx = fabs(d) > mx ? fabs(d) : mx;
+        }
+        const bool ok = ref > 0 && err / ref < 1e-5 && err == err;
+        printf("CHECK %s vs %s: %zu values, error %.3g of the signal, largest difference %.3g (rms of the reference %.3g): %s\n", steps.back().name.c_str(),
+               steps[steps.size() - 2].name.c_str(), n, err / ref, mx, sqrt(ref / n), ok ? "OK" : "FAIL");
+        ggml_backend_free(be);
+        return ok ? 0 : 7;
+    }
+    if (check == 4) {  // pairs: one f32-output linear step without and with the residual (layout bit 128, the last source)
+        int bad = 0;
+        for (size_t i = 0; i + 1 < steps.size(); i += 2) {
+            const size_t       n = ggml_nelements(outs[i]);
+            std::vector<float> y(n), z(n), r(n);
+            ggml_tensor *      res = nullptr;
+            for (int k = 0; k < GGML_MAX_SRC && outs[i + 1]->src[k]; k++) {
+                res = outs[i + 1]->src[k];
+            }
+            ggml_backend_graph_compute(be, steps[i].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(outs[i], y.data(), 0, n * 4);
+            ggml_backend_graph_compute(be, steps[i + 1].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(outs[i + 1], z.data(), 0, n * 4);
+            ggml_backend_tensor_get(res, r.data(), 0, n * 4);
+            double err = 0, ref = 0, without = 0, mx = 0;
+            for (size_t j = 0; j < n; j++) {
+                const double t = (double) y[j] + r[j], d = z[j] - t;
+                err += d * d, ref += t * t, without += ((double) z[j] - y[j]) * ((double) z[j] - y[j]);
+                mx = fabs(d) > mx ? fabs(d) : mx;
+            }
+            const bool ok = ref > 0 && err / ref < 1e-10 && err < 1e-6 * without && err == err;  // far below the residual's own share
+            bad += !ok;
+            printf("CHECK %s vs %s + residual: %zu values, error %.3g of the signal, largest difference %.3g; the residual itself is %.3g of the signal: %s\n",
+                   steps[i + 1].name.c_str(), steps[i].name.c_str(), n, err / ref, mx, without / ref, ok ? "OK" : "FAIL");
         }
         ggml_backend_free(be);
         return bad ? 7 : 0;

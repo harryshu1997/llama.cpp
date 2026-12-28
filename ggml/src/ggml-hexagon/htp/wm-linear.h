@@ -11,11 +11,12 @@
 //    1  weights are in tile order (required here)
 //    2  input is fp16 in tile order: F16 tensor [k, rows padded to 32]
 //    4  output is written as fp16 in tile order: F16 tensor [n, rows padded to 32]
-//    8  fused MLP: src[2] = second weight matrix; dst = W2 . relu(W1 . x)^2, the hidden block never leaves fast memory
+//    8  fused MLP: src[2] = second weight matrix; dst = W2 . act(W1 . x), the hidden block never leaves fast memory
 //   16  with 4: the output tiles leave fast memory through the transfer engine (otherwise the vector threads copy them)
 //   32  conversion only: f32 input -> fp16 tile order output (no weights used)
 //   64  with 4, without 16: every output tile is written transposed, which is the layout the attention kernel reads
 //       keys in (fa-look.h, variant 26); the column block must be a multiple of 64
+//  128  f32 output: the store adds the residual = the op's last source (src[2]; fused MLP: src[3])
 // Other params as on the stock path: [6] 1 = squared ReLU on the output, 2 = GELU, 3 = SiLU on the output (2 and 3 with
 // tile-order output only: the vector threads apply it to the output tiles in fast memory while the matrix unit runs
 // the next chunk), [7] column block of the second matrix (fused
@@ -266,6 +267,17 @@ static bool wm_tensor_ok(const struct htp_tensor * t, bool tiles, uint32_t cols)
         return -1;                \
     } while (0)
 
+// Layout bit 128 (f32 output, width a multiple of 32): the output store adds the residual, the op's last source (f32,
+// shape of dst), so the add after a projection needs no pass of its own. Sets g_mm_res; the op clears it when done.
+static int wm_res_on(const struct htp_tensor * res, const struct htp_tensor * dst, bool out_t) {
+    if (out_t || !res || res->type != HTP_TYPE_F32 || !res->data || res->data == dst->data || res->data % 128 || dst->data % 128 || dst->ne[0] % 32 ||
+        res->ne[0] != dst->ne[0] || res->ne[1] != dst->ne[1] || res->nb[1] != dst->nb[1]) {
+        return -1;
+    }
+    g_mm_res = (ptrdiff_t) res->data - (ptrdiff_t) dst->data;
+    return 0;
+}
+
 // ---- one linear layer ----
 static int wm_linear(struct htp_ops_context * octx) {
     extern int g_mm_mc, g_mm_nc, g_mm_ks;
@@ -341,6 +353,9 @@ static int wm_linear(struct htp_ops_context * octx) {
     if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size || (ks > 1 && in_t && cnt < 3)) {  // slabs + look-ahead need 3 column chunks
         WM_FAIL("wm-linear: fast memory overflow: used %zu budget %zu, m %u k %u n %u mc %u nc %u slabs %u", (size_t) (p - (uint8_t *) ctx->vtcm_base),
                 (size_t) ctx->vtcm_size, m, k, n, mc, nc, ks);
+    }
+    if ((lay & 128) && wm_res_on(octx->src[2], dst, out_t)) {
+        WM_FAIL("wm-linear: the residual does not fit the f32 output");
     }
     wm_eye(eye);
     hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
@@ -434,12 +449,13 @@ static int wm_linear(struct htp_ops_context * octx) {
 #undef WM_W
 #undef WM_A
 #undef WM_POST_PREV
+    g_mm_res = 0;
     return 0;
 }
 
-// ---- fused MLP: dst = W2 . relu(W1 . x)^2 ----
+// ---- fused MLP: dst = W2 . act(W1 . x), act by op_params[6]: 0 or 1 squared ReLU, 2 GELU, 3 SiLU ----
 // Per row block, the hidden width is cut in slabs: W1's slab gives the hidden block (fp16 tiles in fast memory), the
-// vector threads square it in place, W2's slab adds its products to the output block in the matrix unit.
+// vector threads apply the activation in place, W2's slab adds its products to the output block in the matrix unit.
 static int wm_mlp(struct htp_ops_context * octx) {
     extern int g_mm_mc, g_mm_nc, g_mm_ks;
     struct htp_context * const      ctx = octx->ctx;
@@ -483,8 +499,12 @@ static int wm_mlp(struct htp_ops_context * octx) {
         WM_FAIL("wm-mlp: fast memory overflow: used %zu budget %zu, mc %u nc %u / %u slabs %u", (size_t) (p - (uint8_t *) ctx->vtcm_base),
                 (size_t) ctx->vtcm_size, mc, nc1, nc2, ks);
     }
+    if ((lay & 128) && wm_res_on(octx->src[3], dst, out_t)) {
+        WM_FAIL("wm-mlp: the residual does not fit the f32 output");
+    }
     wm_eye(eye);
     hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+    const int act      = g_mm_act == 2 || g_mm_act == 3 ? g_mm_act + 1 : 1;  // wm_vec_fn mode
     const int og_saved = g_mm_og;  // here it carried nc2; the stock f32 store reads it as its row grouping
     g_mm_og            = 0;
 
@@ -526,7 +546,7 @@ static int wm_mlp(struct htp_ops_context * octx) {
             }
             hmx_queue_pop(ctx->hmx_queue);
             seq2[g2 % 2] = WM_W2(s, 0, g2 % 2);  // on its way while the vector threads square the hidden block
-            wm_vec_pass(ctx, h16, h16, n_rt, (size_t) hs_tiles * 16, (size_t) hs_tiles * 16, (size_t) hs_tiles * 16, 1, n_threads);
+            wm_vec_pass(ctx, h16, h16, n_rt, (size_t) hs_tiles * 16, (size_t) hs_tiles * 16, (size_t) hs_tiles * 16, act, n_threads);
             // its products into the output block
             for (uint32_t i = 0; i < cd; ++i, ++g2, ++gj) {
                 wm_wait(&d, seq2[g2 % 2]);
@@ -551,6 +571,7 @@ static int wm_mlp(struct htp_ops_context * octx) {
     wm_drain(&d);
     hmx_queue_suspend(ctx->hmx_queue);
     g_mm_og = og_saved;
+    g_mm_res = 0;
 #undef WM_C1
 #undef WM_C2
 #undef WM_W1

@@ -19,6 +19,8 @@ def tab(sel):
     return h, o
 if not cold: print(f"no cold pass of {len(full)}"); sys.exit(1)
 h, o = tab(cold)
+bad = [i for i in range(ns) if h[i] < o[i]]  # an op the NPU refused returns at once and leaves the previous op's time
+if bad: print('REFUSED steps (host time below NPU time):', bad)
 if '-v' in sys.argv:
     v0 = next(iter(cold.values()))
     for i in range(ns): print(f"{v0[i][0]:2d} {v0[i][1]:34s} host {h[i]:7.3f} ms  inside the NPU {o[i]:7.3f} ms")

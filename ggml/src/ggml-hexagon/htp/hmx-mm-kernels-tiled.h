@@ -706,6 +706,12 @@ static inline void hmx_matmul_job_init(hmx_matmul_job_t * job,
 // output : fp16 -> f32p
 
 extern int g_mm_og, g_mm_act;  // experiment 2026-12-14, see main.c
+extern ptrdiff_t g_mm_res;     // residual added in this store (wm-linear.h, layout bit 128), see main.c
+
+// One f32 output vector for the aligned store at o: the widened product, plus the residual vector when one is set.
+static inline HVX_Vector wm_out_sf(HVX_Vector qf, const float * o) {
+    return Q6_Vsf_equals_Vqf32(g_mm_res ? Q6_Vqf32_vadd_Vqf32Vsf(qf, *(const HVX_Vector *) ((const uint8_t *) o + g_mm_res)) : qf);
+}
 
 static void transfer_output_chunk_fp16_to_fp32(float *restrict dst, const __fp16 *restrict vtcm_src, uint32_t start_row, uint32_t n_rows, uint32_t n_cols, uint32_t dst_stride, uint32_t dst_cols) {
     assert(n_cols % HTP_MM_HMX_TILE_N_COLS == 0);
@@ -726,6 +732,9 @@ static void transfer_output_chunk_fp16_to_fp32(float *restrict dst, const __fp16
         const size_t r1 = (r_idx0 % HTP_MM_HMX_TILE_N_ROWS) / 2;  // index of the row pair within the tile
         const __fp16 *row_base = vtcm_src + r0 * tile_row_stride;
         float *output_row_base = dst + r * dst_stride;  // global memory row base for row r (and r+1)
+        if (g_mm_res && r + 2 < n_rows) {  // the residual rows of the next row pair (a chunk's rows are far apart in memory)
+            hex_l2fetch((const uint8_t *) (output_row_base + 2 * dst_stride) + g_mm_res, limit_c * sizeof(float), dst_stride * sizeof(float), 2);
+        }
 
         // experiment 2026-12-14 (op_params[7] = row pairs per pass, 2 / 4 / 8): the loop below reads one vector per tile
         // (tiles are 2 KB apart); here each pass over the column tiles takes several neighbouring vectors of every
@@ -738,8 +747,8 @@ static void transfer_output_chunk_fp16_to_fp32(float *restrict dst, const __fp16
                 for (size_t g = 0; g < grp; g++) {
                     const HVX_Vector v  = sq ? Q6_Vhf_vmax_VhfVhf(t[g], zero) : t[g];
                     HVX_VectorPair   vp = Q6_Wqf32_vmpy_VhfVhf(v, sq ? v : one);
-                    *(HVX_Vector *) (o + (2 * g + 0) * dst_stride) = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
-                    *(HVX_Vector *) (o + (2 * g + 1) * dst_stride) = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+                    *(HVX_Vector *) (o + (2 * g + 0) * dst_stride) = wm_out_sf(Q6_V_lo_W(vp), o + (2 * g + 0) * dst_stride);
+                    *(HVX_Vector *) (o + (2 * g + 1) * dst_stride) = wm_out_sf(Q6_V_hi_W(vp), o + (2 * g + 1) * dst_stride);
                 }
             }
             r += 2 * grp - 2;
@@ -759,9 +768,9 @@ static void transfer_output_chunk_fp16_to_fp32(float *restrict dst, const __fp16
             HVX_Vector *pv_out0 = (HVX_Vector *) (output_row_base + c + 0);
             HVX_Vector *pv_out1 = (HVX_Vector *) (output_row_base + c + dst_stride);
 
-            *pv_out0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
+            *pv_out0 = wm_out_sf(Q6_V_lo_W(vp), (const float *) pv_out0);
             if (r + 1 < n_rows) {
-                *pv_out1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+                *pv_out1 = wm_out_sf(Q6_V_hi_W(vp), (const float *) pv_out1);
             }
         }
 
