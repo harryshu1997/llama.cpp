@@ -15,7 +15,9 @@
 //   16  with 4: the output tiles leave fast memory through the transfer engine (otherwise the vector threads copy them)
 //   32  conversion only: f32 input -> fp16 tile order output (no weights used)
 //   64  with 4, without 16: every output tile is written transposed, which is the layout the attention kernel reads
-//       keys in (fa-look.h, variant 26); the column block must be a multiple of 64
+//       keys in (fa-look.h, variant 26); the column block must be a multiple of 64. With op_params[2] > op_params[1]
+//       only the columns [op_params[1], op_params[2]) are transposed (whole column blocks; the k part of a merged
+//       q, k, v projection) and bit 16 may be set: the other column blocks leave through the transfer engine
 //  128  f32 output: the store adds the residual = the op's last source (src[2]; fused MLP: src[3])
 //  256  f32 input: RMS norm of every row inside the input conversion (epsilon = op_params[0], float bits), so the norm
 //       before a projection needs no pass of its own; not with depth slabs (the conversion must see the whole row)
@@ -223,7 +225,8 @@ typedef struct {
     struct htp_context * ctx;
     wm_dma_t *           d;
     const struct htp_tensor * dst;
-    bool     out_t, out_dma, tr;
+    bool     out_t, out_dma;
+    uint32_t tr0, tr1;   // columns [tr0, tr1) are written with every pair of tiles transposed (layout bit 64)
     int      act;        // wm_vec_fn mode applied to every output tile: 0 none, 1 squared ReLU, 3 GELU, 4 SiLU
     uint32_t n_tiles;    // column tiles of the whole output
     int      n_threads;
@@ -239,8 +242,9 @@ static void wm_store(const wm_out_t * o, __fp16 * tiles, uint32_t mr, uint32_t n
         return;
     }
     uint8_t * dst = (uint8_t *) o->dst->data + ((size_t) (mr / 32) * o->n_tiles + c0 / 32) * WM_TILE;
-    if (!o->out_dma) {
-        wm_vec_pass(o->ctx, tiles, dst, n_rt, (size_t) n_ct * 16, (size_t) n_ct * 16, (size_t) o->n_tiles * 16, o->tr ? 2 : o->act, o->n_threads);
+    const bool tr = c0 >= o->tr0 && c0 < o->tr1;
+    if (!o->out_dma || tr) {
+        wm_vec_pass(o->ctx, tiles, dst, n_rt, (size_t) n_ct * 16, (size_t) n_ct * 16, (size_t) o->n_tiles * 16, tr ? 2 : o->act, o->n_threads);
         g_tb[1] += (uint64_t) n_rt * n_ct * WM_TILE;
         return;
     }
@@ -302,8 +306,10 @@ static int wm_linear(struct htp_ops_context * octx) {
     }
     const uint32_t k = convert ? x->ne[0] : w->ne[0], n = convert ? x->ne[0] : w->ne[1];
     const bool tr = lay & 64;
+    const bool tr_part = tr && octx->op_params[2] > octx->op_params[1];  // only a column range is transposed
+    const uint32_t tr0 = tr_part ? (uint32_t) octx->op_params[1] : 0, tr1 = tr_part ? (uint32_t) octx->op_params[2] : (tr ? n : 0);
     if (!wm_tensor_ok(x, in_t, k) || !wm_tensor_ok(dst, out_t, n) || k % 32 || n % 32 || (convert && in_t) ||
-        (tr && (!out_t || out_dma || convert || g_mm_act != 0 || g_mm_nc % 64)) || (g_mm_act >= 2 && (!out_t || convert)) || g_mm_act > 3) {
+        (tr && (!out_t || (out_dma && !tr_part) || convert || g_mm_act != 0 || g_mm_nc % 64 || tr0 % g_mm_nc || tr1 % g_mm_nc || tr1 > n)) || (g_mm_act >= 2 && (!out_t || convert)) || g_mm_act > 3) {
         WM_FAIL("wm-linear: tensor shapes or types do not fit layout %d", lay);
     }
     const uint32_t m  = in_t && !out_t ? dst->ne[1] : x->ne[1];  // rows to compute (tile-order tensors are padded to 32)
@@ -376,7 +382,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
 
     wm_dma_t       d   = { ctx->dma[0], 0, 0 };
-    const wm_out_t o   = { ctx, &d, dst, out_t, out_dma, tr, g_mm_act >= 2 ? g_mm_act + 1 : g_mm_act, n_tiles, n_threads };
+    const wm_out_t o   = { ctx, &d, dst, out_t, out_dma, tr0, tr1, g_mm_act >= 2 ? g_mm_act + 1 : g_mm_act, n_tiles, n_threads };
     const uint32_t n_t = hmx_ceil_div(m, mc) * ks;  // streams: (row block, slab)
     const uint8_t * const wd = (const uint8_t *) w->data, * const xd = (const uint8_t *) x->data;
     const size_t   x_stride = x->nb[1] / sizeof(float);
@@ -530,7 +536,7 @@ static int wm_mlp(struct htp_ops_context * octx) {
     g_mm_og            = 0;
 
     wm_dma_t       d = { ctx->dma[0], 0, 0 };
-    const wm_out_t o = { ctx, &d, dst, out_t, out_dma, false, 0, n2_tiles, n_threads };
+    const wm_out_t o = { ctx, &d, dst, out_t, out_dma, 0, 0, 0, n2_tiles, n_threads };
     const uint8_t * const w1d = (const uint8_t *) w1->data, * const w2d = (const uint8_t *) w2->data;
     wm_job_t job[2];
     uint32_t seq1[2] = { 0, 0 }, seq2[2] = { 0, 0 };

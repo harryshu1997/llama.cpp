@@ -24,10 +24,11 @@ Run on the phone: `LD_LIBRARY_PATH=<dir> ADSP_LIBRARY_PATH=<dir with the NPU lib
 | 3: block sizes of the down kernel (rows 672, columns 512) / Waypoint: up + SiLU + down as one kernel | 23.01 ms (-15.7 %) | 2.554 ms (-14.1 %) | fused kernel against the chain of the two kernels: Matrix-Game difference 0, Waypoint 2.3e-7 of the signal (rounding: other slab count) |
 | 4: residual add inside the f32 output store | 22.67 ms (-16.9 %) | 2.468 ms (-17.0 %) | error 6.5e-16 of the signal against separate add |
 | 5: RMS norm inside the next kernel's input conversion | 21.77 ms (-20.2 %) | 2.396 ms (-19.4 %) | error 2e-10 (linear) / 1.3e-9 (fused MLP) of the signal against norm + kernel |
+| 6 (Matrix-Game): attention on tile-order tensors (variant 26), q,k,v writes k transposed, o reads tiles | 19.58 ms (-28.2 %) | not used (0.96 against 0.74 ms per call) | attention 9.9e-7 / 3.7e-7 of the signal against variant 20 (fp16 output); q,k,v and o: difference 0 |
 
 Rows 3 and 4 come from a second series (step 2 measured again there: 24.13 / 2.718 ms), row 5 from a third (step 4
 there: 22.54 / 2.473 ms). Host side per layer: Matrix-Game 29.57 -> 22.85 ms (17 -> 8 calls), Waypoint 4.55 -> 2.93 ms
-(12 -> 4 calls). Step 5: a norm costs 0.11 - 0.14 ms inside the conversion against 0.46 ms as a pass of its own.
+(12 -> 4 calls); step 6: Matrix-Game 20.66 ms. Step 5: a norm costs 0.11 - 0.14 ms inside the conversion against 0.46 ms as a pass of its own.
 Matrix-Game keeps up and down as two kernels: its 2,640 rows do not fit fast memory, the fused kernel has to stream
 both weight matrices once per row block (8.9 ms against 8.0 ms).
 

@@ -548,7 +548,9 @@ int main(int argc, char ** argv) {
                 size_t pad_nz = 0;  // rows past the last real one must be zeros for a tile-order reader
                 for (int64_t r = 0; r < out->ne[1]; r++) {
                     for (int64_t c = 0; c < n; c++) {
-                        const ggml_fp16_t v = t[lay & 64 ? tile_at_w(r, c, n) : tile_at(r, c, n)];
+                        // layout bit 64: transposed tiles, in all columns or only in [op_params[1], op_params[2])
+                        const bool        trc = (lay & 64) && (out->op_params[2] <= out->op_params[1] || (c >= out->op_params[1] && c < out->op_params[2]));
+                        const ggml_fp16_t v = t[trc ? tile_at_w(r, c, n) : tile_at(r, c, n)];
                         if (r < ref_m) {
                             y[r * n + c] = ggml_fp16_to_fp32(v);
                         } else {

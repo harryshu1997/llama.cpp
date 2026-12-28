@@ -5,11 +5,12 @@ EPS = 925353388  # float bits of 1e-6: epsilon of the RMS norm fused into the in
 def src(t, ne0, ne1):  # one source: type (0 f32, 1 fp16), 2-D shape, strides
     b = 2 if t else 4
     return f"{t} {ne0} {ne1} 1 1 {b} {b * ne0} {b * ne0 * ne1} {b * ne0 * ne1}"
-def lin(k, n, rows, lay, mc, nc, name, act=0, ks=0):
+def lin(k, n, rows, lay, mc, nc, name, act=0, ks=0, tr=(0, 0)):
     """dst = W x (+ residual with lay & 128). lay bits as in wm-linear.h; lay 0 = stock kernel."""
     pad = (rows + 31) // 32 * 32
     par = [0] * 16; par[6] = act; par[8] = lay; par[9] = ks; par[10] = mc if lay else 0; par[11] = nc if lay else 0
     par[0] = EPS if lay & 256 else 0
+    par[1], par[2] = tr  # with lay & 64: only these output columns are written transposed (the k part of q, k, v)
     out = f"29 1 {n} {pad} 1 1" if lay & 4 else f"29 0 {n} {rows} 1 1"
     s = [src(1, k, n), src(1, k, pad) if lay & 2 else src(0, k, rows)] + ([src(0, n, rows)] if lay & 128 else [])
     return f"{out} 16 {' '.join(map(str, par))} {len(s)} {' '.join(s)} {name}"
@@ -19,6 +20,14 @@ def mlp(k1, H, n2, rows, act, mc, nc1, nc2, ks, name, lay=9):
     par[0] = EPS if lay & 256 else 0
     s = [src(1, k1, H), src(0, k1, rows), src(1, H, n2)] + ([src(0, n2, rows)] if lay & 128 else [])
     return f"29 0 {n2} {rows} 1 1 16 {' '.join(map(str, par))} {len(s)} {' '.join(s)} {name}"
+def attn26(heads, dk, rows, keys, name, br=0, bc=0):
+    """Attention on tile-order tensors (fa-look.h, variant 26): q, k (tiles transposed), v and the output are F16 [heads * dk, rows padded to 32]."""
+    import struct
+    pad = lambda x: (x + 31) // 32 * 32
+    par = [0] * 16; par[0] = struct.unpack('<i', struct.pack('<f', dk ** -0.5))[0]; par[3] = 10; par[4] = par[5] = heads; par[6] = rows; par[7] = keys; par[8] = 26
+    par[12] = br; par[13] = bc
+    w = heads * dk
+    return f"74 1 {w} {pad(rows)} 1 1 16 {' '.join(map(str, par))} 3 {src(1, w, pad(rows))} {src(1, w, pad(keys))} {src(1, w, pad(keys))} {name}"
 def mlp_bytes(k1, H, n2, mc, nc1, nc2, ks):  # fast memory the fused MLP asks for (wm_mlp)
     Hs = H // ks
     return 2 * nc1 * k1 * 2 + 2 * nc2 * Hs * 2 + mc * k1 * 2 + mc * Hs * 2 + -(-n2 // nc2) * mc * nc2 * 2 + 16 * k1 * 4 + 16384
@@ -30,4 +39,5 @@ if __name__ == '__main__':
     assert lin(1536, 1536, 2640, 0, 0, 0, 'q_m2640') == L['q_m2640']
     assert lin(8960, 1536, 2640, 3, 864, 64, 'down_m2640_ks8_mc864_nc64_lay3', ks=8) == L['down_m2640_ks8_mc864_nc64_lay3'], L['down_m2640_ks8_mc864_nc64_lay3']
     assert mlp(2048, 9216, 2048, 12090, 0, 512, 64, 64, 4, 'x').startswith('29 0 2048 12090 1 1 16 0 0 0 0 0 0 0 64 9 4 512 64 0 0 0 0 3 1 2048 9216 1 1 2 4096 37748736 37748736 0 2048 12090')
+    assert attn26(16, 128, 12090, 12209, 'x').startswith('74 1 2048 12096 1 1 16 1035273459 0 0 10 16 16 12090 12209 26 0 0 0 0 0 0 0 3 1 2048 12096 1 1 2 4096 49545216 49545216 1 2048 12224')
     print('gen_steps self-check OK')
