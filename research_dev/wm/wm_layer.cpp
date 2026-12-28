@@ -8,6 +8,7 @@
 // A step name with "_linkK" (and "_lsS", default source 1, attention 0) takes the output tensor of op step K as its source
 // S: the hand-off then goes through the same memory on the phone, with no host in between.
 // WM_ALLOC_REV=1 (with WM_LAYERS): the layers' buffers are allocated last layer first.
+// WM_ALLOC_GAP_MS=N: wait N ms after every input buffer allocation.
 // WM_ONE=1: all steps as one graph, one submission to the NPU per pass (one STEP line per pass).
 // Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=8: a whole layer as one op against its four ops. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
@@ -205,6 +206,9 @@ int main(int argc, char ** argv) {
     for (size_t gi = 0; gi < gbytes.size(); gi++) {
         const size_t g = rev ? gbytes.size() - 1 - gi : gi;
         b_ins[g] = gbytes[g] ? ggml_backend_alloc_buffer(be, gbytes[g]) : nullptr;
+        if (getenv("WM_ALLOC_GAP_MS")) {  // time for the kernel to refill its pool of large pages before the next buffer
+            usleep(1000 * atoi(getenv("WM_ALLOC_GAP_MS")));
+        }
         if ((gbytes[g] && !b_ins[g]) || !b_out) {
             fprintf(stderr, "buffer allocation failed (input buffer %zu of %zu bytes; all inputs %zu, outputs %zu bytes)\n", g, gbytes[g], in_bytes, out_bytes);
             return 5;

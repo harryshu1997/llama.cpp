@@ -164,3 +164,11 @@ Two of nine two-pass runs measured 2.58 ms: see the next section.
 fast). The phone had 642 MB free, all of it in blocks of 32 KB or less (`/proc/buddyinfo`: nothing at order 4 or
 above; up 4 days 21 h), so most of the 2.2 GB is made of 4 KB pages. Not fixed: needs free large blocks (memory
 compaction or a fresh boot, both the phone owner's call).
+
+One memory compaction as root (`/proc/sys/vm/compact_memory`, approved by the user, 2026-12-28) changed nothing:
+free blocks stayed at 32 KB or less and the 24 layers at 65 - 67 ms (one op per layer: 64.7 - 67.1 ms, layers 0, 1,
+6, 7 at 2.19 - 2.22 ms, the rest 2.35 - 4.1 ms). Why: the buffers come from the page pools of the shared-memory heap
+"system" (6.9 GB idle, 3.3 GB while a run holds its 2.3 GB) and return to them, so the same pages come back every
+run; the kernel's free memory (0.44 GB) lies in unmovable page blocks (4,101 of 7,761), which a compaction cannot
+touch. Waiting between the allocations (`WM_ALLOC_GAP_MS=300`, `1500`) changes nothing either. Open: emptying the
+pools (kernel shrinkers) or a reboot.
