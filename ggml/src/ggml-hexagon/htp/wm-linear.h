@@ -21,6 +21,7 @@
 //  128  f32 output: the store adds the residual = the op's last source (src[2]; fused MLP: src[3])
 //  256  f32 input: RMS norm of every row inside the input conversion (epsilon = op_params[0], float bits), so the norm
 //       before a projection needs no pass of its own; not with depth slabs (the conversion must see the whole row)
+//  512  a whole transformer layer as one op (wm_layer below): its params and sources are described there
 // Other params as on the stock path: [6] 1 = squared ReLU on the output, 2 = GELU, 3 = SiLU on the output (2 and 3 with
 // tile-order output only: the vector threads apply it to the output tiles in fast memory while the matrix unit runs
 // the next chunk), [7] column block of the second matrix (fused
@@ -28,6 +29,8 @@
 // shortcut: F16 weights, 2-D, the caller gives the block sizes; anything else is refused, use the stock kernel.
 #ifndef WM_LINEAR_H
 #define WM_LINEAR_H
+
+extern int g_hmx_hold;  // main.c
 
 #define WM_TILE HTP_MM_HMX_TILE_SIZE
 #define WM_ELMS HTP_MM_HMX_TILE_N_ELMS
@@ -324,6 +327,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     }
     const int      n_threads = (int) octx->n_threads, act_threads = hex_smin(n_threads, 4);
     const uint32_t ksz = k / ks, ks_tiles = ksz / 32, k_tiles = k / 32, n_tiles = n / 32;
+    const uint32_t x_rt  = in_t ? x->nb[1] / (32 * sizeof(__fp16)) : k_tiles;  // tiles from one row tile of x to the next (a view may be wider)
     const uint32_t cnt   = hmx_ceil_div(n, nc);
     const uint32_t n_act = in_t && ks > 1 ? 2 : 1;                         // tile-order input in slabs: the next slab is fetched ahead
     const bool     ahead = n_act == 2;
@@ -391,7 +395,7 @@ static int wm_linear(struct htp_ops_context * octx) {
 #define WM_ROWS(t) hex_smin(m - WM_MR(t), mc)
 #define WM_COLS(i) hex_smin(n - (i) * nc, nc)
 #define WM_W(t, i, buf) wm_fetch(&d, w_til[buf], wd, k_tiles, (i) * nc / 32, WM_COLS(i) / 32, ((t) % ks) * ks_tiles, ks_tiles)
-#define WM_A(t)         wm_fetch(&d, a16[(t) % n_act], xd, k_tiles, WM_MR(t) / 32, hmx_ceil_div(WM_ROWS(t), 32), ((t) % ks) * ks_tiles, ks_tiles)
+#define WM_A(t)         wm_fetch(&d, a16[(t) % n_act], xd, x_rt, WM_MR(t) / 32, hmx_ceil_div(WM_ROWS(t), 32), ((t) % ks) * ks_tiles, ks_tiles)
 
     wm_job_t job[2];
     uint32_t w_seq[2] = { 0, 0 }, a_seq[2] = { 0, 0 };
@@ -465,7 +469,9 @@ static int wm_linear(struct htp_ops_context * octx) {
         WM_POST_PREV();
     }
     wm_drain(&d);
-    hmx_queue_suspend(ctx->hmx_queue);
+    if (!g_hmx_hold) {
+        hmx_queue_suspend(ctx->hmx_queue);
+    }
 #undef WM_MR
 #undef WM_ROWS
 #undef WM_COLS
@@ -598,7 +604,9 @@ static int wm_mlp(struct htp_ops_context * octx) {
         }
     }
     wm_drain(&d);
-    hmx_queue_suspend(ctx->hmx_queue);
+    if (!g_hmx_hold) {
+        hmx_queue_suspend(ctx->hmx_queue);
+    }
     g_mm_og = og_saved;
     g_mm_res = 0;
 #undef WM_C1
@@ -608,8 +616,128 @@ static int wm_mlp(struct htp_ops_context * octx) {
     return 0;
 }
 
+// ---- a whole transformer layer as ONE op (layout bit 512) ----
+//   (q, k, v) = qkv(norm(x));  x' = x + o(attention(q, K, V));  dst = x' + down(act(up(norm(x'))))
+// src[0]  the layer's weights, one F16 blob in tile order in the order they are read:
+//         q,k,v [d, d + 2 kw] | o [d, d] | up [d, H] | down [H, d]
+// src[1]  x, f32 [d, m];  src[2], src[3]  key and value history, F16 tile order [kw, keys] (key tiles transposed): this
+//         call's k and v become their last m keys;  src[4]  f32 [d, m] scratch (x');  dst f32 [d, m]
+// q, k, v and the attention output never leave fast memory: they live in one region at its end (the output replaces q
+// tile by tile), which the stages before the MLP do not use. Every stage is the kernel of the same name above with the
+// row block = all rows, so the result is the one of the four ops run one after the other.
+// op params: [0] norm epsilon and [1] attention scale (float bits), [2] keys hidden per pass (two passes together) or 0,
+// [3] heads | kv heads << 16, [5] keys, [6] activation, [7] down column block, [9] hidden slabs, [10] q,k,v column block,
+// [11] up column block, [12] o column block.
+// shortcut: one row block (m <= what fits next to the carried tiles), widths as Waypoint has them; a layer with a
+// cross-attention or more rows needs the stages cut by row block.
+#ifdef HMX_FA_USE_EXP2_HF
+int hmx_fa_look_ext(struct htp_ops_context * octx);  // fa-look.h
+
+static int wm_layer(struct htp_ops_context * octx) {
+    extern int g_mm_mc, g_mm_nc, g_mm_ks;
+    struct htp_context * const      ctx = octx->ctx;
+    const struct htp_tensor * const wb = octx->src[0], * const x = octx->src[1], * const kh = octx->src[2], * const vh = octx->src[3];
+    const struct htp_tensor * const xs = octx->src[4], * const dst = octx->dst;
+    int32_t P[HTP_OP_MAX_PARAMS];
+    memcpy(P, octx->op_params, sizeof(P));
+    if (!wb || !x || !kh || !vh || !xs || wb->type != HTP_TYPE_F16 || kh->type != HTP_TYPE_F16 || vh->type != HTP_TYPE_F16 ||
+        !wm_tensor_ok(x, false, x->ne[0]) || !wm_tensor_ok(xs, false, x->ne[0]) || !wm_tensor_ok(dst, false, x->ne[0]) ||
+        xs->ne[1] != x->ne[1] || dst->ne[1] != x->ne[1] || xs->data == x->data || xs->data == dst->data) {
+        WM_FAIL("wm-layer: sources do not fit");
+    }
+    const uint32_t d = x->ne[0], m = x->ne[1], kw = kh->ne[0], nq = d + 2 * kw, keys = (uint32_t) P[5];
+    const uint32_t H = wb->ne[1] > nq + d ? (wb->ne[1] - nq - d) / 2 : 0;
+    if (wb->ne[0] != d || !H || wb->ne[1] != nq + d + 2 * H || d % 32 || kw % 32 || H % 32 || m % 32 || !m || keys % 32 || keys < m || vh->ne[0] != kw ||
+        kh->ne[1] < keys || vh->ne[1] < keys || kh->data % 128 || vh->data % 128 || wb->data % 128) {
+        WM_FAIL("wm-layer: shapes do not fit: d %u kw %u H %u m %u keys %u", d, kw, H, m, keys);
+    }
+    if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+        return 0;
+    }
+    const uint32_t nt = nq / 32, kt = kw / 32;
+    const size_t   carry_bytes = (size_t) (m / 32) * nt * WM_TILE, vtcm_all = ctx->vtcm_size;
+    if (carry_bytes * 2 > vtcm_all) {
+        WM_FAIL("wm-layer: %u rows do not fit in fast memory in one block", m);
+    }
+    uint8_t * const carry = (uint8_t *) ctx->vtcm_base + vtcm_all - carry_bytes;
+
+    struct htp_tensor w_qkv = *wb, w_o = *wb, w_up = *wb, w_dn = *wb, c_all = *kh, c_q;
+    w_qkv.ne[1] = nq;
+    w_o.data    = wb->data + (uint32_t) ((size_t) d * nq * sizeof(__fp16)), w_o.ne[1] = d;
+    w_up.data   = w_o.data + (uint32_t) ((size_t) d * d * sizeof(__fp16)), w_up.ne[1] = H;
+    w_dn.data   = w_up.data + (uint32_t) ((size_t) d * H * sizeof(__fp16)), w_dn.ne[0] = H, w_dn.ne[1] = d;
+    c_all.data  = (uint32_t) carry, c_all.ne[0] = nq, c_all.ne[1] = m, c_all.nb[1] = nq * sizeof(__fp16), c_all.size = (uint32_t) carry_bytes;
+    c_q         = c_all, c_q.ne[0] = d;  // q, then the attention output: the first d / 32 tiles of every row tile
+
+    struct htp_ops_context s = *octx;
+#define WM_STAGE(w_, x_, r_, dst_, lay_)                                 \
+    do {                                                                 \
+        memset(s.op_params, 0, sizeof(s.op_params));                     \
+        memset(s.src, 0, sizeof(s.src));                                 \
+        s.src[0] = (w_), s.src[1] = (x_), s.src[2] = (r_), s.dst = (dst_); \
+        s.op_params[8] = (lay_);                                         \
+        g_mm_act = 0, g_mm_og = 0, g_mm_ks = 0, g_mm_mc = (int) m;       \
+    } while (0)
+
+    ctx->vtcm_size = vtcm_all - carry_bytes;  // the stages up to the output projection keep clear of the carried tiles
+    g_hmx_hold     = 1;                       // and the matrix unit is not handed back between the stages
+    // q, k, v into fast memory, k transposed
+    WM_STAGE(&w_qkv, x, NULL, &c_all, 1 | 4 | 16 | 64 | 256);
+    s.op_params[0] = P[0], s.op_params[1] = (int32_t) d, s.op_params[2] = (int32_t) (d + kw);
+    g_mm_nc = P[10];
+    int rc = wm_linear(&s);
+    if (rc == 0) {
+        // this call's k and v: the last m keys of the history, where the attention reads them with the older ones
+        wm_dma_t      dd = { ctx->dma[0], 0, 0 };
+        const size_t  r0 = (keys - m) / 32;
+        wm_push(&dd, (uint8_t *) kh->data + r0 * kt * WM_TILE, carry + (size_t) (d / 32) * WM_TILE, (size_t) kt * WM_TILE, (size_t) nt * WM_TILE,
+                (size_t) kt * WM_TILE, m / 32);
+        wm_push(&dd, (uint8_t *) vh->data + r0 * kt * WM_TILE, carry + (size_t) ((d + kw) / 32) * WM_TILE, (size_t) kt * WM_TILE, (size_t) nt * WM_TILE,
+                (size_t) kt * WM_TILE, m / 32);
+        wm_drain(&dd);
+        // attention: q from the carried tiles, the output back into the same tiles
+        WM_STAGE(&c_q, kh, vh, &c_q, 26);
+        s.op_params[0] = P[1], s.op_params[3] = 10, s.op_params[4] = P[3] & 0xffff, s.op_params[5] = (P[3] >> 16) & 0xffff;
+        s.op_params[6] = (int32_t) m, s.op_params[7] = (int32_t) keys, s.op_params[15] = P[2];
+        rc = hmx_fa_look_ext(&s) == HTP_STATUS_OK ? 0 : -1;
+    }
+    if (rc == 0) {
+        // x' = x + o(attention output), f32 rows to the scratch
+        WM_STAGE(&w_o, &c_q, x, xs, 1 | 2 | 128);
+        g_mm_nc = P[12];
+        rc = wm_linear(&s);
+    }
+    ctx->vtcm_size = vtcm_all;
+    g_hmx_hold     = 0;  // the MLP hands it back when done
+    if (rc == 0) {
+        // x' was stored through the cache and the MLP's input conversion reads memory: its lines are written out. They
+        // stay valid, so the residual add reads them from the cache (a whole-cache flush would cost more and empty it).
+        for (uintptr_t i = (uintptr_t) xs->data, e = i + xs->size; i < e; i += HEX_L2_LINE_SIZE) {
+            Q6_dccleana_A((void *) i);
+        }
+        WM_STAGE(&w_up, xs, &w_dn, dst, 1 | 8 | 128 | 256);
+        s.src[3] = xs;
+        s.op_params[0] = P[0];
+        g_mm_act = P[6], g_mm_og = P[7], g_mm_ks = P[9], g_mm_nc = P[11];
+        rc = wm_mlp(&s);
+    }
+#undef WM_STAGE
+    if (rc) {
+        hmx_queue_suspend(ctx->hmx_queue);
+        WM_FAIL("wm-layer: a stage failed (d %u m %u keys %u)", d, m, keys);
+    }
+    return 0;
+}
+#else
+static int wm_layer(struct htp_ops_context * octx) {
+    (void) octx;
+    return -1;  // needs the tile-order attention kernel (GGML_HEXAGON_FA_EXP2_HF)
+}
+#endif
+
 static int wm_op(struct htp_ops_context * octx) {
-    const int ret = (octx->op_params[8] & 8) ? wm_mlp(octx) : wm_linear(octx);
+    const int lay = octx->op_params[8];
+    const int ret = (lay & 512) ? wm_layer(octx) : (lay & 8) ? wm_mlp(octx) : wm_linear(octx);
     return ret == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
 }
 

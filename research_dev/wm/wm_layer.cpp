@@ -9,7 +9,7 @@
 // S: the hand-off then goes through the same memory on the phone, with no host in between.
 // WM_ALLOC_REV=1 (with WM_LAYERS): the layers' buffers are allocated last layer first.
 // WM_ONE=1: all steps as one graph, one submission to the NPU per pass (one STEP line per pass).
-// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=2: tile-order layouts (op param 8),
+// Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=8: a whole layer as one op against its four ops. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
 // WM_WFILL=V: every f16 input (the weights of a linear step with f32 input) holds the one value V, not random numbers.
 // WM_WZERO=P: a share P of the f16 inputs, at random places, is 0 (the others keep their random values). WM_XFILL=V: every f32 input = V.
@@ -602,6 +602,82 @@ int main(int argc, char ** argv) {
         }
         ggml_backend_free(be);
         return bad ? 7 : 0;
+    }
+    if (check == 8) {  // steps 0..3 = q,k,v | attention | o + residual | MLP, step 4 = the same layer as ONE op (layout bit 512).
+        // The chain's intermediates are carried by hand: q, k, v are cut out of step 0's output, k and v become the last
+        // keys of the history. Inputs are written right before every step: steps share tensors of equal shape.
+        if (steps.size() != 5) {
+            printf("CHECK layer: the file needs 5 steps: FAIL\n");
+            return 8;
+        }
+        ggml_tensor * A = outs[0], * B = outs[1], * C = outs[2], * D = outs[3], * E = outs[4];
+        ggml_tensor * blob = E->src[0], * X = E->src[1], * K = E->src[2], * V = E->src[3];
+        auto get = [](ggml_tensor * t) {
+            std::vector<uint8_t> v(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, v.data(), 0, v.size());
+            return v;
+        };
+        auto put = [](ggml_tensor * t, const std::vector<uint8_t> & v, size_t off) { ggml_backend_tensor_set(t, v.data() + off, 0, ggml_nbytes(t)); };
+        auto run = [&](int i) {
+            ggml_backend_graph_compute(be, steps[i].gf);
+            ggml_backend_synchronize(be);
+        };
+        const std::vector<uint8_t> w = get(blob), x0 = get(X), k0 = get(K), v0 = get(V);
+        const size_t tile = 2048, nt = A->ne[0] / 32, qt = X->ne[0] / 32, kt = K->ne[0] / 32, rt = X->ne[1] / 32;
+        const size_t keys = (size_t) E->op_params[5], r0 = (keys - X->ne[1]) / 32;
+        ggml_tensor * wt[4] = { A->src[0], C->src[0], D->src[0], D->src[2] };
+        size_t        off   = 0;
+        for (ggml_tensor * t : wt) {
+            off += ggml_nbytes(t);
+        }
+        if (off != w.size() || nt != qt + 2 * kt || ggml_nbytes(B->src[0]) != rt * qt * tile || ggml_nbytes(B->src[1]) != k0.size() ||
+            ggml_nbytes(B->src[2]) != v0.size() || ggml_nbytes(C->src[1]) != ggml_nbytes(B) || ggml_nbytes(D) != ggml_nbytes(E) || (r0 + rt) * kt * tile > k0.size()) {
+            printf("CHECK layer: the five steps do not fit each other: FAIL\n");
+            return 8;
+        }
+        off = 0;
+        for (ggml_tensor * t : wt) {  // the chain's weights = the parts of the blob
+            put(t, w, off);
+            off += ggml_nbytes(t);
+        }
+        put(A->src[1], x0, 0);
+        run(0);
+        const std::vector<uint8_t> a = get(A);
+        std::vector<uint8_t>       q(rt * qt * tile), kk = k0, vv = v0;
+        for (size_t r = 0; r < rt; r++) {
+            memcpy(q.data() + r * qt * tile, a.data() + r * nt * tile, qt * tile);
+            memcpy(kk.data() + (r0 + r) * kt * tile, a.data() + (r * nt + qt) * tile, kt * tile);
+            memcpy(vv.data() + (r0 + r) * kt * tile, a.data() + (r * nt + qt + kt) * tile, kt * tile);
+        }
+        put(B->src[0], q, 0), put(B->src[1], kk, 0), put(B->src[2], vv, 0);
+        run(1);
+        put(C->src[1], get(B), 0), put(C->src[2], x0, 0);
+        run(2);
+        const std::vector<uint8_t> c = get(C);
+        put(D->src[1], c, 0), put(D->src[3], c, 0);
+        run(3);
+        const std::vector<uint8_t> ref = get(D);
+        put(X, x0, 0), put(K, k0, 0), put(V, v0, 0);
+        put(E->src[4], std::vector<uint8_t>(ref.size(), 0), 0);  // the scratch may be a tensor the chain used: no leftovers
+        put(E, std::vector<uint8_t>(ref.size(), 0), 0);  // zeros: an op the NPU refuses writes nothing
+        run(4);
+        const std::vector<uint8_t> e = get(E), ke = get(K), ve = get(V);
+        const float * pe = (const float *) e.data(), * pr = (const float *) ref.data();
+        double        err = 0, sig = 0;
+        size_t        nbit = 0, nk = 0, nv = 0;
+        for (size_t j = 0; j < e.size() / 4; j++) {
+            err += ((double) pe[j] - pr[j]) * ((double) pe[j] - pr[j]), sig += (double) pr[j] * pr[j];
+            nbit += memcmp(pe + j, pr + j, 4) != 0;
+        }
+        for (size_t j = 0; j < ke.size(); j += 2) {
+            nk += memcmp(ke.data() + j, kk.data() + j, 2) != 0, nv += memcmp(ve.data() + j, vv.data() + j, 2) != 0;
+        }
+        const bool ok = sig > 0 && err == err && err / sig < 1e-5 && nk == 0 && nv == 0;
+        printf("CHECK %s against the four ops one after the other: %zu of %zu output values differ in their bits (error %.3g of the signal, rms %.3g); "
+               "history after the call: %zu key and %zu value words differ: %s\n",
+               steps[4].name.c_str(), nbit, e.size() / 4, err / sig, sqrt(sig / (e.size() / 4)), nk, nv, ok ? "OK" : "FAIL");
+        ggml_backend_free(be);
+        return ok ? 0 : 8;
     }
     if (check == 7) {  // step 0: tile-order attention for one pass; step 1: the same for two passes in one call (2x the query
         // rows, h more keys, op param 15 = h). Pass 1 = first half of the rows on the keys without the last h, pass 2 = second

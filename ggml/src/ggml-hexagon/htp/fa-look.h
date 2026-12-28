@@ -362,7 +362,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     }
     const size_t   g_br  = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
     const uint32_t n_blk = (nek1 + Bc - 1) / Bc;
-    const uint32_t mask_h = tio ? (uint32_t) octx->op_params[15] : 0;
+    const uint32_t mask_h = tio && octx->op_params[15] > 1 ? (uint32_t) octx->op_params[15] : 0;  // 1 = byte counts in the profile (main.c)
     // every row needs a visible key in the first key block: a block of hidden keys only would give P = 1 there
     if (n_blk < 2 || (tio && Br % 32) || (mask_h && (mask_h % 32 || neq1 % 64 || mask_h >= Bc))) {
         return -1;
@@ -481,7 +481,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                 }
                 if (tio) {
                     // the head's DK / 32 tiles of every row tile, back to back as the QK job reads them
-                    const size_t q_ct = q->ne[0] / 32;
+                    const size_t q_ct = q->nb[1] / (32 * sizeof(__fp16));  // tiles from one row tile to the next (a view may be wider than q)
                     for (uint32_t h = 0; h < G; ++h) {
                         dma_queue_push(dma,
                                        dma_make_ptr(factx.vtcm_q_tiles + h * q_rt * DK * HMX_FP16_TILE_N_ROWS,
@@ -821,7 +821,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                 hmx_queue_push(hq, hmx_queue_make_desc(fa_look_on_worker, &on_job));
                 hmx_queue_pop(hq);
                 if (tio) {
-                    const size_t o_ct = dst->ne[0] / 32;
+                    const size_t o_ct = dst->nb[1] / (32 * sizeof(__fp16));
                     for (uint32_t h = 0; h < G; ++h) {
                         dma_queue_push(dma,
                                        dma_make_ptr((uint8_t *) dst->data +
@@ -844,10 +844,19 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
         }
     }
 
-    hmx_queue_suspend(hq);
+    extern int g_hmx_hold;
+    if (!g_hmx_hold) {
+        hmx_queue_suspend(hq);
+    }
     g_fa_ph[1] = g_look_mx_busy;  // slot 1 in this path: cycles the matrix unit was busy (fetch waits are inside slots 2 and 3)
     g_fa_ph[7] = ((uint64_t) (((uint32_t) factx.variant << 28) | (factx.n_threads << 24) | ((uint32_t) Br << 12) | (uint32_t) (Bc / 32))) << 4;
     return HTP_STATUS_OK;
+}
+
+// for the whole-layer op (wm-linear.h, layout bit 512), which is compiled in matmul-ops.c
+int hmx_fa_look_ext(struct htp_ops_context * octx);
+int hmx_fa_look_ext(struct htp_ops_context * octx) {
+    return hmx_fa_look(octx);
 }
 
 #endif  // HMX_FA_USE_EXP2_HF

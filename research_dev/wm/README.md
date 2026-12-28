@@ -131,6 +131,30 @@ Cache flushes: after every op the NPU side flushes and empties its whole data ca
 `hex_l2flush`). Library built with `-DHTP_PROBE_NO_FLUSH=ON` (timing probe, results may be stale): Waypoint 2.220 ->
 2.109 ms (-5.0 %; host 2.748 -> 2.565), two passes 2.667 -> 2.560, Matrix-Game 19.69 -> 19.16 ms (-2.7 %).
 
+## A whole Waypoint layer as ONE op (layout bit 512; `waypoint_layer1.txt`, `waypoint_2pass_layer1.txt`)
+
+`wm_layer` in wm-linear.h: sources = the layer's weights as one blob (q,k,v | o | up | down), x, key history, value
+history, an f32 scratch. q, k, v and the attention output stay in fast memory (the output replaces q tile by tile);
+this call's k and v are written to the end of the history, where the attention reads them. The matrix unit is not
+handed back between the stages and only the scratch rows are written out of the cache (no whole-cache flush).
+
+| one layer, cold, median of 3 | ops | inside the NPU | host |
+|---|---|---|---|
+| Waypoint, four ops, per step | 4 | 2.221 ms | 2.748 ms |
+| Waypoint, four ops, one submission | 4 | 2.259 ms | 2.516 ms |
+| Waypoint, one op | 1 | 2.170 ms (-2.3 %) | 2.408 ms (-12.4 %) |
+| two passes, four ops, per step | 4 | 2.667 ms | 3.202 ms |
+| two passes, four ops, one submission | 4 | 2.736 ms | 3.104 ms |
+| two passes, one op | 1 | 2.677 ms (+0.4 %) | 2.927 ms (-8.6 %) |
+
+Against the baseline layer (2.974 / 4.549 ms; two passes 5.948 / 9.10 ms): one pass -27.0 % inside the NPU and
+-47.1 % on the host, two passes -55.0 % and -67.8 %.
+Check (`WM_CHECK=8`, `check_layer_wp.txt`, `check_layer_wp2.txt`): against the four ops run one after the other with
+the intermediates carried by the host: 0 of 262,144 (one pass) and 0 of 524,288 (two passes) output values differ in
+their bits, the history holds the same k and v. The same check with the key mask left out fails (0.42 of the signal).
+The gain is the calls: the layer is bound by reading its 92 MB of weights and by the softmax, which stay.
+Two of nine two-pass runs measured 2.58 ms: see the next section.
+
 ## A layer's speed follows the memory its weights sit in
 
 24 Waypoint layers in one submission, every layer with weights of its own (2.2 GB): 65.0 - 68.9 ms inside the NPU =

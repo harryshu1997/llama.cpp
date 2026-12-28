@@ -39,6 +39,7 @@ uint64_t        g_tb[3];  // byte counters, see hex-dma.h
 // level as in fa_power_knobs, [15] = run the op this many times on the NPU (heat runs longer than one graph allows).
 int g_mm_act;  // op_params[6]: 1 = the linear layer's output store also applies the squared ReLU; 2 = GELU, 3 = SiLU (wm-linear.h, tile-order output)
 float g_mm_norm_eps;  // > 0: the f32 -> fp16 input conversion applies RMS norm to every row with this epsilon (wm-linear.h, layout bit 256)
+int g_hmx_hold;  // wm_layer (wm-linear.h): between the stages of one op the matrix unit stays with its queue thread
 ptrdiff_t g_mm_res;  // bytes from an f32 output vector to the residual vector the store adds to it (wm-linear.h, layout bit 128), 0 = none
 int g_mm_og;  // op_params[7]: row pairs per pass of the linear layer's output store (hmx-mm-kernels-tiled.h), 0 or 1 = stock loop
 int g_mm_mc, g_mm_nc, g_mm_abl, g_mm_ks;  // g_mm_ks = op_params[9]: depth slabs of the linear layer (matmul-ops.c), 0 or 1 = stock kernel

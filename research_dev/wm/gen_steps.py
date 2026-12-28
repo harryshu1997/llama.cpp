@@ -30,6 +30,14 @@ def attn26(heads, dk, rows, keys, name, br=0, bc=0, kv_heads=0, mask=0):
     par[12] = br; par[13] = bc; par[15] = mask
     w = heads * dk; wk = par[5] * dk
     return f"74 1 {w} {pad(rows)} 1 1 16 {' '.join(map(str, par))} 3 {src(1, w, pad(rows))} {src(1, wk, pad(keys))} {src(1, wk, pad(keys))} {name}"
+def layer(d, kw, H, rows, keys, heads, kv_heads, act, nc_qkv, nc_o, nc1, nc2, ks, name, mask=0):
+    """A whole layer as ONE op (wm-linear.h, layout bit 512). Sources: the weights as one blob (q,k,v | o | up | down),
+    x, key history, value history (this call's k, v become their last rows), an f32 scratch."""
+    import struct
+    par = [0] * 16; par[0] = EPS; par[1] = struct.unpack('<i', struct.pack('<f', (d // heads) ** -0.5))[0]; par[2] = mask
+    par[3] = heads | kv_heads << 16; par[5] = keys; par[6] = act; par[7] = nc2; par[8] = 513; par[9] = ks; par[10] = nc_qkv; par[11] = nc1; par[12] = nc_o
+    s = [src(1, d, 2 * d + 2 * kw + 2 * H), src(0, d, rows), src(1, kw, keys), src(1, kw, keys), src(0, d, rows)]
+    return f"29 0 {d} {rows} 1 1 16 {' '.join(map(str, par))} {len(s)} {' '.join(s)} {name}"
 def mlp_bytes(k1, H, n2, mc, nc1, nc2, ks):  # fast memory the fused MLP asks for (wm_mlp)
     Hs = H // ks
     return 2 * nc1 * k1 * 2 + 2 * nc2 * Hs * 2 + mc * k1 * 2 + mc * Hs * 2 + -(-n2 // nc2) * mc * nc2 * 2 + 16 * k1 * 4 + 16384
@@ -42,4 +50,5 @@ if __name__ == '__main__':
     assert lin(8960, 1536, 2640, 3, 864, 64, 'down_m2640_ks8_mc864_nc64_lay3', ks=8) == L['down_m2640_ks8_mc864_nc64_lay3'], L['down_m2640_ks8_mc864_nc64_lay3']
     assert mlp(2048, 9216, 2048, 12090, 0, 512, 64, 64, 4, 'x').startswith('29 0 2048 12090 1 1 16 0 0 0 0 0 0 0 64 9 4 512 64 0 0 0 0 3 1 2048 9216 1 1 2 4096 37748736 37748736 0 2048 12090')
     assert attn26(16, 128, 12090, 12209, 'x', 768, 832, kv_heads=8).startswith('74 1 2048 12096 1 1 16 1035273459 0 0 10 16 8 12090 12209 26 0 0 0 768 832 0 0 3 1 2048 12096 1 1 2 4096 49545216 49545216 1 1024 12224 1 1 2 2048 25034752 25034752 1 1024')
+    assert layer(2048, 1024, 8192, 128, 2176, 32, 16, 3, 256, 256, 512, 256, 4, 'x').startswith('29 0 2048 128 1 1 16 925353388 1040187392 0 1048608 0 2176 3 256 513 4 256 512 256 0 0 0 5 1 2048 22528 1 1 2 4096 ')
     print('gen_steps self-check OK')
