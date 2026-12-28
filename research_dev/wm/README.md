@@ -457,8 +457,82 @@ checks `check_layer_wp*.txt`). Cold, median of 3, each step against the library 
 - Trap: op param 14 of a matmul op is the matrix-unit power level (main.c). A probe switch put there set level 1 - 3:
   the matrix unit ran 8.7x slower (15 ns per block) for the rest of the session. The probes use layout bits now.
 
-Not done (same output): the next row block's input converted while the matrix unit works (Matrix-Game, up to 0.4 ms);
-a third weight buffer in o / xo so that two products are queued before a store (up to 0.7 ms); weights of o fetched
-while the attention computes (Waypoint, about 0.1 ms; needs the attention's fast-memory layout).
+Not done at that point (same output; see the next section): the next row block's input converted while the matrix
+unit works (Matrix-Game), a third weight buffer in o / xo, weights of o fetched while the attention computes.
 Not done (output changes): 8-bit weights (halve the reading: Waypoint's bound 1.24 -> 0.62 ms); a residual stream in
 fp16 tiles (no f32 conversion or store).
+
+## Why the layer is not at the limit: one transfer engine per thread (step 15), and what is left
+
+A hardware thread has ONE transfer engine: `dmlink` acts on the engine of the thread that calls it, a queue is only a
+ring of descriptors, and the transfers of a thread complete in the order they were queued. A second queue used from
+the same thread while the first has work never starts (first version of step 15: every Waypoint case hung). So the
+thread that waits for its own transfers (the attention for K / V, an f32 conversion for its rows) cannot carry
+weights for the next stage without waiting for them too.
+
+Step 15 (`wm-linear.h`, `main.c`, one helper in `fa-look.h`): the matrix-unit thread gets a transfer queue of its
+own. `wm_pre_fn` runs as a job of the matrix-unit queue and only queues transfers; the matrix job that reads such a
+chunk waits for it on that thread. Used twice: the first two weight chunks of a row block travel during its f32
+input conversion; in `wm_layer` the first two chunks of o and the first chunk of up (4.2 MB) travel during the
+attention, into fast memory in front of the attention's (only when the attention keeps room for its largest blocks:
+`hmx_fa_look_need`). Same bits (md5 of every step's output against the library before: Waypoint layer, two passes,
+four ops; Matrix-Game eight ops). Cold, median of 3:
+
+| | before (L58) | step 15 (L61) |
+|---|---|---|
+| Waypoint layer | 1.665 ms | 1.632 ms (-2.0 %) |
+| Waypoint two passes | 2.135 ms | 2.115 ms (-0.9 %; only o's chunks fit next to its attention) |
+| Matrix-Game layer | 16.26 ms | 15.96 ms (inside the spread: phase tables equal) |
+| 24 Waypoint layers | 42.90 ms (42.78, 42.90, 42.95) | 41.73 ms (41.72, 41.73, 41.82) = -2.7 % |
+
+The attention is 35 us slower next to the 4.2 MB (295 against 260 us untimed part: its key fetches share the bus),
+the stages after it wait 95 us less for weights.
+
+Where the Waypoint layer stands (L61, 1,632 us measured; bus rate 73.5 GB/s measured alone): the engine moves
+101 MB and the cache stores about 6 MB more: 1,455 us if the bus never idled (derived). The 177 us between:
+
+| the bus idles while | us (derived from the phase tables) | cause |
+|---|---|---|
+| the attention's main thread works alone (calls, pushes, pops, per-group finish, set-up) | about 100 | our code: one thread drives the pipeline; next step, in the attention files |
+| an f32 input is converted (q,k,v; the MLP) and only two chunks fit ahead | about 40 | hardware: two weight buffers is what 8 MB leaves |
+| the matrix unit starts a stage / a row block | about 40 | both |
+
+Matrix-Game layer (16.0 - 16.3 ms): the matrix unit is busy 81 % of it (13.2 ms). Its idle time in the six linear
+ops (2.0 of 10.8 ms):
+
+| op | idle | cause |
+|---|---|---|
+| q,k,v / xq / up: input conversion, 240 us each | 0.72 ms | conversion is bus-bound (16 MB of f32 per op) and the matrix unit has no input yet. Converting the next row block during the products needs a second activation buffer (does not fit at 1,344 rows: 3 row blocks, weights read a third time) and a conversion that does not block the main thread. Estimate 0.4 ms (2.6 %); not built |
+| o / xo | 0.7 ms | bus-bound, not matrix-bound: 50 MB (32 store, 9 weights, 8 input) = 0.68 - 0.71 ms against 0.84 - 0.90 measured. Tried: next row block's input fetched ahead (second buffer, 896 rows, layout bit 1024): same bits, 900 -> 886 us, the third weight read (+4.6 MB) eats the gain. Not kept. Hardware: 8 MB |
+| down: stores of the last slab | 0.39 ms | bus-bound (three stores of 54 us per 30 us product) |
+
+Not kept, measured: a second queue on the main thread (hangs, see above); look-ahead of o / xo's input (-1.6 % of
+the op, -0.7 % of the layer, inside the spread).
+
+## A slice of the feed-forward on the GPU next to the NPU (`gpu/clmega.c`): no net gain
+
+Idea: the bus idles during the attention; the GPU copies part of the feed-forward weights into its on-chip memory
+then, computes those hidden units from it, and the NPU reads that much less. `clmega.c` (stand-alone OpenCL, GPU
+side only): copy-in, a filler kernel (the on-chip memory is lost when the GPU idles), up / SiLU / down for 128 tokens
+with the tile kernel of `clmm.c`, copy-out as a check. OnePlus 15, weights 5.2 / 10.5 MB = 640 / 1,280 of the 8,192
+hidden units.
+
+| question | measured |
+|---|---|
+| on-chip content still there after copy-in, 0.4 ms of filler and the products | yes: every burst (GPU alone 60 of 60 and 288 of 288 in the tile sweeps; next to the NPU 14 + 31 + 26 checked bursts). Self-check: a burst without the copy fails |
+| copy-in of 5.2 / 10.5 MB | 0.08 / 0.155 ms alone, 0.18 / 0.23 - 0.33 ms next to the NPU |
+| GPU products, best form (weights read from the on-chip buffer, tile 8 x 4, input direction in 4 parallel segments) | alone 0.37 / 0.69 ms; next to the NPU 0.54 / 0.88 ms (99 %: 0.62 / 0.97) |
+| same from an image (ordinary memory), tile 12 x 8, 4 segments | alone 0.36 / 0.63 ms |
+| NPU layer with the GPU burst once per layer | 1.635 -> 1.662 ms (+27 us) / 1.703 ms (+68 us) |
+| NPU layer with 2,048 hidden units fewer | 1.635 -> 1.416 ms: 0.107 us per hidden unit = 68 / 137 us for the slice |
+| error of the GPU's y against double (fp16 sums) | 4e-3 (4 segments) to 9e-3 (1 segment) on its share |
+
+Verdict: stop here. 640 units: the NPU saves 68 us and loses 27 us to the GPU next to it; the GPU's result (input
+ready at 0.73 ms + hand-off 0.10 ms + 0.54 - 0.62 ms) arrives when the NPU's last slab is already storing, so it
+needs a pass of its own to be added (1 MB read + store, 30 - 40 us): nothing is left. 1,280 units: the GPU is done
+0.15 ms after the NPU. The limit is the GPU's time per hidden unit (0.84 us against 0.107 us on the NPU): at 128
+tokens its work items are too few to fill it (the full-rate figure, 3.25 TFLOP/s, is for 2,640 tokens; here 1.6 -
+2.1), so only a slice of a few percent fits the window, and the NPU, bound by the bus, gains little per unit.
+Row split of Matrix-Game (derived, not run): NPU 16.3 ms and GPU about 126 ms (sum of ops) give 1.13x if neither
+slowed the other; the NPU lost 1.7 - 4.2 % next to this small GPU load with on-chip weights and 7 - 16 % next to
+matmuls that read ordinary memory (earlier section): 1.06x to 0.99x.
