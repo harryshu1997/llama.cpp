@@ -1,16 +1,31 @@
 // segmm.comp: C = A B with VK_KHR_cooperative_matrix (as mm.comp) on parts of shared buffers: offsets and strides come as
 // push constants, dimension z of the dispatch steps through heads. The input direction is summed in pieces of kseg
 // values: fp16 sums over 8,960 products lose 1.4e-2, short pieces added up lose far less.
+// -DTILED: the weights are the NPU's own copy, 32 x 32 tiles [16 input pairs][32 outputs][2]. An invocation holds 4 x 4
+// neighbouring outputs of one input (Adreno 840, measured), so it reads 4 x 8 values = both inputs of a pair, for two
+// products: even inputs, odd inputs. The activations then come with every 32 inputs in the order 0 2 .. 30 1 3 .. 31.
 #version 450
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
 layout(local_size_x = 64) in;
-layout(set = 0, binding = 0) readonly buffer BS { float16_t s[]; };   // activations
-layout(set = 0, binding = 1) readonly buffer BW { float16_t w[]; };   // weights
+layout(set = 0, binding = 0) readonly buffer BS { float16_t s_[]; };   // activations
+#ifdef TILED
+layout(set = 0, binding = 1) readonly buffer BW { f16vec4 w4[]; };    // weights, tiles [outputs / 32][K / 32]
+#else
+layout(set = 0, binding = 1) readonly buffer BW { float16_t w[]; };   // weights, [K][outputs]
+#endif
 layout(set = 0, binding = 3) writeonly buffer BO { float16_t o[]; };  // the same buffer as s: the driver (Adreno 840) refuses a pipeline that loads and stores tiles through one binding
 layout(push_constant) uniform P { uint K, a0, astr, az, b0, bstr, bz, c0, cstr, cz, kseg; } p;
+#ifdef ABL   // timing probe, wrong results: only the first 64 inputs' weights are read, so the weights always hit the cache
+#define WK(k) ((k) % 64)
+#elif defined(SHIFT)   // timing probe, wrong results: every group of 64 rows is at another place of the weights, so none reuses what another has read
+#define WK(k) (((k) + gl_WorkGroupID.y * 1280) % p.K)
+#else
+#define WK(k) (k)
+#endif
 void main() {
     const uint r0 = gl_WorkGroupID.y * 64, n0 = gl_WorkGroupID.x * 64, z = gl_WorkGroupID.z;
     const uint a = p.a0 + z * p.az + r0 * p.astr, b = p.b0 + z * p.bz + n0, c = p.c0 + z * p.cz + r0 * p.cstr + n0;
@@ -20,13 +35,34 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 64, 64, gl_MatrixUseAccumulator> acc =
             coopmat<float16_t, gl_ScopeSubgroup, 64, 64, gl_MatrixUseAccumulator>(float16_t(0));
         const uint k1 = min(k0 + p.kseg, p.K);
+#ifdef TILED
+        const uint l = gl_SubgroupInvocationID, s = l / 4 * 16, q = l % 4 * 2;   // input pair, outputs 4 (l % 4) .. + 3 of 16
+        for (uint k = k0; k < k1; k += 32) {
+            const uint t0 = (p.b0 + (n0 / 32 * (p.K / 32) + k / 32) * 1024) / 4 + s + q, t1 = t0 + p.K / 32 * 256;
+            const f16vec4 a0 = w4[t0], a1 = w4[t0 + 1], a2 = w4[t0 + 8], a3 = w4[t0 + 9], a4 = w4[t1], a5 = w4[t1 + 1], a6 = w4[t1 + 8], a7 = w4[t1 + 9];
+            coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> ma, mo;
+            coopMatLoad(ma, s_, a + k, p.astr, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mo, s_, a + k + 16, p.astr, gl_CooperativeMatrixLayoutRowMajor);
+            // element 4 comes from the fill (each invocation its own value): the driver's compiler drops a write to [4]
+            // with a literal index, and a loop over the elements is 10x slower
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 64, gl_MatrixUseB> me = coopmat<float16_t, gl_ScopeSubgroup, 16, 64, gl_MatrixUseB>(a2.x);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 64, gl_MatrixUseB> md = coopmat<float16_t, gl_ScopeSubgroup, 16, 64, gl_MatrixUseB>(a2.y);
+            me[0] = a0.x; me[1] = a0.z; me[2] = a1.x; me[3] = a1.z; me[5] = a2.z; me[6] = a3.x; me[7] = a3.z;
+            me[8] = a4.x; me[9] = a4.z; me[10] = a5.x; me[11] = a5.z; me[12] = a6.x; me[13] = a6.z; me[14] = a7.x; me[15] = a7.z;
+            md[0] = a0.y; md[1] = a0.w; md[2] = a1.y; md[3] = a1.w; md[5] = a2.w; md[6] = a3.y; md[7] = a3.w;
+            md[8] = a4.y; md[9] = a4.w; md[10] = a5.y; md[11] = a5.w; md[12] = a6.y; md[13] = a6.w; md[14] = a7.y; md[15] = a7.w;
+            acc = coopMatMulAdd(ma, me, acc);
+            acc = coopMatMulAdd(mo, md, acc);
+        }
+#else
         for (uint k = k0; k < k1; k += 16) {
             coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> ma;
             coopmat<float16_t, gl_ScopeSubgroup, 16, 64, gl_MatrixUseB> mb;
-            coopMatLoad(ma, s, a + k, p.astr, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(mb, w, b + k * p.bstr, p.bstr, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ma, s_, a + k, p.astr, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb, w, b + WK(k) * p.bstr, p.bstr, gl_CooperativeMatrixLayoutRowMajor);
             acc = coopMatMulAdd(ma, mb, acc);
         }
+#endif
         sum = sum + acc;
     }
     coopMatStore(sum, o, c, p.cstr, gl_CooperativeMatrixLayoutRowMajor);

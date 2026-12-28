@@ -22,7 +22,7 @@ int main(int argc, char ** argv) {
     const size_t sn = (size_t) R * (4 * D + SEG_S);
     void * m; uint16_t * W, * S; float * F, * F0 = malloc((size_t) R * D * 4);
     VkBuffer bs = mkbuf((VkDeviceSize) sn * 2, &m); S = m; VkBuffer bw = mkbuf((VkDeviceSize) wn * 2, &m); W = m; VkBuffer bf = mkbuf((VkDeviceSize) (D + SEG_F) * R * 4, &m); F = m;
-    seg_setup(argv[1], argv[2], bs, bw, bf);
+    seg_setup(argv[1], getenv("TILED"), argv[2], bs, bw, bf); uint16_t * WG = W; W = calloc(wn, 2);   // TILED=SPV: that shader on weights in the NPU's order
     VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = qi };
     VkCommandPool cp; CK(vkCreateCommandPool(dev, &cpci, NULL, &cp));
     VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
@@ -34,6 +34,7 @@ int main(int argc, char ** argv) {
     srand(3);
     const size_t off[9] = { wo, wxq, wxo, wup, wdn, wqkv, ck, cv, wn }; const int kk[8] = { D, D, D, D, H, D, 1, 1 };
     for (int t = 0; t < 8; t++) { const float sc = (float) (1 / sqrt((double) kk[t])); for (size_t i = off[t]; i < off[t + 1]; i++) W[i] = f2hr(rnd() * sc); }
+    seg_weights(WG, W, tiled);
     for (uint32_t i = 0; i < R * D; i++) { S[at.in + i] = f2hr(rnd()); F[i] = F0[i] = rnd(); }
     memset(S + R * D, 0, (sn - R * D) * 2);
     RUN();

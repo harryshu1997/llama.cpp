@@ -4,7 +4,8 @@
 // block of memory holds what both sides touch (no copies); the NPU's whole graph is queued once and waits inside the
 // queue (wm-linear.h, wm_handoff), a host thread relays between its counters and the GPU.
 // usage: vklayer SEGMM.spv SEGEL.spv GPU_ROWS LAYERS ROUNDS    GPU_ROWS: multiple of 64, 16 of them are padding
-// env: PAUSE_MS between passes (default 400, keeps the clock up), VKL_CHECK=0 skips the comparison, ONLY=a|b
+// env: PAUSE_MS between passes (default 400, keeps the clock up), VKL_CHECK=0 skips the comparison, ONLY=a|b, IMPTYPE=n,
+//      TILED=SPV: the GPU reads the NPU's weight tiles with that shader (segmm.comp -DTILED) instead of a copy of its own
 // Output: TRIAL lines (ms per layer), medians; check: B against A from the same start, B twice bit for bit.
 #include "vkseg.h"
 #include "ggml.h"
@@ -106,6 +107,29 @@ static double pass(struct ggml_cgraph * g, int layers, int split) {
     return (now() - t0) / layers;
 }
 static double dist(const double s[2]) { return sqrt(s[0] / s[1]); }
+static bool (*lookup)(const char *, int *, void **, size_t *, uint64_t *, size_t *);
+static struct ggml_tensor * named(const char * name, enum ggml_type t, int64_t n0, int64_t n1, arena * a, void * p) {   // a tensor the backend publishes: import() finds its block
+    struct ggml_tensor * x = ggml_new_tensor_2d(ctx, t, n0, n1); ggml_set_name(x, name); if (ggml_backend_tensor_alloc(a->b, x, p) != GGML_STATUS_SUCCESS) DIE("%s", name); return x;
+}
+static VkBuffer import(const char * name, const arena * a, char ** base) {   // the NPU's memory block as a GPU buffer (dma-buf, no copy)
+    int fd; void * fb; size_t isz, sz; uint64_t foff; if (!lookup(name, &fd, &fb, &isz, &foff, &sz)) DIE("the NPU backend did not publish %s", name);
+    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(pd, &pp); *base = fb;
+    const VkDeviceSize ssz = (VkDeviceSize) (a->base - (char *) fb) + a->size; if (ssz > pp.limits.maxStorageBufferRange) DIE("%s: block too large for one binding", name);
+    const VkExternalMemoryHandleTypeFlagBits ht = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkExternalMemoryBufferCreateInfo xi = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = ht };
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &xi, .size = ssz, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer b; CK(vkCreateBuffer(dev, &bi, NULL, &b)); VkMemoryRequirements mr; vkGetBufferMemoryRequirements(dev, b, &mr);
+    PFN_vkGetMemoryFdPropertiesKHR gp = (PFN_vkGetMemoryFdPropertiesKHR) vkGetDeviceProcAddr(dev, "vkGetMemoryFdPropertiesKHR"); if (!gp) DIE("vkGetMemoryFdPropertiesKHR");
+    VkMemoryFdPropertiesKHR mfp = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR }; CK(gp(dev, ht, fd, &mfp));
+    const uint32_t bits = mfp.memoryTypeBits & mr.memoryTypeBits; if (!bits) DIE("no memory type for %s (%x, %x)", name, mfp.memoryTypeBits, mr.memoryTypeBits);
+    VkImportMemoryFdInfoKHR im = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .handleType = ht, .fd = dup(fd) };
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &im, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t) __builtin_ctz(bits) };
+    VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    printf("VKLAYER %s: %.0f MB shared, memory types", name, ssz / 1e6); for (uint32_t i = 0; i < mp.memoryTypeCount; i++) if (bits >> i & 1) printf(" %u (flags %x)", i, mp.memoryTypes[i].propertyFlags);
+    if (getenv("IMPTYPE") && bits >> atoi(getenv("IMPTYPE")) & 1) mai.memoryTypeIndex = (uint32_t) atoi(getenv("IMPTYPE"));
+    printf(", used %u\n", mai.memoryTypeIndex);
+    VkDeviceMemory mem; CK(vkAllocateMemory(dev, &mai, NULL, &mem)); CK(vkBindBufferMemory(dev, b, mem, 0)); return b;
+}
 int main(int argc, char ** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 6) { printf("usage: vklayer SEGMM.spv SEGEL.spv GPU_ROWS LAYERS ROUNDS\n"); return 1; }
@@ -114,35 +138,18 @@ int main(int argc, char ** argv) {
     setenv("GGML_PHONE_SHARE_PUBLISH", "1", 1); setenv("GGML_HEXAGON_OPFUSION", "0", 1);
     ggml_backend_load_all(); be = ggml_backend_dev_init(ggml_backend_dev_by_name("HTP0"), NULL); if (!be) DIE("no NPU backend");
     void * hx = dlopen("libggml-hexagon.so", RTLD_NOW);
-    bool (*lookup)(const char *, int *, void **, size_t *, uint64_t *, size_t *) = hx ? (bool (*)(const char *, int *, void **, size_t *, uint64_t *, size_t *)) dlsym(hx, "ggml_hexagon_shared_tensor_lookup") : NULL;
+    lookup = hx ? (bool (*)(const char *, int *, void **, size_t *, uint64_t *, size_t *)) dlsym(hx, "ggml_hexagon_shared_tensor_lookup") : NULL;
     if (!lookup) DIE("this NPU backend build has no buffer publishing");
     struct ggml_init_params ip = { (size_t) 64 << 20, NULL, true }; ctx = ggml_init(ip);
     const size_t xb = (size_t) MP * D * 4, tb = (size_t) 2 * MP * TW * 2 + (1 << 18), sb = (size_t) R * SEG_S * 2, fb = (size_t) R * SEG_F * 4;
-    S = mk(xb + 2 * tb + (size_t) MP * D * 2 + sb + fb + 65536); N = mk(2 * xb + (size_t) MP * (2 * D + H) * 2 + wn * 2 + 262144);
+    S = mk(xb + 2 * tb + (size_t) MP * D * 2 + sb + fb + 65536); N = mk(2 * xb + (size_t) MP * (2 * D + H) * 2 + wn * 2 + (wn - ck) * 2 + 262144);
     z.f = take(&S, 4096); z.xa = take(&S, xb); z.a = take(&S, xb / 2); z.t[0] = take(&S, tb); z.t[1] = take(&S, tb); uint16_t * scr = take(&S, sb); float * fscr = take(&S, fb);
     z.xb = take(&N, xb); z.xc = take(&N, xb); z.q2 = take(&N, xb / 2); z.c = take(&N, xb / 2); z.h = take(&N, (size_t) MP * H * 2);
-    flags = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 32); ggml_set_name(flags, "hand.weight"); if (ggml_backend_tensor_alloc(S.b, flags, z.f) != GGML_STATUS_SUCCESS) DIE("flags");
-    int fd; void * fbase; size_t isz, sz; uint64_t foff; if (!lookup("hand.weight", &fd, &fbase, &isz, &foff, &sz)) DIE("the NPU backend did not publish the shared block");
-
+    flags = named("hand.weight", GGML_TYPE_F32, 32, 32, &S, z.f);
     vk_exts[vk_n_exts++] = "VK_KHR_external_memory_fd"; vk_exts[vk_n_exts++] = "VK_EXT_external_memory_dma_buf";
     uint32_t qi; queue = vk_open(&qi);
-    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(pd, &pp);
-    const VkDeviceSize ssz = (VkDeviceSize) ((char *) z.f - (char *) fbase) + S.size;
-    printf("VKLAYER shared block %.0f MB, largest storage buffer %.0f MB, second weight copy %.0f MB per layer\n", ssz / 1e6, pp.limits.maxStorageBufferRange / 1e6, wn * 2 / 1e6);
-    if (ssz > pp.limits.maxStorageBufferRange) DIE("shared block too large for one binding");
-    const VkExternalMemoryHandleTypeFlagBits ht = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-    VkExternalMemoryBufferCreateInfo xi = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = ht };
-    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &xi, .size = ssz, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
-    VkBuffer bs; CK(vkCreateBuffer(dev, &bi, NULL, &bs)); VkMemoryRequirements mr; vkGetBufferMemoryRequirements(dev, bs, &mr);
-    PFN_vkGetMemoryFdPropertiesKHR gp = (PFN_vkGetMemoryFdPropertiesKHR) vkGetDeviceProcAddr(dev, "vkGetMemoryFdPropertiesKHR"); if (!gp) DIE("vkGetMemoryFdPropertiesKHR");
-    VkMemoryFdPropertiesKHR mfp = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR }; CK(gp(dev, ht, fd, &mfp));
-    const uint32_t bits = mfp.memoryTypeBits & mr.memoryTypeBits; if (!bits) DIE("no memory type for the shared block (%x, %x)", mfp.memoryTypeBits, mr.memoryTypeBits);
-    VkPhysicalDeviceMemoryProperties mps; vkGetPhysicalDeviceMemoryProperties(pd, &mps);
-    printf("VKLAYER memory types for the shared block:"); for (uint32_t i = 0; i < mps.memoryTypeCount; i++) if (bits >> i & 1) printf(" %u (flags 0x%x)", i, mps.memoryTypes[i].propertyFlags); printf("\n");
-    VkImportMemoryFdInfoKHR im = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .handleType = ht, .fd = dup(fd) };
-    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &im, .allocationSize = mr.size, .memoryTypeIndex = getenv("MEMTYPE") ? (uint32_t) atoi(getenv("MEMTYPE")) : (uint32_t) __builtin_ctz(bits) };
-    VkDeviceMemory mem; CK(vkAllocateMemory(dev, &mai, NULL, &mem)); CK(vkBindBufferMemory(dev, bs, mem, 0));
-    void * mp_; VkBuffer bw = mkbuf((VkDeviceSize) wn * 2, &mp_); uint16_t * G = mp_;
+    char * fbase; VkBuffer bs = import("hand.weight", &S, &fbase);
+    const char * tl = getenv("TILED");   // that shader reads the NPU's own weights: one copy for both
 
     // the same weights twice: in rows for the GPU, in tiles for the NPU
     srand(3);
@@ -152,7 +159,7 @@ int main(int argc, char ** argv) {
         const int K = kk[i], n = nn[i]; const float sc = (float) (1 / sqrt((double) K)); uint16_t * w = gw + off[i];
         for (size_t j = 0; j < (size_t) K * n; j++) w[j] = f2hr(rnd() * sc);
         for (int c = 0; c < n; c++) for (int k = 0; k < K; k++) tw[((size_t) (c / 32) * (K / 32) + k / 32) * 1024 + k % 32 / 2 * 64 + c % 32 * 2 + k % 2] = w[(size_t) k * n + c];
-        W[i] = at(GGML_TYPE_F16, K, n, 0, N.b, take(&N, (size_t) K * n * 2)); ggml_backend_tensor_set(W[i], tw, 0, (size_t) K * n * 2);
+        void * wp = take(&N, (size_t) K * n * 2); W[i] = i ? at(GGML_TYPE_F16, K, n, 0, N.b, wp) : named("w0.weight", GGML_TYPE_F16, K, n, &N, wp); ggml_backend_tensor_set(W[i], tw, 0, (size_t) K * n * 2);
     }
     ckn = at(GGML_TYPE_F16, D, 288, 0, N.b, take(&N, (size_t) D * 288 * 2)); cvn = at(GGML_TYPE_F16, D, 288, 0, N.b, take(&N, (size_t) D * 288 * 2));
     memset(gw + ck, 0, (wn - ck) * 2);
@@ -164,7 +171,15 @@ int main(int argc, char ** argv) {
         }
         ggml_backend_tensor_set(kv ? cvn : ckn, tw, 0, (size_t) D * 288 * 2);
     }
-    memcpy(G, gw, wn * 2);
+    VkBuffer bw; char * wbase;
+    const int own = getenv("OWN") != NULL;   // with TILED: the same order, but in a buffer of the GPU's own
+    if (tl && !own) {   // the GPU's offsets point into the NPU's weights; only the cross keys and values have a copy in the GPU's order
+        bw = import("w0.weight", &N, &wbase); uint16_t * x = take(&N, (wn - ck) * 2); struct ggml_tensor * xt = at(GGML_TYPE_F16, (int64_t) (wn - ck), 1, 0, N.b, x);
+        size_t * o[6] = { &wo, &wxq, &wxo, &wup, &wdn, &wqkv }; uint16_t * g = malloc(wn * 2); seg_weights(g, gw, 1); ggml_backend_tensor_set(xt, g + ck, 0, (wn - ck) * 2); free(g);
+        for (int i = 0; i < 6; i++) *o[i] = (size_t) ((char *) W[i]->data - wbase) / 2;
+        const size_t nk = cv - ck; ck = (size_t) ((char *) x - wbase) / 2; cv = ck + nk;
+    } else { void * p; bw = mkbuf((VkDeviceSize) wn * 2, &p); seg_weights(p, gw, tl != NULL); }
+    printf("VKLAYER weights: %s\n", tl && !own ? "one copy, the NPU's" : "a second copy for the GPU, 85 MB per layer");
     // start state: residual, both q, k, v blocks (cached frame + this one)
     float * x0 = malloc(xb); uint16_t * t0 = malloc(tb);
     for (size_t i = 0; i < (size_t) MP * D; i++) x0[i] = i < (size_t) M * D ? 2 * rnd() : 0;
@@ -172,12 +187,12 @@ int main(int argc, char ** argv) {
     struct ggml_tensor * tx = at(GGML_TYPE_F32, D, MP, 0, S.b, z.xa), * tt[2]; for (int i = 0; i < 2; i++) tt[i] = at(GGML_TYPE_F16, TW, 2 * MP, 0, S.b, z.t[i]);
 #define RESET() do { ggml_backend_tensor_set(tx, x0, 0, xb); for (int i_ = 0; i_ < 2; i_++) ggml_backend_tensor_set(tt[i_], t0, 0, (size_t) 2 * MP * TW * 2); } while (0)
 
-    seg_setup(argv[1], argv[2], bs, bw, bs);
+    seg_setup(argv[1], tl, argv[2], bs, bw, bs);
     VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = qi }; VkCommandPool cp; CK(vkCreateCommandPool(dev, &cpci, NULL, &cp));
     VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2 }; CK(vkAllocateCommandBuffers(dev, &cai, cmd));
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; CK(vkCreateFence(dev, &fi, NULL, &fence));
     const size_t mn = (size_t) (MP - R);
-#define OFF(p, w) ((uint32_t) (((char *) (p) - (char *) fbase) / (w)))
+#define OFF(p, w) ((uint32_t) (((char *) (p) - fbase) / (w)))
     for (int i = 0; i < 2; i++) {
         const seg_at a = { OFF(z.a + mn * D, 2), OFF(z.xa + mn * D, 4), OFF(z.t[!i] + ((size_t) MP + mn) * TW, 2), OFF(scr, 2), OFF(fscr, 4) };
         seg_record(cmd[i], (uint32_t) R, a);

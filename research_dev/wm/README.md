@@ -773,3 +773,46 @@ Cost: a second copy of the weights in row order, 85 MB per layer, 2.5 GB for 30 
 Traps: the Adreno driver refuses a pipeline that loads and stores cooperative matrices through one binding (two bindings
 to one buffer are fine); summing the pieces in f32 through element access hung the GPU once (one timeout, not used again).
 Block sizes and row counts for a cut layer: `cut_steps.py`. Per-op NPU times of a run: `gpu/vk/npuops.py`.
+
+## Step 20: one copy of the weights for the NPU and the GPU; what reading them twice costs
+
+Question of the user: why are the weights read twice when the memory is shared, and which data layout avoids it.
+Setup of step 19 (`vklayer`, rows of the stretch after the self-attention on the GPU), OnePlus 15, cold.
+
+**One copy works.** `segmm.comp -DTILED` (`segmt.spv`) reads the NPU's own 32 x 32 tiles `[16 input pairs][32 outputs][2]`.
+In a 16 x 64 cooperative matrix invocation l holds input l / 4 and outputs 16 j + 4 (l % 4) .. + 3 for j = 0 .. 3 (measured,
+not in the specification, `gl_SubgroupInvocationID`, Adreno 840 only). So an invocation reads both inputs of a pair
+together and uses them in two products, even inputs and odd inputs; `segel.comp` (push constant `perm`) writes the
+activations in the order 0 2 .. 30 1 3 .. 31 to match. `TILED=segmt.spv` for `vkseg` and `vklayer`.
+
+| GPU rows, weights | extra memory per layer | GPU alone | layer, 12 rounds (NPU alone in the same run) |
+|---|---|---|---|
+| 384, second copy | 85 MB | 8.0 ms | 14.84 (15.71): -5.5 % |
+| 384, one copy | 2 MB (cross keys and values) | 9.4 | 15.19 (15.84): -4.1 % |
+| 320, second copy | 85 MB | | 15.20 (15.87): -4.2 % |
+| 320, one copy | 2 MB | 8.0 | 14.98 (15.71): -4.7 % |
+
+Errors as in step 19 (GPU rows 1.5e-3 residual, 3.7e-3 q k v; the NPU's rows 1.7e-4 / 3.9e-4; two runs same bits).
+
+**One copy saves space, not reads.** Both engines still load the weights into their own on-chip memory:
+
+| probe next to the NPU | GPU steps | layer |
+|---|---|---|
+| 384 rows, tile order, the NPU's memory | 13.98 ms | -3.6 % |
+| 384 rows, tile order, a buffer of the GPU's own | 14.05 | -3.1 % |
+| 448 rows, normal | 14.09 | -3.0 % |
+| 448 rows, weights always in the GPU's cache (`-DABL`, wrong results) | 11.72 | -11.0 % |
+| 448 rows, no group of 64 rows reuses another's weights (`-DSHIFT`, wrong results) | 19.27 | +31 % |
+
+- The groups of rows already share what the GPU has read; one read of 85 MB per layer remains and costs up to 8 points.
+- No gain, removed: rows-first dispatch (-2.3 %), issuing the loads of 2 or 4 blocks before the products (+4.8, +3.2 %).
+- Cut by hidden units instead of rows (derived, feed-forward pair, 17 % share): 55 MB of weight reads become 9, but the
+  input for all rows (8 MB) and the partial sums, written and read again (16 MB fp16, 32 fp32), come on top: 34 - 50 MB,
+  plus one more hand-off and the residual over all rows. No layout removes that; the measured version was slower (above).
+- Left: fewer bytes per weight for the GPU's rows (8 bit). That changes the output. Not done.
+
+Driver traps (Adreno 840): a write `m[4] = x` with a literal index into a 16 x 64 matrix is dropped (all 64 invocations;
+the other 15 are fine) - fill the matrix with that value first; a loop over the elements is right but 10x slower; arrays
+of cooperative matrices are refused (-13).
+
+Back to back (heat) not measured for one copy; step 19 with two copies lost after 10 s and this GPU part is no faster.
