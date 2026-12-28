@@ -280,10 +280,18 @@ static void fa_look_fused_thread(unsigned int n, unsigned int i, void * data) {
     fa_look_fused_args_t * a = (fa_look_fused_args_t *) data;
     if (i < a->n_sm) {
         const int var = a->sm->factx->variant;
-        if (var >= 18 && var <= 26) {  // strip-major order: 18 / 19 copy only (16 / 4 row pairs), 20 / 21 / 22 = 14 with 4 / 8 / 16
+        if (var == 28) {
+            return;  // timing probe: the worker dispatch alone
+        }
+        if (var >= 32) {  // 32: rows dealt out in groups of 8 (all threads busy, even shares); 33: 32 + row sums on the matrix unit
+            (var == 33 ? fa_softmax_tio_5 : fa_softmax_tio_7)(a->n_sm, i, a->sm);
+            return;
+        }
+        if (var >= 18 && var <= 31) {  // strip-major order: 18 / 19 copy only (16 / 4 row pairs), 20 / 21 / 22 = 14 with 4 / 8 / 16
             // 23 = 20 with multi-tile loads in the matrix unit; 24 / 25 = 23 with the row sums kept by the vector threads (f32 / fp16)
-            (var == 18 ? fa_softmax_tile_9s16 : var == 19 ? fa_softmax_tile_9s4 : (var == 20 || var == 23) ? fa_softmax_tile_5s4 :
-             var == 24 ? fa_softmax_tile_4s4 : var >= 25 ? fa_softmax_tile_7s4 : var == 21 ? fa_softmax_tile_5s8 : fa_softmax_tile_5s16)(a->n_sm, i, a->sm);
+            // timing probes on the tile-order path (output wrong on purpose): 27 copy only, 30 maxima + copy, 31 no row sums
+            (var == 18 ? fa_softmax_tile_9s16 : (var == 19 || var == 27) ? fa_softmax_tile_9s4 : (var == 20 || var == 23 || var == 31) ? fa_softmax_tile_5s4 :
+             var == 30 ? fa_softmax_tile_8s4 : var == 24 ? fa_softmax_tile_4s4 : var >= 25 ? fa_softmax_tile_7s4 : var == 21 ? fa_softmax_tile_5s8 : fa_softmax_tile_5s16)(a->n_sm, i, a->sm);
         } else if (a->sm->factx->variant == 17) {
             fa_softmax_tile_6(a->n_sm, i, a->sm);  // variant 17: 14 + each score vector read from the fast memory once
         } else if (a->sm->factx->variant == 12 || a->sm->factx->variant >= 14) {
@@ -333,7 +341,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     // op param 15 = h > 0: two query groups, the first and the second half of the query rows (two passes over the same
     // weights computed together, the second pass one frame later): the first group does not see the last h keys, the
     // second not the first h keys.  Their scores are set to the lowest fp16 before the softmax, which gives P = 0.
-    const bool tio = octx->op_params[8] == 26;
+    const bool tio = octx->op_params[8] >= 26;  // 27 - 31: timing probes of the softmax (fa_look_fused_thread; 29 = no softmax at all)
     if (tio) {
         neq2 = (uint32_t) octx->op_params[4], n_kv_heads = (uint32_t) octx->op_params[5];
         neq1 = (uint32_t) octx->op_params[6], nek1 = (uint32_t) octx->op_params[7], neq3 = 1;
@@ -424,7 +432,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     factx.vtcm_l_vec         = (HVX_Vector *) vtcm_seq_alloc(&vtcm_cur, col_vec_bytes);
     factx.vtcm_s_rowmax      = (HVX_Vector *) vtcm_seq_alloc(&vtcm_cur, col_vec_bytes);
     factx.vtcm_p_rowsum      = (HVX_Vector *) vtcm_seq_alloc(&vtcm_cur, col_vec_bytes);
-    const bool     rs        = octx->op_params[8] >= 14 && octx->op_params[8] < 24;  // variant 14: row sums on the matrix unit (24, 25: back on the vector threads)
+    const bool     rs        = (octx->op_params[8] >= 14 && octx->op_params[8] < 24) || octx->op_params[8] == 33;  // variant 14: row sums on the matrix unit (24, 25: back on the vector threads)
     g_look_deep              = octx->op_params[8] >= 23;
     const bool     nopack    = octx->op_params[8] == 15;  // variant 15: 14 + no K / V packing after the first query block
     factx.vtcm_hmx_scales_id = vtcm_seq_alloc(&vtcm_cur, 256);
@@ -599,8 +607,11 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                         sargs.kv_start         = b * Bc;
                         sargs.q_start          = q_start;
                         sargs.ib3              = ib3;
-                        fa_look_fused_args_t fargs = { &sargs, NULL, NULL, (unsigned int) hex_smax(1, hex_smin(n_threads, n_sm_vecs)) };
-                        worker_pool_run_func(wp, fa_look_fused_thread, &fargs, n_threads);
+                        fa_look_fused_args_t fargs = { &sargs, NULL, NULL,
+                                                       (unsigned int) hex_smax(1, hex_smin(n_threads, factx.variant >= 32 ? n_rows_g / 8 : n_sm_vecs)) };
+                        if (factx.variant != 29) {
+                            worker_pool_run_func(wp, fa_look_fused_thread, &fargs, n_threads);
+                        }
                         fa_ml_update_and_build_d(&factx, n_rows_g, n_row_tiles, 0);
                         FA_LAP(5);
                         for (uint32_t c_ = 0; c_ < DV / 32 + (has_k2 ? 1 : 0); ++c_) {

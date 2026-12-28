@@ -251,3 +251,41 @@ program of another user was seen in any 3 s sample, the clock was never cut.
 Kept weights keep their speed (+6.4 % over 52.8 ms, 11 layers at 2.20 - 2.28 ms, 13 at 2.35 - 2.55 ms). The split
 follows the memory, not the position in the pass. Not explained: about one burst in twelve runs 4 % faster with 20 - 23
 layers at full speed on the same memory.
+
+## Softmax of the attention: where the time goes, the limit, step 7
+
+`fa_ph.py RAW` prints the phase timers of every attention step. Probe variants (output wrong on purpose) take the
+softmax of the tile-order kernel apart; `steps/sm_probe_*.txt`, one attention call, cold, microseconds:
+
+| softmax of variant 26 replaced by | Waypoint 128 x 2,176 | Matrix-Game self 2,640 x 5,280 | Matrix-Game cross 2,640 x 257 |
+|---|---|---|---|
+| nothing (variant 26) | 555 | 5,658 | 1,377 |
+| no row sums (31) | 522 | 5,234 | 1,314 |
+| row maxima, then P = S (30) | 363 | 4,446 | 1,193 |
+| P = S (27) | 324 | 4,252 | 1,137 |
+| threads woken, no work (28) | 305 | 4,027 | 1,044 |
+| no softmax at all (29) = the limit | 283 | 4,020 | 914 |
+
+The most a faster softmax can give: Waypoint 272 us per layer (12.5 % of the layer), Matrix-Game 1.64 + 0.46 = 2.1 ms
+(10.7 %). Below that the matrix unit decides (Matrix-Game self: busy 3.3 of 4.0 ms). Parts of the softmax phase of the
+Matrix-Game self-attention (4.20 ms): exponential 1.50, load + store 1.16, maxima pass 0.50, row sums 0.40, waking the
+threads 0.27, running maxima / sums and rescale tiles 0.37 ms. With 4 instead of 8 threads the exponential takes 1.98x
+as long, the maxima 1.76x, the sums 1.72x, load + store only 1.16x: memory access in fast memory does not scale.
+Waypoint ran its softmax on 4 threads only (256 rows = 4 row vectors, one per thread).
+
+Step 7 (variant 32, the default of the whole-layer op; `steps/*_fuse7.txt`, `sm_*.txt`): the rows go to the threads in
+groups of 8, so all 8 threads work and the shares are even; two threads share a row vector of maxima / sums through
+byte-masked stores. Same bits as variant 26 (`WM_CHECK=2 check_sm_*.txt`: 0 of 262,144 and 0 of 4,079,616 values
+differ; whole layer and two-pass layer against the four ops with variant 26: 0 differ). Cold, median of 3:
+
+| | variant 26 | variant 32 |
+|---|---|---|
+| Waypoint attention | 553 us | 432 us (-21.9 %) |
+| Matrix-Game self / cross attention | 5,639 / 1,384 us | 5,217 / 1,344 us (-7.5 % / -2.9 %) |
+| Waypoint layer, one op | 2.193 ms | 2.050 ms (-6.5 %) |
+| Waypoint two passes, one op | 2.681 ms | 2.660 ms (-0.8 %; 512 rows already used 8 threads) |
+| Matrix-Game layer | 19.67 ms | 19.23 ms (-2.3 %) |
+
+Tried and dropped: scalar stores of the maxima / sums (about 80 cycles each: Matrix-Game 18 % slower); row sums on the
+matrix unit (variant 33, the values of variant 20): softmax phase -0.14 ms, matrix unit +0.45 ms, total +1 % (Waypoint
++3.7 %); 7 or 6 vector threads (the NPU has 8 hardware threads and the matrix-unit thread needs one): +4.7 / +12.6 %.

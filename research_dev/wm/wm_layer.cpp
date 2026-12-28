@@ -423,17 +423,18 @@ int main(int argc, char ** argv) {
                    name.c_str(), y.size(), 100.0 * nz / y.size(), err / ref, mx, sqrt(ref / y.size()), ok ? "OK" : "FAIL");
         };
         ggml_tensor *      att_ref = nullptr;
-        std::vector<float> yatt;
+        std::vector<float>       yatt;
+        std::vector<ggml_fp16_t> oprev;
         for (size_t i = 0; i < steps.size(); i++) {
             ggml_tensor * out = outs[i];
             const int     lay = out->op_params[8];
             if (out->op == GGML_OP_FLASH_ATTN_EXT) {
                 // variant 26 (tile-order tensors) against the last other variant: Q, K, V are packed here from its inputs
-                if (lay == 26 && !att_ref) {
+                if (lay >= 26 && !att_ref) {
                     printf("CHECK %s: no reference attention step before it: FAIL\n", steps[i].name.c_str());
                     return 7;
                 }
-                if (lay == 26) {
+                if (lay >= 26) {
                     const int64_t H = out->op_params[4], Hk = out->op_params[5], nq = out->op_params[6], nk = out->op_params[7];
                     const int64_t DK = out->src[0]->ne[0] / H, DV = out->src[2]->ne[0] / Hk;
                     if (steps[i].link < 0) {
@@ -473,11 +474,20 @@ int main(int argc, char ** argv) {
                         }
                     }
                     report(steps[i].name, y, yatt);
+                    if (o.size() == oprev.size()) {  // against the tile-order step before it (same inputs): bits
+                        size_t nd = 0;
+                        for (size_t j = 0; j < o.size(); j++) {
+                            nd += o[j] != oprev[j];
+                        }
+                        printf("CHECK %s: %zu of %zu values differ in their bits from the tile-order step before it\n", steps[i].name.c_str(), nd, o.size());
+                    }
+                    oprev = o;
                     yref = yatt, ref_n = H * DV, ref_m = nq;  // a following "chain" reference step continues from the reference output
                 } else {
                     ggml_backend_graph_compute(be, steps[i].gf);
                     ggml_backend_synchronize(be);
                     att_ref = out;
+                    oprev.clear();
                     yatt.resize(ggml_nelements(out));
                     ggml_backend_tensor_get(out, yatt.data(), 0, yatt.size() * 4);
                     yref = yatt, ref_n = out->ne[0] * out->ne[1], ref_m = out->ne[2];

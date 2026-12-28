@@ -1116,8 +1116,55 @@ static void fa_softmax_tile_9s4(unsigned int n, unsigned int i, void * data) { f
 static void fa_softmax_tile_5s4(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 5, 4); }
 static void fa_softmax_tile_4s4(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 4, 4); }
 static void fa_softmax_tile_7s4(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 7, 4); }
+static void fa_softmax_tile_8s4(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 8, 4); }
 static void fa_softmax_tile_5s8(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 5, 8); }
 static void fa_softmax_tile_5s16(unsigned int n, unsigned int i, void * data) { fa_softmax_tile_impl(n, i, data, 5, 16); }
+
+// Tile-order path, variants 32 and up: the rows are dealt out to the threads in groups of four row pairs (8 rows), not
+// in vectors of 64 rows.  At 256 rows (4 vectors) only 4 of 8 threads had work, and 22 vectors on 8 threads gave seven
+// threads 3 and one thread 1.  Two threads can now share a row vector of maxima / sums: each stores only the lanes of
+// its own groups (byte-masked vector store).  Scalar stores of the words cost about 80 cycles each here (first try:
+// Matrix-Game 18 % slower).
+// mode 7: row sums here in fp16.  mode 5: no row sums (the matrix unit keeps them).  Needs n_rows_g % 8 == 0.
+FA_INLINE void fa_softmax_tio_impl(unsigned int n, unsigned int i, void * data, const int mode) {
+    fa_softmax_args_t *     args  = (fa_softmax_args_t *) data;
+    struct hmx_fa_context * factx = args->factx;
+    const size_t            Bc = args->Bc, n_grp = args->n_rows_g / 8;
+    const size_t            g1 = n_grp * (i + 1) / n;
+    const size_t            n_ct   = hmx_ceil_div(args->kv_rows, HMX_FP16_TILE_N_COLS);
+    const HVX_VectorPred    q_tail = Q6_Q_vsetq2_R((args->kv_rows - (n_ct - 1) * HMX_FP16_TILE_N_COLS) * 2 * sizeof(__fp16));
+    const HVX_Vector        v_one  = Q6_Vh_vsplat_R(0x3c00);
+
+    for (size_t g = n_grp * i / n; g < g1;) {
+        const size_t     vi = g / 8, ge = hex_smin(g1, (vi + 1) * 8), gf = g;  // groups [g, ge) of row vector vi
+        const HVX_Vector m_prev_v = factx->vtcm_m_vec[vi];
+        HVX_Vector       acc_m = v_one, acc_s = v_one;
+        for (; g < ge; ++g) {
+            const size_t       r = g * 8, r0 = r / HMX_FP16_TILE_N_ROWS, r1 = r % HMX_FP16_TILE_N_ROWS;
+            const int          off = (int) (r % 64);
+            const HVX_Vector * s = (const HVX_Vector *) (factx->vtcm_s_tiles + r0 * HMX_FP16_TILE_N_ROWS * Bc) + r1 / 2;
+            HVX_Vector *       p = (HVX_Vector *) (factx->vtcm_p_tiles + r0 * HMX_FP16_TILE_N_ROWS * Bc) + r1 / 2;
+            HVX_Vector         mp[4], mo[4], so[4];
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                mp[j] = fa_pair_splat(m_prev_v, off + 2 * j);
+            }
+            fa_softmax_strip_tile(s, p, n_ct, q_tail, mp, mo, so, 4, mode);
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                const HVX_VectorPred q_ins = Q6_Q_and_QQn(Q6_Q_vsetq2_R((off + 2 * j + 2) * 2), Q6_Q_vsetq_R((off + 2 * j) * 2));
+                acc_m                      = Q6_V_vmux_QVV(q_ins, mo[j], acc_m);
+                acc_s                      = Q6_V_vmux_QVV(q_ins, mode == 7 ? so[j] : v_one, acc_s);
+            }
+        }
+        // the lanes of groups [gf, ge): 16 bytes per group
+        const HVX_VectorPred q_own = Q6_Q_and_QQn(Q6_Q_vsetq2_R(((ge - 1) % 8 + 1) * 16), Q6_Q_vsetq_R((gf % 8) * 16));
+        Q6_vmem_QRIV(q_own, &factx->vtcm_s_rowmax[vi], acc_m);
+        Q6_vmem_QRIV(q_own, &factx->vtcm_p_rowsum[vi], acc_s);
+    }
+}
+static void fa_softmax_tio_7(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 7); }
+static void fa_softmax_tio_5(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 5); }
 #endif
 
 // Serial m/l update + build_D.  Must run after softmax barrier (s_rowmax written by all threads).
@@ -1482,7 +1529,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
         return HTP_STATUS_NO_SUPPORT;
     }
 #ifdef HMX_FA_USE_EXP2_HF
-    if (octx->op_params[8] == 26) {  // variant 26: tile-order tensors, their shapes are read in fa-look.h
+    if (octx->op_params[8] >= 26) {  // variant 26 and up: tile-order tensors, their shapes are read in fa-look.h
         const int st = hmx_fa_look(octx);
         return st >= 0 ? st : HTP_STATUS_NO_SUPPORT;
     }

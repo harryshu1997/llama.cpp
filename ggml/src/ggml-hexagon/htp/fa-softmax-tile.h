@@ -209,6 +209,7 @@ FA_INLINE void fa_softmax_rowpair_tile(const HVX_Vector * s,
 //   s, p   : first vector of the group in column tile 0 (S in, P out)
 //   m_prev : running maxima of the grp row pairs, each alternating (even lanes = even row);  m_out: the new maxima
 // mode 5: integer exp2, no row sums (the matrix unit keeps them).  mode 9: timing ceiling (P = S, output wrong on purpose).
+// mode 8: timing probe, the maxima pass and then P = S.
 // mode 4 (grp 4 only): mode 5 with the row sums kept here, in f32, one widening multiply and two adds per P vector;
 //   sum_out: the grp row-pair sums, each alternating (even lanes = even row), fp16.
 // mode 7 (grp 4 only): as mode 4 with the sums in fp16, one add per P vector (26 adds deep per lane, then 5 folds).
@@ -262,6 +263,16 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
         }
         mx[j]    = Q6_Vhf_vmax_VhfVhf(m_prev[j], v);
         m_out[j] = mx[j];
+    }
+
+    if (mode == 8) {  // timing probe: the row maxima, then P = S (output wrong on purpose)
+        for (size_t t = 0; t < n_ct; ++t) {
+#pragma clang loop unroll(full)
+            for (int j = 0; j < grp; ++j) {
+                p[t * 16 + j] = Q6_V_vxor_VV(s[t * 16 + j], v_zero);
+            }
+        }
+        return;
     }
 
     for (size_t t = 0; t + 1 < n_ct; ++t) {
