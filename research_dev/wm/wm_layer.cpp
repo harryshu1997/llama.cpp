@@ -851,6 +851,56 @@ int main(int argc, char ** argv) {
         ggml_backend_free(be);
         return bad ? 7 : 0;
     }
+    if (check == 9) {  // pairs of steps: the same op with an f32 and with an fp16 tile-order residual (input or added), same data
+        int bad = 0;
+        const auto at = [](int64_t r, int64_t c, int64_t n) { return (size_t) (((r / 32) * (n / 32) + c / 32) * 1024 + (r % 32) / 2 * 64 + (c % 32) * 2 + (r & 1)); };
+        for (size_t i = 0; i + 1 < steps.size(); i += 2) {
+            for (int k = 0; k < GGML_MAX_SRC && outs[i]->src[k]; k++) {
+                ggml_tensor *        a = outs[i]->src[k], * b = outs[i + 1]->src[k];
+                std::vector<uint8_t> d(ggml_nbytes(a));
+                ggml_backend_tensor_get(a, d.data(), 0, d.size());
+                if (a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F16) {
+                    float *                  x = (float *) d.data();
+                    std::vector<ggml_fp16_t> t(ggml_nelements(b), 0);
+                    for (int64_t r = 0; r < a->ne[1]; r++) {
+                        for (int64_t c = 0; c < a->ne[0]; c++) {
+                            const ggml_fp16_t h = ggml_fp32_to_fp16(x[r * a->ne[0] + c]);
+                            t[at(r, c, a->ne[0])] = h, x[r * a->ne[0] + c] = ggml_fp16_to_fp32(h);
+                        }
+                    }
+                    ggml_backend_tensor_set(a, d.data(), 0, d.size());
+                    ggml_backend_tensor_set(b, t.data(), 0, t.size() * 2);
+                } else {
+                    ggml_backend_tensor_set(b, d.data(), 0, d.size());
+                }
+            }
+            const int64_t            n = outs[i]->ne[0], m = std::min(outs[i]->ne[1], outs[i + 1]->ne[1]);
+            const bool               tiles = outs[i]->type == GGML_TYPE_F16;
+            std::vector<uint8_t>     y(ggml_nbytes(outs[i]));
+            std::vector<ggml_fp16_t> z(ggml_nelements(outs[i + 1]));
+            ggml_backend_graph_compute(be, steps[i].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(outs[i], y.data(), 0, y.size());
+            ggml_backend_graph_compute(be, steps[i + 1].gf);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(outs[i + 1], z.data(), 0, z.size() * 2);
+            double err = 0, ref = 0, least = 0;
+            size_t nd = 0;
+            for (int64_t r = 0; r < m; r++) {
+                for (int64_t c = 0; c < n; c++) {
+                    const ggml_fp16_t h = z[at(r, c, n)], g = tiles ? ((ggml_fp16_t *) y.data())[at(r, c, n)] : ggml_fp32_to_fp16(((float *) y.data())[r * n + c]);
+                    const double      t = tiles ? ggml_fp16_to_fp32(g) : ((float *) y.data())[r * n + c], e = ggml_fp16_to_fp32(h) - t, l = ggml_fp16_to_fp32(g) - t;
+                    err += e * e, ref += t * t, least += l * l, nd += h != g;
+                }
+            }
+            const bool ok = ref > 0 && err == err && sqrt(err / ref) < 1e-3;  // rms error, relative; one fp16 rounding is 2e-4
+            bad += !ok;
+            printf("CHECK %s vs %s: %lld values, error %.3g (one fp16 rounding: %.3g), %.2f %% of the values are not the nearest fp16 value: %s\n", steps[i + 1].name.c_str(),
+                   steps[i].name.c_str(), (long long) (m * n), sqrt(err / ref), sqrt(least / ref), 100.0 * nd / (m * n), ok ? "OK" : "FAIL");
+        }
+        ggml_backend_free(be);
+        return bad ? 7 : 0;
+    }
     if (check == 1) {
         int bad = 0;
         for (size_t i = 0; i + 1 < steps.size(); i += 2) {

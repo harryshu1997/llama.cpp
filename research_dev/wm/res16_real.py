@@ -1,0 +1,120 @@
+"""Matrix-Game 2.0, real weights and a real picture, on the CPU: what does a coarser residual do?
+
+  real.py cond                 picture -> cond.pt (VAE + CLIP), once
+  real.py forced  BLOCKS       reference run in f32; beside it, on the reference's inputs and caches, one shadow residual
+                               stream per variant through all 30 layers: error by layer and of the model's output
+  real.py free V  BLOCKS       a run of its own in variant V: latents to lat_V.pt (errors feed into the next steps)
+Variants: residual / everything else.  ref f32/f32; r16 fp16/f32; rbf bf16/f32; p32 f32/fp16 (the phone now); p16 fp16/fp16; bfa bf16/bf16 (what the official code runs in, weights apart).
+"everything else fp16" = inputs and outputs of all linear layers of the block, weights fp16 in all variants.
+"""
+import os, sys, types, time
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+import torch, torch.nn.functional as F
+torch.set_num_threads(int(os.environ.get("T", "16")))
+REPO = "/mnt/data_h16t/zs89458/wm-a6000/src/Matrix-Game/Matrix-Game-2"; CK = "/mnt/data_h16t/zs89458/wm-a6000/models/Matrix-Game-2.0"
+TAG = os.environ.get("TAG", ""); HERE = os.path.dirname(os.path.abspath(__file__)); os.chdir(REPO); sys.path.insert(0, REPO); sys.dont_write_bytecode = True
+def fa(q, k, v, *a, **kw):  # flash_attn: [B, L, heads, C]
+    return F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
+stub = types.ModuleType("flash_attn"); stub.flash_attn_func = fa; import importlib.machinery; stub.__spec__ = importlib.machinery.ModuleSpec("flash_attn", None); sys.modules["flash_attn"] = stub
+torch.cuda.current_device = lambda: "cpu"
+import wan.modules.causal_model as cm, wan.modules.model as mm, wan.modules.attention as at, wan.modules.action_module as am
+at_new = lambda q, k, v, *a, **kw: fa(q, k, v)
+for m in (cm, mm, at, am):
+    for n in ("attention", "flash_attention", "flash_attn_func"):
+        if hasattr(m, n): setattr(m, n, at_new)
+from omegaconf import OmegaConf
+cfg = OmegaConf.load("configs/inference_yaml/inference_universal.yaml")
+what = sys.argv[1]
+if what == "cond":
+    from PIL import Image
+    from torchvision.transforms import v2
+    from wan.vae.wanx_vae import get_wanx_vae_wrapper
+    from utils.conditions import Bench_actions_universal
+    import wan.vae.wanx_vae_src.clip as vc, wan.vae.wanx_vae_src.attention as va
+    for m in (vc, va):
+        for n in ("attention", "flash_attention"):
+            if hasattr(m, n): setattr(m, n, at_new)
+    nf = 9; torch.manual_seed(0)
+    img = Image.open("demo_images/universal/%s.png" % os.environ.get("IMG", "0000") + "").convert("RGB"); w, h = img.size; th, tw = 352, 640
+    nw, nh = (w, int(w * th / tw)) if h / w > th / tw else (int(h * tw / th), h)
+    img = img.crop(((w - nw) / 2, (h - nh) / 2, (w + nw) / 2, (h + nh) / 2))
+    x = v2.Compose([v2.Resize(size=(352, 640), antialias=True), v2.ToTensor(), v2.Normalize(mean=[0.5] * 3, std=[0.5] * 3)])(img)[None, :, None].float()
+    vae = get_wanx_vae_wrapper(CK, torch.float32); vae.requires_grad_(False); vae.eval()
+    with torch.no_grad():
+        c = vae.encode(torch.cat([x, torch.zeros_like(x).repeat(1, 1, 4 * (nf - 1), 1, 1)], 2), device="cpu", tiled=True, tile_size=[44, 80], tile_stride=[23, 38])
+        mask = torch.ones_like(c); mask[:, :, 1:] = 0; ctx = vae.clip.encode_video(x)
+    a = Bench_actions_universal((nf - 1) * 4 + 1)
+    torch.save(dict(cond_concat=torch.cat([mask[:, :4], c], 1).float(), visual_context=ctx.float(), mouse_cond=a["mouse_condition"][None].float().cpu(),
+                    keyboard_cond=a["keyboard_condition"][None].float().cpu()), HERE + "/cond%s.pt" % TAG)
+    print("cond ok", c.shape, ctx.shape); sys.exit()
+
+H = lambda t: t.to(torch.float16).to(torch.float32)
+B = lambda t: t.to(torch.bfloat16).to(torch.float32)
+VAR = dict(ref=(None, False), r16=(H, False), rbf=(B, False), p32=(None, True), p16=(H, True), bfa=(B, B))
+ops16 = [False]
+def step(b, x, v, kw):
+    """one layer of variant v: the block's forward with the residual rounded after every add"""
+    R, ops16[0] = VAR[v]; R = R or (lambda t: t)
+    e, gs = kw["e"], kw["grid_sizes"]; nfr, fl = e.shape[1], x.shape[1] // e.shape[1]
+    e = (b.modulation.unsqueeze(1) + e).chunk(6, dim=2); un = lambda t: t.unflatten(1, (nfr, fl))
+    y = b.self_attn((un(b.norm1(x)) * (1 + e[1]) + e[0]).flatten(1, 2), kw["seq_lens"], gs, kw["freqs"], kw["block_mask"], kw["kv_cache"], kw["current_start"], kw["cache_start"])
+    x = R(x + (un(y) * e[2]).flatten(1, 2)); mid = x
+    x = R(x + b.cross_attn(b.norm3(x), kw["context"], crossattn_cache=kw["crossattn_cache"]))
+    if b.action_model is not None:  # two adds inside, rounded once here
+        ops, ops16[0] = ops16[0], False
+        x = R(b.action_model(x, gs[0], gs[1], gs[2], kw["mouse_cond"], kw["keyboard_cond"], kw["block_mask_mouse"], kw["block_mask_keyboard"], is_causal=True,
+              kv_cache_mouse=kw["kv_cache_mouse"], kv_cache_keyboard=kw["kv_cache_keyboard"], start_frame=kw["current_start"] // fl,
+              use_rope_keyboard=kw["use_rope_keyboard"], num_frame_per_block=kw["num_frame_per_block"]))
+        ops16[0] = ops
+    y = b.ffn((un(b.norm2(x)) * (1 + e[4]) + e[3]).flatten(1, 2))
+    x = R(x + (un(y) * e[5]).flatten(1, 2)); ops16[0] = False
+    return x
+
+from utils.wan_wrapper import WanDiffusionWrapper
+from pipeline import CausalInferencePipeline
+from safetensors.torch import load_file
+g = WanDiffusionWrapper(**cfg.model_kwargs, is_causal=True); g.load_state_dict(load_file(CK + "/base_distilled_model/base_distill.safetensors"))
+g = g.to(torch.float32).eval().requires_grad_(False)
+for b in g.model.blocks:
+    for m in (b.self_attn, b.cross_attn, b.ffn):
+        for l in m.modules():
+            if isinstance(l, torch.nn.Linear):
+                l.weight.data = H(l.weight.data)
+                l.register_forward_pre_hook(lambda l, a: ((ops16[0] if callable(ops16[0]) else H)(a[0]),) if ops16[0] else None)
+                l.register_forward_hook(lambda l, a, o: (ops16[0] if callable(ops16[0]) else H)(o) if ops16[0] else None)
+pipe = CausalInferencePipeline(cfg, device="cpu", generator=g, vae_decoder=lambda x, *c: (x.float()[:, :1, :1], list(c)))
+nb = int(sys.argv[-1]); mode = sys.argv[2] if what == "free" else None; state = {}; stats = []; t0 = time.time(); npass = [0]
+vs = [v for v in VAR if v not in ("ref", "bfa")]
+def err(a, r): return float((a - r).double().norm() / r.double().norm())
+def patch(i, b):
+    def fwd(x, **kw):
+        kw.setdefault("cache_start", None)
+        if what == "free":
+            if i == 0 and VAR[mode][0]: x = VAR[mode][0](x)
+            return step(b, x, mode, kw)
+        go = npass[0] in SHADOW
+        if go:
+            for v in vs:
+                if i == 0: state[v] = (VAR[v][0] or (lambda t: t))(x)
+                state[v] = step(b, state[v], v, kw)
+        y = step(b, x, "ref", kw)
+        rms = y.pow(2).mean(-1).sqrt()
+        stats.append((npass[0], i, float(y.abs().max()), float(rms.median()), float(rms.max()), *[err(state[v], y) if go else 0 for v in vs]))
+        return y
+    b.forward = fwd
+for i, b in enumerate(g.model.blocks): patch(i, b)
+SHADOW = {4 * nb - 4, 4 * nb - 3, 4 * nb - 2, 4 * nb - 1} | {2}
+hf = g.model.head.forward
+def head(x, e):
+    y = hf(x, e)
+    if what == "forced" and npass[0] in SHADOW: print("pass", npass[0], "output error", {v: "%.2e" % err(hf(state[v], e), y) for v in vs}, flush=True)
+    print("pass", npass[0], "done %.0f s" % (time.time() - t0), flush=True); npass[0] += 1
+    return y
+g.model.head.forward = head
+c = torch.load(HERE + "/cond%s.pt" % TAG); torch.manual_seed(0); noise = torch.randn(1, 16, 3 * nb, 44, 80)
+with torch.no_grad(): lat = pipe.inference(noise=noise, conditional_dict=c, return_latents=True, mode="universal")
+torch.save(lat, f"{HERE}/lat{TAG}_{mode or 'ref'}.pt")
+if stats:
+    torch.save(stats, HERE + "/stats.pt"); print("largest |residual| over all passes", max(s[2] for s in stats))
+    print("layer | max | median rms | " + " | ".join(vs) + "   (last pass with t = 333 of the last block)")
+    for s in [s for s in stats if s[0] == 4 * nb - 2]: print(s[1], "| %.1f | %.2f |" % (s[2], s[3]), " | ".join("%.2e" % q for q in s[5:]))

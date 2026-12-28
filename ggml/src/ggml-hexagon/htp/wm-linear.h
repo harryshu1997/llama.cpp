@@ -18,9 +18,11 @@
 //       keys in (fa-look.h, variant 26); the column block must be a multiple of 64. With op_params[2] > op_params[1]
 //       only the columns [op_params[1], op_params[2]) are transposed (whole column blocks; the k part of a merged
 //       q, k, v projection) and bit 16 may be set: the other column blocks leave through the transfer engine
-//  128  f32 output: the store adds the residual = the op's last source (src[2]; fused MLP: src[3])
+//  128  f32 output: the store adds the residual = the op's last source (src[2]; fused MLP: src[3]). With 4 and 16 (not
+//       in the fused MLP) output and residual are fp16 in tile order: half the bytes, one more fp16 rounding per add
 //  256  f32 input: RMS norm of every row inside the input conversion (epsilon = op_params[0], float bits), so the norm
-//       before a projection needs no pass of its own; not with depth slabs (the conversion must see the whole row)
+//       before a projection needs no pass of its own; not with depth slabs (the conversion must see the whole row).
+//       With 2 (not in the fused MLP): the same norm on an fp16 input in tile order
 // 1024  (alone) hand-off with another engine (wm_handoff below)
 //  512  a whole transformer layer as one op (wm_layer below): its params and sources are described there
 // 4096, 8192  timing probes (g_wm_probe below)
@@ -394,6 +396,38 @@ static void wm_ores_fn(unsigned int n, unsigned int i, void * data) {
     }
 }
 
+// fp16 output in tile order with an fp16 residual (layout bits 128 + 4 + 16): each thread fetches the residual one row
+// tile ahead, adds it to the chunk's tiles in place and sends them out.
+static void wm_tres_fn(unsigned int n, unsigned int i, void * data) {
+    const wm_ores_job_t * a = (const wm_ores_job_t *) data;
+    const wm_out_t *      o = a->o;
+    wm_dma_t              own = { o->ctx->dma[i], 0, 0 };
+    wm_dma_t *            d   = i == 0 ? o->d : &own;
+    const uint32_t        n_rt = hmx_ceil_div(a->n_rows, 32), s0 = n_rt * i / n, s1 = n_rt * (i + 1) / n;
+    const size_t          row = (size_t) (a->cols / 32) * WM_TILE, stride = (size_t) o->n_tiles * WM_TILE, nv = row / sizeof(HVX_Vector);
+    uint8_t * const       buf = (uint8_t *) o->ores + (size_t) i * 2 * row;
+#define WM_TR_BUF(s)   (buf + (size_t) (((s) - s0) % 2) * row)
+#define WM_TR_FETCH(s) wm_push(d, WM_TR_BUF(s), a->dst + (size_t) (s) * stride + g_mm_res, row, row, row, 1)
+    uint32_t seq = s0 < s1 ? WM_TR_FETCH(s0) : 0;
+    for (uint32_t s = s0; s < s1; ++s) {
+        HVX_Vector *       t = (HVX_Vector *) ((uint8_t *) (uintptr_t) a->tiles + (size_t) s * row);
+        const HVX_Vector * b = (const HVX_Vector *) WM_TR_BUF(s);
+        wm_wait(d, seq);
+        if (s + 1 < s1) {
+            seq = WM_TR_FETCH(s + 1);
+        }
+        for (size_t v = 0; v < nv; ++v) {
+            t[v] = Q6_Vhf_vadd_VhfVhf(t[v], b[v]);
+        }
+        wm_push(d, a->dst + (size_t) s * stride, t, row, row, row, 1);
+    }
+#undef WM_TR_BUF
+#undef WM_TR_FETCH
+    if (i) {
+        wm_drain(&own);  // thread 0's rows: as with the other output tiles that leave through the caller's engine
+    }
+}
+
 // One column chunk of a row block leaves fast memory: rows [mr, mr + n_rows), columns [c0, c0 + cols)
 static void wm_store(const wm_out_t * o, __fp16 * tiles, uint32_t mr, uint32_t n_rows, uint32_t c0, uint32_t cols) {
     const uint32_t n_rt = hmx_ceil_div(n_rows, 32), n_ct = cols / 32;
@@ -417,6 +451,16 @@ static void wm_store(const wm_out_t * o, __fp16 * tiles, uint32_t mr, uint32_t n
     }
     uint8_t * dst = (uint8_t *) o->dst->data + ((size_t) (mr / 32) * o->n_tiles + c0 / 32) * WM_TILE;
     const bool tr = c0 >= o->tr0 && c0 < o->tr1;
+    if (o->ores) {
+        wm_ores_job_t job = { o, tiles, dst, n_rows, cols };
+        const int     n   = hex_smin(o->n_threads, (int) n_rt);
+        if (n < 2) {
+            wm_tres_fn(1, 0, &job);
+        } else {
+            worker_pool_run_func(o->ctx->worker_pool, wm_tres_fn, &job, n);
+        }
+        return;
+    }
     if (!o->out_dma || tr) {
         wm_vec_pass(o->ctx, tiles, dst, n_rt, (size_t) n_ct * 16, (size_t) n_ct * 16, (size_t) o->n_tiles * 16, tr ? 2 : o->act, o->n_threads);
         g_tb[1] += (uint64_t) n_rt * n_ct * WM_TILE;
@@ -447,10 +491,10 @@ static bool wm_tensor_ok(const struct htp_tensor * t, bool tiles, uint32_t cols)
         return -1;                \
     } while (0)
 
-// Layout bit 128 (f32 output, width a multiple of 32): the output store adds the residual, the op's last source (f32,
+// Layout bit 128 (width a multiple of 32): the output store adds the residual, the op's last source (type and
 // shape of dst), so the add after a projection needs no pass of its own. Sets g_mm_res; the op clears it when done.
 static int wm_res_on(const struct htp_tensor * res, const struct htp_tensor * dst, bool out_t) {
-    if (out_t || !res || res->type != HTP_TYPE_F32 || !res->data || res->data == dst->data || res->data % 128 || dst->data % 128 || dst->ne[0] % 32 ||
+    if (!res || res->type != (out_t ? HTP_TYPE_F16 : HTP_TYPE_F32) || !res->data || res->data == dst->data || res->data % 128 || dst->data % 128 || dst->ne[0] % 32 ||
         res->ne[0] != dst->ne[0] || res->ne[1] != dst->ne[1] || res->nb[1] != dst->nb[1]) {
         return -1;
     }
@@ -486,7 +530,7 @@ typedef struct {
     const uint8_t *      src;     // its first f32 row
     size_t               stride;  // bytes from row to row
     uint32_t             r0, r1, n_rows, k;  // even r0, r1; rows from n_rows on are zeros
-    float *              a32;     // per thread HTP_MM_DMA_ACT_MULTIPLIER rows of k
+    float *              a32;     // per thread HTP_MM_DMA_ACT_MULTIPLIER rows of k; NULL = fp16 input in tile order (wm_tnorm_fn)
     float                norm_eps;
 } wm_conv_job_t;
 
@@ -526,15 +570,62 @@ static void wm_conv_fn(unsigned int n, unsigned int i, void * data) {
 #undef WM_CV_FETCH
 }
 
+// RMS norm of the rows of one row tile in place (fp16, tile order): the steps of mm_rms_norm_row2, a row pair per vector
+static __attribute__((noinline)) void wm_norm_tiles(HVX_Vector * t, uint32_t k, float eps) {
+    const uint32_t   nc  = k / 32;
+    const HVX_Vector one = hvx_vec_splat_f16(1.0), inv = hvx_vec_inverse_f32(hvx_vec_splat_f32((float) k)), e = hvx_vec_splat_f32(eps);
+    for (uint32_t j = 0; j < 16; ++j) {
+        HVX_Vector s0 = Q6_V_vzero(), s1 = Q6_V_vzero();
+        for (uint32_t c = 0; c < nc; ++c) {
+            const HVX_VectorPair q = Q6_Wqf32_vmpy_VhfVhf(t[c * 16 + j], t[c * 16 + j]);
+            s0 = Q6_Vqf32_vadd_Vqf32Vqf32(s0, Q6_V_lo_W(q));
+            s1 = Q6_Vqf32_vadd_Vqf32Vqf32(s1, Q6_V_hi_W(q));
+        }
+        s0 = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(s0)), inv);
+        s1 = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(s1)), inv);
+        const HVX_Vector k0 = Q6_Vqf32_vadd_VsfVsf(hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s0, e))), Q6_V_vzero());
+        const HVX_Vector k1 = Q6_Vqf32_vadd_VsfVsf(hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s1, e))), Q6_V_vzero());
+        for (uint32_t c = 0; c < nc; ++c) {
+            const HVX_VectorPair q = Q6_Wqf32_vmpy_VhfVhf(t[c * 16 + j], one);
+            t[c * 16 + j] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(q), k1), Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(q), k0)));
+        }
+    }
+}
+
+// wm_conv_fn for an fp16 input in tile order: row tiles go straight to their place and are normalised there. r0, r1 are
+// multiples of 32, stride = bytes from row tile to row tile.
+static void wm_tnorm_fn(unsigned int n, unsigned int i, void * data) {
+    const wm_conv_job_t * a = (const wm_conv_job_t *) data;
+    if (n > 1 && i == 0) {
+        return;
+    }
+    const uint32_t nw = n > 1 ? n - 1 : 1, r1 = hex_smin(a->r1, hex_align_up(a->n_rows, 32)) / 32;
+    const size_t   row = (size_t) (a->k / 32) * WM_TILE;
+    dma_queue *    q  = a->ctx->dma[i];
+#define WM_TN_FETCH(r) dma_queue_push(q, dma_make_ptr((uint8_t *) a->dst + (size_t) (r) * row, a->src + (size_t) (r) * a->stride), row, row, row, 1)
+    uint32_t r = a->r0 / 32 + (n > 1 ? i - 1 : 0);
+    if (r < r1) {
+        WM_TN_FETCH(r);
+    }
+    for (; r < r1; r += nw) {
+        dma_queue_pop(q);
+        if (r + nw < r1) {
+            WM_TN_FETCH(r + nw);
+        }
+        wm_norm_tiles((HVX_Vector *) ((uint8_t *) a->dst + (size_t) r * row), a->k, a->norm_eps);
+    }
+#undef WM_TN_FETCH
+}
+
 // The share of the next block that belongs to column chunk i of cnt, in pieces that give every thread some rows (a pool
 // call costs a few us); returns the rows converted so far. Not inlined: it would cost the chunk loop its registers.
 static __attribute__((noinline)) uint32_t wm_conv_piece(wm_conv_job_t job, uint32_t i, uint32_t cnt, int n_threads) {
     const uint32_t all = hex_align_up(job.n_rows, 32);
-    job.r1 = i + 1 < cnt ? hex_align_up(all * (i + 1) / cnt, 2) : all;
+    job.r1 = i + 1 < cnt ? hex_align_up(all * (i + 1) / cnt, job.a32 ? 2 : 32) : all;
     if (job.r1 - job.r0 < 8 * (uint32_t) (n_threads - 1) && (i + 1 < cnt || job.r1 == job.r0)) {
         return job.r0;
     }
-    worker_pool_run_func(job.ctx->worker_pool, wm_conv_fn, &job, n_threads);
+    worker_pool_run_func(job.ctx->worker_pool, job.a32 ? wm_conv_fn : wm_tnorm_fn, &job, n_threads);
     return job.r1;
 }
 
@@ -560,8 +651,12 @@ static int wm_linear(struct htp_ops_context * octx) {
     const uint32_t m  = in_t && !out_t ? dst->ne[1] : x->ne[1];  // rows to compute (tile-order tensors are padded to 32)
     const uint32_t mc = (uint32_t) g_mm_mc, nc = convert ? n : (uint32_t) g_mm_nc, ks = g_mm_ks > 1 ? (uint32_t) g_mm_ks : 1;
     const float norm_eps = wm_norm_eps(octx);
-    if ((lay & 256) && (in_t || convert || ks > 1 || !(norm_eps > 0))) {
-        WM_FAIL("wm-linear: the fused norm needs an f32 input, one depth slab and an epsilon");
+    const bool norm_t = in_t && (lay & 256), res_t = out_t && (lay & 128);  // fp16 residual stream in tile order
+    if ((lay & 256) && (convert || ks > 1 || !(norm_eps > 0))) {
+        WM_FAIL("wm-linear: the fused norm needs one depth slab and an epsilon");
+    }
+    if (res_t && (!out_dma || tr || convert || g_mm_act)) {
+        WM_FAIL("wm-linear: an fp16 residual needs layout bit 16, no transposed columns and no activation");
     }
     if (!mc || !nc || mc % 32 || nc % 32 || nc > n || k % (32 * ks) || (in_t && x->ne[1] < hex_align_up(m, 32)) || (convert && (m & 1)) ||
         (out_t && dst->ne[1] < hex_align_up(m, 32)) || (!out_t && dst->ne[1] != m)) {
@@ -580,9 +675,11 @@ static int wm_linear(struct htp_ops_context * octx) {
     const size_t w_size = (size_t) nc * ksz * sizeof(__fp16), a_size = (size_t) mc * ksz * sizeof(__fp16);
     const size_t o_size = (size_t) mc * nc * sizeof(__fp16);
     // f32 input, several row blocks: when a second input buffer fits, the next block is converted during this one
-    const bool   conv2  = !in_t && !convert && ks == 1 && m > mc && n_threads > 1 &&
-                       2 * w_size + 2 * a_size + n_out * o_size + 3 * WM_TILE + ((lay & 128) ? (size_t) n_threads * 2 * WM_OR * nc * sizeof(float) : 0) +
-                               (size_t) n_threads * HTP_MM_DMA_ACT_MULTIPLIER * k * sizeof(float) <= ctx->vtcm_size;
+    // residual rows in fast memory, per thread: 2 x WM_OR f32 rows or 2 fp16 row tiles of a chunk
+    const size_t ores_size = !(lay & 128) ? 0 : (size_t) n_threads * 2 * nc * (res_t ? 32 * sizeof(__fp16) : WM_OR * sizeof(float));
+    const bool   conv2  = (!in_t || norm_t) && !convert && ks == 1 && m > mc && n_threads > 1 &&
+                       2 * w_size + 2 * a_size + n_out * o_size + 3 * WM_TILE + ores_size +
+                               (in_t ? 0 : (size_t) n_threads * HTP_MM_DMA_ACT_MULTIPLIER * k * sizeof(float)) <= ctx->vtcm_size;
     const uint32_t n_act = ahead || conv2 ? 2 : 1;
     uint8_t *    p      = (uint8_t *) ctx->vtcm_base;
     __fp16 *     w_til[2], * a16[2] = { NULL, NULL };
@@ -621,7 +718,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     __fp16 * const out    = (__fp16 *) vtcm_seq_alloc(&p, (size_t) n_out * o_size);
     __fp16 * const eye    = (__fp16 *) vtcm_seq_alloc(&p, WM_TILE);
     __fp16 * const scales = (__fp16 *) vtcm_seq_alloc(&p, 256);
-    float * const  ores   = (lay & 128) ? (float *) vtcm_seq_alloc(&p, (size_t) n_threads * 2 * WM_OR * nc * sizeof(float)) : NULL;
+    float * const  ores   = ores_size ? (float *) vtcm_seq_alloc(&p, ores_size) : NULL;
     const int      act_threads = wm_act_threads(ctx, p, n_threads, ksz);
     float * const  a32    = in_t ? NULL : (float *) vtcm_seq_alloc(&p, hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * ksz * sizeof(float), WM_TILE));
     if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size || (ks > 1 && in_t && cnt < 3)) {  // slabs + look-ahead need 3 column chunks
@@ -629,7 +726,7 @@ static int wm_linear(struct htp_ops_context * octx) {
                 (size_t) ctx->vtcm_size, m, k, n, mc, nc, ks);
     }
     if ((lay & 128) && wm_res_on(octx->src[2], dst, out_t)) {
-        WM_FAIL("wm-linear: the residual does not fit the f32 output");
+        WM_FAIL("wm-linear: the residual does not fit the output");
     }
     wm_eye(eye);
     hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
@@ -665,7 +762,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     } while (0)
 
     wm_lap_t = hex_get_cycles();
-    if (in_t) {
+    if (in_t && !norm_t) {
         if (ahead) {
             a_seq[0] = WM_A(0);
         }
@@ -690,7 +787,7 @@ static int wm_linear(struct htp_ops_context * octx) {
                 have_prev = false;
             }
             wm_drain(&d);
-            if (in_t) {
+            if (in_t && !norm_t) {
                 wm_wait(&d, WM_A(t));  // its first weight chunk was fetched ahead
                 WM_LAP(2);
             } else {
@@ -706,10 +803,15 @@ static int wm_linear(struct htp_ops_context * octx) {
                     hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_pre_fn, &preq));
                     n_pre = preq.n;
                 }
-                g_mm_norm_eps = norm_eps;
-                transfer_activation_chunk_threaded(ctx, a16[0], (const float *) xd + (size_t) WM_MR(t) * x_stride + (size_t) s * ksz, n_rows, ksz,
-                                                   x_stride, act_threads, ksz, a32);
-                g_mm_norm_eps = 0;
+                if (norm_t) {
+                    const wm_conv_job_t cj = { ctx, a16[0], xd + (size_t) (WM_MR(t) / 32) * x_rt * WM_TILE, (size_t) x_rt * WM_TILE, 0, 0, n_rows, k, NULL, norm_eps };
+                    wm_conv_piece(cj, 0, 1, n_threads);
+                } else {
+                    g_mm_norm_eps = norm_eps;
+                    transfer_activation_chunk_threaded(ctx, a16[0], (const float *) xd + (size_t) WM_MR(t) * x_stride + (size_t) s * ksz, n_rows, ksz,
+                                                       x_stride, act_threads, ksz, a32);
+                    g_mm_norm_eps = 0;
+                }
                 WM_LAP(0);
                 if (pre_job) {
                     hmx_queue_pop(ctx->hmx_queue);
@@ -739,7 +841,7 @@ static int wm_linear(struct htp_ops_context * octx) {
                 if (i + 1 >= n_pre) {
                     w_seq[(g + 1) % 2] = WM_W(t, i + 1, (g + 1) % 2);
                 }
-            } else if ((in_t || conv2) && t + 1 < n_t) {
+            } else if (((in_t && !norm_t) || conv2) && t + 1 < n_t) {
                 w_seq[(g + 1) % 2] = WM_W(t + 1, 0, (g + 1) % 2);
             }
             if (ahead && i == 0 && t + 1 < n_t) {
@@ -752,7 +854,8 @@ static int wm_linear(struct htp_ops_context * octx) {
             }
             if (conv2 && t + 1 < n_t) {
                 // its buffer is free: the last job of block t - 1 was waited for above
-                const wm_conv_job_t cj = { ctx, a16[(t + 1) % 2], xd + (size_t) WM_MR(t + 1) * x->nb[1], x->nb[1], i ? n_conv : 0, 0, WM_ROWS(t + 1), k, a32, norm_eps };
+                const size_t        xs = norm_t ? (size_t) x_rt * WM_TILE : x->nb[1];
+                const wm_conv_job_t cj = { ctx, a16[(t + 1) % 2], xd + (size_t) (norm_t ? WM_MR(t + 1) / 32 : WM_MR(t + 1)) * xs, xs, i ? n_conv : 0, 0, WM_ROWS(t + 1), k, a32, norm_eps };
                 WM_LAP(5);
                 n_conv = wm_conv_piece(cj, i, cnt, n_threads);
                 WM_LAP(0);
@@ -838,7 +941,7 @@ static int wm_mlp(struct htp_ops_context * octx) {
         WM_FAIL("wm-mlp: fast memory overflow: used %zu budget %zu, mc %u nc %u / %u slabs %u", (size_t) (p - (uint8_t *) ctx->vtcm_base),
                 (size_t) ctx->vtcm_size, mc, nc1, nc2, ks);
     }
-    if ((lay & 128) && wm_res_on(octx->src[3], dst, out_t)) {
+    if ((lay & 128) && (out_t || wm_res_on(octx->src[3], dst, out_t))) {
         WM_FAIL("wm-mlp: the residual does not fit the f32 output");
     }
     wm_eye(eye);

@@ -816,3 +816,46 @@ the other 15 are fine) - fill the matrix with that value first; a loop over the 
 of cooperative matrices are refused (-13).
 
 Back to back (heat) not measured for one copy; step 19 with two copies lost after 10 s and this GPU part is no faster.
+
+## Step 21: residual stream in fp16 (changes the output; an option, not the default)
+
+The user asked for a test (speed and error); whether to use it is open. The default stays `steps/mg2_fuse12.txt` (fp32
+residual); the fp16 form is `steps/mg2_r16.txt`. Kernel: layout bits 128 + 4 + 16 add an fp16 residual in tile order to
+the output tiles, 256 + 2 normalise an fp16 tile-order input in place. The fp32 paths give the same bits as before
+(Matrix-Game steps and the Waypoint layer).
+
+Speed, Matrix-Game layer, OnePlus 15, NPU alone:
+
+| | fp32 residual | fp16 residual |
+|---|---|---|
+| cold, median of 4 runs each, alternating | 15.33 ms | 14.40 ms (-6.0 %) |
+| o / xo / xq | 0.92 / 0.91 / 0.71 | 0.69 / 0.68 / 0.60 |
+| down / up / q k v | 3.54 / 3.15 / 1.70 | 3.29 / 3.12 / 1.67 |
+| back to back (whole layer as one graph, wall time), 0 - 5 s | 19.59 | 19.05 (-2.8 %) |
+| 40 - 45 s | 22.24 | 21.62 (-2.8 %) |
+| 55 - 60 s | 23.67 | 23.07 (-2.5 %) |
+| passes in 60 s | 2,728 | 2,780 (+1.9 %) |
+
+Back to back: two runs each in the order fp32, fp16, fp16, fp32, start at 38.4 - 39.5 C.
+Error of one op against its fp32 form (`WM_CHECK=9`, `steps/check_r16.txt`): 2.1e-4 = one fp16 rounding; the ops that only
+read the residual 2.3e-5.
+
+Error in the real model (`res16_real.py`: Matrix-Game 2.0 weights, two pictures of its repository, 3 blocks of 3 denoising
+steps, simulated on the server's CPU; the phone's arithmetic = fp16 inputs and outputs of the linear layers):
+- Range: the largest residual value of 12 passes x 30 layers is 1,072 (picture 1); fp16 ends at 65,504.
+- One pass on the exact run's inputs, error of the model's output: fp32 residual 0.05 - 0.12 %, fp16 residual 0.14 - 0.28 %,
+  bf16 residual with everything else exact 1.1 - 2.1 %. It grows over the layers from 4e-4 to 1.8e-3 and does not run away.
+- Whole runs, errors feeding into the next steps, against exact fp32:
+
+| | latents after block 1 / 2 / 3 | frames, PSNR in dB |
+|---|---|---|
+| picture 1, fp32 residual (now) | 0.1 / 0.2 / 2.9 % | 56.9 / 52.5 / 32.6 |
+| picture 1, fp16 residual | 0.3 / 0.5 / 4.2 % | 52.2 / 47.3 / 29.9 |
+| picture 1, all bf16 (the official code's precision) | 3.1 / 7.8 / 31 % | 33.1 / 25.6 / 16.3 |
+| picture 2, fp32 residual (now) | 0.1 / 0.6 / 0.3 % | 63.9 / 53.2 / 55.9 |
+| picture 2, fp16 residual | 0.3 / 1.5 / 0.9 % | 56.6 / 47.5 / 48.3 |
+| picture 2, all bf16 | 1.7 / 6.2 / 4.2 % | 44.1 / 35.8 / 36.2 |
+
+A mix with fp32 in some layers was not tried: the error comes a little from every layer. Not covered: more than 3 blocks,
+other pictures, the model's own scale and shift around the norm (the phone's test layer has an RMS norm only), the action
+module's inner add (rounded once after both adds). The attention's own error is not part of the simulation.
