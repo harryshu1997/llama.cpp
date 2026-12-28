@@ -544,3 +544,128 @@ tokens its work items are too few to fill it (the full-rate figure, 3.25 TFLOP/s
 Row split of Matrix-Game (derived, not run): NPU 16.3 ms and GPU about 126 ms (sum of ops) give 1.13x if neither
 slowed the other; the NPU lost 1.7 - 4.2 % next to this small GPU load with on-chip weights and 7 - 16 % next to
 matmuls that read ordinary memory (earlier section): 1.06x to 0.99x.
+
+## How far the GPU is from its limit (`gpu/clshape.c`, `gpu/vk/`): the matrix extension doubles it
+
+OnePlus 15 (Adreno 840), GPU alone, nobody else on the phone, GPU timeouts 0. All measured. Shape "up" = 2,640 rows
+x 1,536 inputs x 8,960 outputs, "down" = 2,640 x 8,960 x 1,536 (Matrix-Game feed-forward).
+
+Where the OpenCL tile kernel (12 x 8 outputs per work item, fp16 sums) loses half of the 6.5 TFLOP/s arithmetic
+peak, up shape, parts removed one at a time (`ABL`):
+
+| removed | ms | TFLOP/s |
+|---|---|---|
+| nothing | 21.75 | 3.34 |
+| output writes | 21.61 | 3.36 |
+| weight loads | 16.67 | 4.36 |
+| activation loads | 17.74 | 4.10 |
+| both loads | 15.50 | 4.69 |
+| loads and writes (arithmetic of this kernel only) | 14.08 | 5.16 |
+| fp32 sums instead of fp16 | 80.05 | 0.91 |
+
+Of 21.75 ms: 11.2 ms is arithmetic at the peak, 2.9 ms the kernel's own form (96 running sums chained through 128
+registers), 6.3 ms operand loads, 0.1 ms writes. Work groups are full from 384 rows on (3.25 - 3.37 TFLOP/s flat).
+This kernel form ends at 3.3 - 3.4.
+
+The driver reports `VK_KHR_cooperative_matrix` (`vk/vkcoop.c`: fp16 tiles 64 x {16, 32, 64}, 16 inputs per step, one
+subgroup of 64 per tile). `vk/mm.comp` + `vk/vkmm.c` (host wall time, submit to idle; self-check with exact integers
+passes; error against double 5.6e-3 up, 1.4e-2 down, the same as the OpenCL kernel):
+
+| shape | OpenCL tile | matrix extension, one dispatch | in pieces of 8 row tiles | rows-first order |
+|---|---|---|---|---|
+| up | 21.74 ms (3.34) | 19.9 ms (3.72) | 11.96 ms (6.19); 8 x 16 tiles: 11.62 (6.37) | 12.51 (5.91) |
+| down | 22.13 ms (3.28) | 12.63 ms (5.86) | 13.12 (5.64) | 12.26 (6.04) |
+| 2,640 x 1,536 x 1,536 | | 3.0 - 3.2 ms (3.9 - 4.2) | | |
+
+One big dispatch of the up shape walks the output columns first and reads the activations again per tile; pieces of
+512 rows (`VK_ROWS=8`) or the other order (`-DSWAP`) fix it. Tiles 64 x 32 and 64 x 16 are slow (1.66 / 0.93). So a
+matrix product on this GPU reaches 6.2 - 6.4 TFLOP/s, 1.9x the best kernel before. Other paths the driver reports:
+`VK_ARM_tensors` without a graph extension and `VK_QCOM_tile_memory_heap` (render passes) are no compute paths; the
+int8 matrix tiles change results (not tried).
+
+Few rows (OpenCL kernel, kernel time):
+
+| rows | 12 | 24 | 48 | 96 | 192 | 384 |
+|---|---|---|---|---|---|---|
+| down, plain | 1.86 | 1.87 | 2.14 | 2.44 | 2.51 | 3.44 |
+| down, inputs in 16 segments, work group 64 x 1 | 0.40 | 0.44 | 0.52 | 0.96 | 1.86 | 3.68 |
+| up, plain | 0.69 | 0.75 | 0.76 | 0.90 | 1.67 | 3.25 |
+
+The 2 ms at few rows is one work item walking its 8,960 inputs in series (2,240 steps of 0.83 us) while the GPU is
+not full (3,072 work items at 192 rows). It is not start-up (3 or 20 ms idle before every run: kernel time
+unchanged, 2.40 / 2.40 / 2.44 ms at 96 rows; the host's wait grows by 0.6 - 0.9 ms) and not the weights (segments
+read the same weights with 16x the work items). The matrix extension at 64 / 128 / 256 / 448 rows: up 0.70 / 1.07 /
+1.36 / 2.27 ms, down 0.99 / 0.90 / 1.65 ms.
+
+Attention on this path, per head: QK (2,640 x 128 x 5,248) 1.05 ms, PV (2,640 x 5,280 x 128) 0.98 ms, 3.4 - 3.7
+TFLOP/s: 12 heads = 24.4 ms for the two products without the softmax (per head measured, x 12 derived); the OpenCL
+attention took 36 ms, the NPU takes 4.0. Products with 128 inputs or outputs load and store every 8 steps.
+
+Build: `glslang -V --target-env vulkan1.3 -S comp -DNT=64 mm.comp -o mm64.spv` (glslang 14 or newer; the NDK's
+glslc does not know the extension), `clang vkmm.c -lvulkan -lm`. Run without `LD_LIBRARY_PATH=/vendor/lib64`.
+
+## Shape curves of the NPU, the best row cut, and the split by kind of work (`shape_steps.py`, `gpu/clwork.c`)
+
+OnePlus 15, cold passes at the full clock, library of step 16; nobody else on the phone. `shape_steps.py` writes one
+step file per op and block-size family; every row count gets block sizes of its own.
+
+NPU time against the row count (median of 2 runs, best family):
+
+| rows | 32 | 672 | 1,344 | 1,360 | 2,016 | 2,208 | 2,304 | 2,640 |
+|---|---|---|---|---|---|---|---|---|
+| o (1,536 -> 1,536) | 0.099 | 0.259 | 0.443 | 0.491 | 0.668 | 0.722 | 0.749 | 0.842 |
+| up (+ GELU) | 0.415 | 0.843 | 1.642 | 1.692 | 2.488 | 2.679 | 2.909 | 3.357 |
+| down | 0.435 | 0.931 | 1.797 | 1.907 | 2.774 | 3.064 | 3.232 | 3.700 |
+| self-attention, 5,280 keys | 0.51 | 1.15 | 2.05 | | 3.42 | 3.70 | 3.97 | 4.13 |
+
+- Times move in steps of one tile (32 rows): up 656 -> 672 rows +1 us, 672 -> 688 +34 us.
+- A row block costs the larger of one pass over the weights (0.43 ms for the 27.5 MB of up or down, the time at 32
+  rows) and the matrix work (about 1.2 us per row): a block under about 350 rows is bound by the weight pass.
+- With the block sizes tuned for 2,640 rows, the first row past a block edge costs a whole pass: up 1,344 -> 1,360
+  +0.42 ms, down 672 -> 688 +0.41 ms and 1,344 -> 1,360 +0.43 ms, o +0.07 ms. With blocks chosen for the row count
+  (equal blocks, or one block for the up to 2,240 rows) the same steps cost 0.05 - 0.11 ms.
+- So rows taken away save in proportion only if the blocks are chosen again: down with 16.4 % fewer rows saves 12.4 %
+  with the old sizes (3 blocks + 192 rows) and 17.2 % with equal blocks; the up saves 20.2 % (one pass instead of two).
+- Fewer, larger row blocks at 2,640 rows do not help: down in 3 blocks (`mc 896 nc 256`, same sums) 3.569 against
+  3.592 ms; in 2 blocks with more depth slabs (other rounding) 3.93 - 3.98 ms. Balanced blocks are bound by the
+  matrix unit, the passes hide behind it.
+- Fewer hidden units at 2,640 rows: -0.34 us per unit in the up, -0.30 in the down, fixed 0.34 / 0.87 ms: 20 % fewer
+  units save 15 %.
+
+Row cut of the feed-forward pair, both sides running at once (`vkmm` with `VK_FFN`: up, GELU, down, f32 residual for
+the GPU's rows in one submit; error against double 1.5e-2 on those rows; median of 3 cold runs, GPU in a loop):
+
+| NPU rows / GPU rows | NPU alone | NPU next to the GPU | GPU alone | GPU next to the NPU, median / 90 % | pair done after |
+|---|---|---|---|---|---|
+| 2,640 / 0 | 6.96 ms | | | | 6.96 ms |
+| 2,208 / 448 | 5.81 | 6.05 | 5.00 (single runs 4.42) | 5.9 - 6.1 / 6.5 - 6.6 | 6.05 - 6.6 |
+| 2,016 / 640 | 5.28 | 5.45 | 7.0 - 7.2 | 9.8 - 10.0 / 10.8 - 11.1 | 9.8 - 10.0 |
+
+Best cut: 2,208 rows on the NPU (the up fits one row block), the last 432 on the GPU: 6.96 -> 6.05 ms, 13 % of the
+pair and 5.7 % of the 16.2 ms layer, before two hand-offs (0.10 - 0.22 ms each, measured earlier), the norm of the
+GPU's input rows and the GPU's slow runs: 1 - 4 % of the layer is left (derived). The cut by hidden units is worse:
+the GPU's GELU and residual passes then cover all 2,640 rows (1,792 units: 6.50 ms alone against 5.86 ms on the
+NPU). Costs: a second copy of the pair's weights in row order (55 MB per layer, 1.65 GB for 30 layers) and the
+error above on a sixth of the rows. Not wired into the layer. The GPU's rate on these products is 5.5 - 6.3 TFLOP/s
+against 21 - 22 on the NPU, so two perfect halves would give 1.27x on the pair; measured parts give 1.15x (the
+NPU's weight passes stay, the NPU loses 4 % and the GPU 20 % next to each other, GPU clock unchanged at 1,200 MHz).
+For 10 % of the layer the GPU would have to finish 720 rows in 5.2 ms next to the NPU, 1.9x its rate now and above
+its arithmetic peak (derived).
+
+Split by kind of work (NPU: matrix products only; GPU: conversion, residual, norm), `steps/mg2_worktype.txt`:
+
+| op at 2,640 rows | as in the layer | product only, tiles in and out | saved |
+|---|---|---|---|
+| qkv | 1.798 | 1.650 | 0.148 |
+| o + residual | 0.909 | 0.658 | 0.251 |
+| xq | 0.820 | 0.641 | 0.179 |
+| up + GELU | 3.206 | 3.049 | 0.157 |
+| down + residual | 3.530 | 3.130 | 0.400 |
+
+With xo as o: 1.39 ms of 16.2 ms is all a GPU could take off the NPU (the NPU's own change, input conversion in
+the background, was estimated at 0.4 ms of it). `gpu/clwork.c`, the GPU's job for one row block of 1,344 rows
+(residual add, sum of squares, scale, fp16 write; 33 MB moved): best 1.23 ms kernel, 1.81 ms for the host; the NPU
+does the same in about 0.13 ms. One such GPU job every 2.7 ms next to the NPU: layer 16.22 -> 17.68 ms (+9.0 %;
+down +14 %), next to matrix products on the GPU only +2.4 %. Verdict: no net gain, not combined with the row cut.
+The GPU moves memory at 16 - 27 GB/s against the NPU's 73.5, the next matrix product waits for its result at three
+places per layer, and this kind of GPU load is the one that slows the NPU most.
