@@ -519,7 +519,7 @@ hidden units.
 
 | question | measured |
 |---|---|
-| on-chip content still there after copy-in, 0.4 ms of filler and the products | yes: every burst (GPU alone 60 of 60 and 288 of 288 in the tile sweeps; next to the NPU 14 + 31 + 26 checked bursts). Self-check: a burst without the copy fails |
+| on-chip content still there after copy-in, 0.4 ms of filler and the products | bursts of 1 - 3 ms: yes, GPU alone 520 of 520, next to the NPU 71 of 71 checked (every 64th). Bursts of 355 ms (first, slow version of the kernel): 58 of 60, two had words overwritten (1,050,360 and 1,824 of 2.6 M): another user of the GPU got in between. Self-check: a burst without the copy fails (41 of 41) |
 | copy-in of 5.2 / 10.5 MB | 0.08 / 0.155 ms alone, 0.18 / 0.23 - 0.33 ms next to the NPU |
 | GPU products, best form (weights read from the on-chip buffer, tile 8 x 4, input direction in 4 parallel segments) | alone 0.37 / 0.69 ms; next to the NPU 0.54 / 0.88 ms (99 %: 0.62 / 0.97) |
 | same from an image (ordinary memory), tile 12 x 8, 4 segments | alone 0.36 / 0.63 ms |
