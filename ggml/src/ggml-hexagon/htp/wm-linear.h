@@ -22,6 +22,7 @@
 //  256  f32 input: RMS norm of every row inside the input conversion (epsilon = op_params[0], float bits), so the norm
 //       before a projection needs no pass of its own; not with depth slabs (the conversion must see the whole row)
 //  512  a whole transformer layer as one op (wm_layer below): its params and sources are described there
+// 4096, 8192  timing probes (g_wm_probe below)
 // Other params as on the stock path: [6] 1 = squared ReLU on the output, 2 = GELU, 3 = SiLU on the output (2 and 3 with
 // tile-order output only: the vector threads apply it to the output tiles in fast memory while the matrix unit runs
 // the next chunk), [7] column block of the second matrix (fused
@@ -31,6 +32,21 @@
 #define WM_LINEAR_H
 
 extern int g_hmx_hold;  // main.c
+
+// Phase timers of the kernels below, cycles; main.c reports slots 0 - 6 in the profile's counter slots (16-cycle units):
+// 0 input conversion, 1 matrix unit busy, 2 waits for transfers (weights), 3 waits for the matrix unit, 4 output store,
+// 5 the rest of the main thread inside the kernels, 6 activation pass of the fused MLP; 7 = set when a kernel ran.
+uint64_t        g_wm_ph[8];
+static uint64_t wm_lap_t;
+// Timing probes, layout bits 4096 and 8192 (the result is wrong on purpose): 1 the matrix unit runs no products, 2 no
+// weight is fetched. (Not an op param of their own: 13 and 14 are the power-level knobs of main.c, 15 the repeat count.)
+static int g_wm_probe;
+#define WM_LAP(slot)                            \
+    do {                                        \
+        const uint64_t now_ = hex_get_cycles(); \
+        g_wm_ph[slot] += now_ - wm_lap_t;       \
+        wm_lap_t = now_;                        \
+    } while (0)
 
 #define WM_TILE HTP_MM_HMX_TILE_SIZE
 #define WM_ELMS HTP_MM_HMX_TILE_N_ELMS
@@ -53,6 +69,10 @@ static void wm_job_fn(void * data) {
     __builtin_assume(n_row_tiles > 0);
     __builtin_assume(n_col_tiles > 0);
     __builtin_assume(n_dot_tiles > 0);
+    if (g_wm_probe & 1) {
+        return;
+    }
+    const uint64_t t0 = hex_get_cycles();
 
     Q6_bias_mxmem2_A((void *) job->scales);
     for (uint32_t i = 0; i < n_row_tiles; ++i) {
@@ -81,6 +101,7 @@ static void wm_job_fn(void * data) {
             Q6_mxmem_AR_after_hf(acc, 0);
         }
     }
+    g_wm_ph[1] += hex_get_cycles() - t0;
 }
 
 // Transfers of one thread's engine complete in the order they were queued, so waiting for one waits for all before it.
@@ -111,6 +132,11 @@ static inline void wm_drain(wm_dma_t * d) {
 static inline uint32_t wm_fetch(wm_dma_t * d, void * dst, const uint8_t * mat, uint32_t row_tiles, uint32_t r0, uint32_t n_r, uint32_t t0, uint32_t n_t0) {
     return wm_push(d, dst, mat + ((size_t) r0 * row_tiles + t0) * WM_TILE, (size_t) n_t0 * WM_TILE, (size_t) row_tiles * WM_TILE,
                    (size_t) n_t0 * WM_TILE, n_r);
+}
+
+// A weight chunk. Timing probe 2: nothing is fetched, the returned number counts as done.
+static inline uint32_t wm_fetch_w(wm_dma_t * d, void * dst, const uint8_t * mat, uint32_t row_tiles, uint32_t r0, uint32_t n_r, uint32_t t0, uint32_t n_t0) {
+    return (g_wm_probe & 2) ? d->pushed - 1 : wm_fetch(d, dst, mat, row_tiles, r0, n_r, t0, n_t0);
 }
 
 // Vector-thread pass over tiles: n_runs runs of run_vec vectors, src_step / dst_step vectors from one run to the next.
@@ -162,14 +188,44 @@ static const wm_act_t wm_act[2] = {
 
 // One vector of mode 3 / 4. qf16 steps (deg is a constant at both call sites, so no loop is left): the IEEE fp16
 // multiply and add are several times slower on the vector unit (up + GELU 5.56 ms with them).
+// t stays in qf16 and is never rounded to fp16: that is what the compiler made of the first version, which converted
+// t to fp16 in the source (it drops such a conversion when a qf16 step follows). Written out, so that the result does
+// not depend on what the compiler folds; the four-vector version below gives the same bits.
 static inline HVX_Vector wm_act_vec(HVX_Vector x, const HVX_Vector * cv, const int deg, HVX_Vector mag, HVX_Vector cu, HVX_Vector cs) {
     const HVX_Vector u   = Q6_Vhf_vmin_VhfVhf(Q6_V_vand_VV(x, mag), cu);
-    const HVX_Vector t   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(u, cs), Q6_Vh_vsplat_R(0x3c00)));
-    HVX_Vector       acc = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(cv[deg], t), cv[deg - 1]);
+    const HVX_Vector t   = Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(u, cs), Q6_Vh_vsplat_R(0x3c00));
+    HVX_Vector       acc = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(t, cv[deg]), cv[deg - 1]);
     for (int k = deg - 2; k >= 0; --k) {
-        acc = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(acc, t), cv[k]);
+        acc = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vqf16(t, acc), cv[k]);
     }
     return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(acc, Q6_Vhf_vmax_VhfVhf(x, Q6_V_vzero())));
+}
+
+// Four vectors of mode 3 / 4: the steps of wm_act_vec for each, written side by side. One Horner chain alone waits for
+// every multiply and add (100 - 130 cycles per vector); four chains share those waits. o may be s.
+static inline void wm_act_vec4(HVX_Vector * o, const HVX_Vector * s, const HVX_Vector * cv, const int deg, HVX_Vector mag, HVX_Vector cu, HVX_Vector cs) {
+    const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00), zero = Q6_V_vzero();
+    HVX_Vector       x[4], t[4], acc[4];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+        x[j]               = s[j];
+        const HVX_Vector u = Q6_Vhf_vmin_VhfVhf(Q6_V_vand_VV(x[j], mag), cu);
+        t[j]               = Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(u, cs), one);
+    }
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+        acc[j] = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(t[j], cv[deg]), cv[deg - 1]);
+    }
+    for (int k = deg - 2; k >= 0; --k) {
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            acc[j] = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vqf16(t[j], acc[j]), cv[k]);
+        }
+    }
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+        o[j] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(acc[j], Q6_Vhf_vmax_VhfVhf(x[j], zero)));
+    }
 }
 
 static void wm_vec_fn(unsigned int n, unsigned int i, void * data) {
@@ -196,12 +252,19 @@ static void wm_vec_fn(unsigned int n, unsigned int i, void * data) {
             for (int k = 0; k < 11; ++k) {
                 cv[k] = Q6_Vh_vsplat_R(c->c[k]);
             }
+            size_t v = 0;
             if (a->mode == 3) {
-                for (size_t v = 0; v < a->run_vec; ++v) {
+                for (; v + 4 <= a->run_vec; v += 4) {
+                    wm_act_vec4(o + v, s + v, cv, 8, mag, cu, cs);
+                }
+                for (; v < a->run_vec; ++v) {
                     o[v] = wm_act_vec(s[v], cv, 8, mag, cu, cs);
                 }
             } else {
-                for (size_t v = 0; v < a->run_vec; ++v) {
+                for (; v + 4 <= a->run_vec; v += 4) {
+                    wm_act_vec4(o + v, s + v, cv, 10, mag, cu, cs);
+                }
+                for (; v < a->run_vec; ++v) {
                     o[v] = wm_act_vec(s[v], cv, 10, mag, cu, cs);
                 }
             }
@@ -394,7 +457,7 @@ static int wm_linear(struct htp_ops_context * octx) {
 #define WM_MR(t)   ((uint32_t) ((t) / ks) * mc)
 #define WM_ROWS(t) hex_smin(m - WM_MR(t), mc)
 #define WM_COLS(i) hex_smin(n - (i) * nc, nc)
-#define WM_W(t, i, buf) wm_fetch(&d, w_til[buf], wd, k_tiles, (i) * nc / 32, WM_COLS(i) / 32, ((t) % ks) * ks_tiles, ks_tiles)
+#define WM_W(t, i, buf) wm_fetch_w(&d, w_til[buf], wd, k_tiles, (i) * nc / 32, WM_COLS(i) / 32, ((t) % ks) * ks_tiles, ks_tiles)
 #define WM_A(t)         wm_fetch(&d, a16[(t) % n_act], xd, x_rt, WM_MR(t) / 32, hmx_ceil_div(WM_ROWS(t), 32), ((t) % ks) * ks_tiles, ks_tiles)
 
     wm_job_t job[2];
@@ -410,6 +473,7 @@ static int wm_linear(struct htp_ops_context * octx) {
         }                                                                                                           \
     } while (0)
 
+    wm_lap_t = hex_get_cycles();
     if (in_t) {
         if (ahead) {
             a_seq[0] = WM_A(0);
@@ -418,35 +482,46 @@ static int wm_linear(struct htp_ops_context * octx) {
     }
     for (uint32_t t = 0; t < n_t; ++t) {
         const uint32_t n_rows = WM_ROWS(t), n_rt = hmx_ceil_div(n_rows, 32), s = t % ks;
+        WM_LAP(5);
         if (ahead) {
             wm_wait(&d, a_seq[t % 2]);
+            WM_LAP(2);
         } else {
             // one activation buffer: the matrix unit must be done with it, and nothing in flight (an f32 input is
             // converted by the vector threads, whose transfers share the queue)
             if (have_prev) {
                 hmx_queue_pop(ctx->hmx_queue);
+                WM_LAP(3);
                 WM_POST_PREV();
+                WM_LAP(4);
                 have_prev = false;
             }
             wm_drain(&d);
             if (in_t) {
                 wm_wait(&d, WM_A(t));  // its first weight chunk was fetched ahead
+                WM_LAP(2);
             } else {
+                WM_LAP(2);
                 g_mm_norm_eps = norm_eps;
                 transfer_activation_chunk_threaded(ctx, a16[0], (const float *) xd + (size_t) WM_MR(t) * x_stride + (size_t) s * ksz, n_rows, ksz,
                                                    x_stride, act_threads, ksz, a32);
                 g_mm_norm_eps = 0;
+                WM_LAP(0);
                 w_seq[g % 2] = WM_W(t, 0, g % 2);
             }
         }
         for (uint32_t i = 0; i < cnt; ++i) {
             const uint32_t o_idx = ks > 1 ? i : g % n_out;
+            WM_LAP(5);
             wm_wait(&d, w_seq[g % 2]);
+            WM_LAP(2);
             job[g % 2] = (wm_job_t) { out + (size_t) o_idx * (o_size / sizeof(__fp16)), a16[t % n_act], w_til[g % 2], scales, eye, n_rt,
                                       WM_COLS(i) / 32, ks_tiles, WM_COLS(i) / 32, ks_tiles, s == 0 };
             hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_job_fn, &job[g % 2]));
             if (have_prev) {
+                WM_LAP(5);
                 hmx_queue_pop(ctx->hmx_queue);  // job g - 1 is done: its weight buffer is free
+                WM_LAP(3);
             }
             if (i + 1 < cnt) {
                 w_seq[(g + 1) % 2] = WM_W(t, i + 1, (g + 1) % 2);
@@ -457,21 +532,28 @@ static int wm_linear(struct htp_ops_context * octx) {
                 a_seq[(t + 1) % 2] = WM_A(t + 1);  // its buffer belonged to stream t - 1, whose last job was just waited for
             }
             if (have_prev) {
+                WM_LAP(5);
                 WM_POST_PREV();
+                WM_LAP(4);
             }
             have_prev = true;
             prev_t = t, prev_i = i, prev_o = o_idx;
             g++;
         }
     }
+    WM_LAP(5);
     if (have_prev) {
         hmx_queue_pop(ctx->hmx_queue);
+        WM_LAP(3);
         WM_POST_PREV();
+        WM_LAP(4);
     }
     wm_drain(&d);
+    WM_LAP(2);
     if (!g_hmx_hold) {
         hmx_queue_suspend(ctx->hmx_queue);
     }
+    WM_LAP(5);
 #undef WM_MR
 #undef WM_ROWS
 #undef WM_COLS
@@ -550,46 +632,64 @@ static int wm_mlp(struct htp_ops_context * octx) {
 
 #define WM_C1(j) hex_smin(Hs - (j) * nc1, nc1)
 #define WM_C2(i) hex_smin(n2 - (i) * nc2, nc2)
-#define WM_W1(s, j, buf) wm_fetch(&d, w1t[buf], w1d, k1_tiles, ((s) * Hs + (j) * nc1) / 32, WM_C1(j) / 32, 0, k1_tiles)
-#define WM_W2(s, i, buf) wm_fetch(&d, w2t[buf], w2d, h_tiles, (i) * nc2 / 32, WM_C2(i) / 32, (s) * hs_tiles, hs_tiles)
+#define WM_W1(s, j, buf) wm_fetch_w(&d, w1t[buf], w1d, k1_tiles, ((s) * Hs + (j) * nc1) / 32, WM_C1(j) / 32, 0, k1_tiles)
+#define WM_W2(s, i, buf) wm_fetch_w(&d, w2t[buf], w2d, h_tiles, (i) * nc2 / 32, WM_C2(i) / 32, (s) * hs_tiles, hs_tiles)
 
+    wm_lap_t = hex_get_cycles();
     for (uint32_t mr = 0; mr < m; mr += mc) {
         const uint32_t n_rows = hex_smin(m - mr, mc), n_rt = hmx_ceil_div(n_rows, 32);
+        WM_LAP(5);
         if (in_t) {
             wm_wait(&d, wm_fetch(&d, x16, (const uint8_t *) x->data, k1_tiles, mr / 32, n_rt, 0, k1_tiles));
+            WM_LAP(2);
         } else {
             wm_drain(&d);
+            WM_LAP(2);
             g_mm_norm_eps = norm_eps;
             transfer_activation_chunk_threaded(ctx, x16, (const float *) x->data + (size_t) mr * (x->nb[1] / sizeof(float)), n_rows, k1,
                                                x->nb[1] / sizeof(float), act_threads, k1, a32);
             g_mm_norm_eps = 0;
+            WM_LAP(0);
         }
         seq1[g1 % 2] = WM_W1(0, 0, g1 % 2);
         for (uint32_t s = 0; s < ks; ++s) {
             // hidden block of slab s
             for (uint32_t j = 0; j < cu; ++j, ++g1, ++gj) {
+                WM_LAP(5);
                 wm_wait(&d, seq1[g1 % 2]);
+                WM_LAP(2);
                 job[gj % 2] = (wm_job_t) { h16 + (size_t) (j * nc1 / 32) * WM_ELMS, x16, w1t[g1 % 2], scales, eye, n_rt, WM_C1(j) / 32, k1_tiles,
                                            hs_tiles, k1_tiles, true };
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_job_fn, &job[gj % 2]));
                 if (j > 0) {
+                    WM_LAP(5);
                     hmx_queue_pop(ctx->hmx_queue);
+                    WM_LAP(3);
                 }
                 if (j + 1 < cu) {
                     seq1[(g1 + 1) % 2] = WM_W1(s, j + 1, (g1 + 1) % 2);
                 }
             }
+            WM_LAP(5);
             hmx_queue_pop(ctx->hmx_queue);
+            WM_LAP(3);
             seq2[g2 % 2] = WM_W2(s, 0, g2 % 2);  // on its way while the vector threads square the hidden block
-            wm_vec_pass(ctx, h16, h16, n_rt, (size_t) hs_tiles * 16, (size_t) hs_tiles * 16, (size_t) hs_tiles * 16, act, n_threads);
+            WM_LAP(5);
+            // runs of one tile: all threads take part (runs of a row tile: 4 threads for Waypoint's 4 row tiles)
+            wm_vec_pass(ctx, h16, h16, (size_t) n_rt * hs_tiles, 16, 16, 16, act, n_threads);
+            WM_LAP(6);
             // its products into the output block
             for (uint32_t i = 0; i < cd; ++i, ++g2, ++gj) {
+                WM_LAP(5);
                 wm_wait(&d, seq2[g2 % 2]);
+                WM_LAP(2);
                 job[gj % 2] = (wm_job_t) { y16 + (size_t) i * (y_size / sizeof(__fp16)), h16, w2t[g2 % 2], scales, eye, n_rt, WM_C2(i) / 32, hs_tiles,
                                            WM_C2(i) / 32, hs_tiles, s == 0 };
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_job_fn, &job[gj % 2]));
                 if (i > 0) {
+                    WM_LAP(5);
                     hmx_queue_pop(ctx->hmx_queue);
+                    WM_LAP(3);
                 }
                 if (i + 1 < cd) {
                     seq2[(g2 + 1) % 2] = WM_W2(s, i + 1, (g2 + 1) % 2);
@@ -597,16 +697,21 @@ static int wm_mlp(struct htp_ops_context * octx) {
                     seq1[g1 % 2] = WM_W1(s + 1, 0, g1 % 2);  // W1's buffers are idle during this phase
                 }
             }
+            WM_LAP(5);
             hmx_queue_pop(ctx->hmx_queue);
+            WM_LAP(3);
         }
         for (uint32_t i = 0; i < cd; ++i) {
             wm_store(&o, y16 + (size_t) i * (y_size / sizeof(__fp16)), mr, n_rows, i * nc2, WM_C2(i));
         }
+        WM_LAP(4);
     }
     wm_drain(&d);
+    WM_LAP(2);
     if (!g_hmx_hold) {
         hmx_queue_suspend(ctx->hmx_queue);
     }
+    WM_LAP(5);
     g_mm_og = og_saved;
     g_mm_res = 0;
 #undef WM_C1
@@ -690,11 +795,13 @@ static int wm_layer(struct htp_ops_context * octx) {
         // this call's k and v: the last m keys of the history, where the attention reads them with the older ones
         wm_dma_t      dd = { ctx->dma[0], 0, 0 };
         const size_t  r0 = (keys - m) / 32;
+        wm_lap_t         = hex_get_cycles();
         wm_push(&dd, (uint8_t *) kh->data + r0 * kt * WM_TILE, carry + (size_t) (d / 32) * WM_TILE, (size_t) kt * WM_TILE, (size_t) nt * WM_TILE,
                 (size_t) kt * WM_TILE, m / 32);
         wm_push(&dd, (uint8_t *) vh->data + r0 * kt * WM_TILE, carry + (size_t) ((d + kw) / 32) * WM_TILE, (size_t) kt * WM_TILE, (size_t) nt * WM_TILE,
                 (size_t) kt * WM_TILE, m / 32);
         wm_drain(&dd);
+        WM_LAP(4);
         // attention: q from the carried tiles, the output back into the same tiles
         WM_STAGE(&c_q, kh, vh, &c_q, P[4] ? P[4] : 37);
         s.op_params[0] = P[1], s.op_params[3] = 10, s.op_params[4] = P[3] & 0xffff, s.op_params[5] = (P[3] >> 16) & 0xffff;
@@ -712,9 +819,11 @@ static int wm_layer(struct htp_ops_context * octx) {
     if (rc == 0) {
         // x' was stored through the cache and the MLP's input conversion reads memory: its lines are written out. They
         // stay valid, so the residual add reads them from the cache (a whole-cache flush would cost more and empty it).
+        wm_lap_t = hex_get_cycles();
         for (uintptr_t i = (uintptr_t) xs->data, e = i + xs->size; i < e; i += HEX_L2_LINE_SIZE) {
             Q6_dccleana_A((void *) i);
         }
+        WM_LAP(5);
         WM_STAGE(&w_up, xs, &w_dn, dst, 1 | 8 | 128 | 256);
         s.src[3] = xs;
         s.op_params[0] = P[0];
@@ -737,6 +846,8 @@ static int wm_layer(struct htp_ops_context * octx) {
 
 static int wm_op(struct htp_ops_context * octx) {
     const int lay = octx->op_params[8];
+    g_wm_probe    = (lay >> 12) & 3;
+    g_wm_ph[7]    = 1;
     const int ret = (lay & 512) ? wm_layer(octx) : (lay & 8) ? wm_mlp(octx) : wm_linear(octx);
     return ret == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
 }

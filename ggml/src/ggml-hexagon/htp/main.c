@@ -31,6 +31,7 @@
 #include "ffn-fused-ops.h"
 #include "htp-ops.h"
 extern uint64_t g_fa_ph[8];
+extern uint64_t g_wm_ph[8];  // wm-linear.h
 uint64_t        g_tb[3];  // byte counters, see hex-dma.h
 // experiment 2026-12-14 (other operators): spare op params of every op that is not the fused attention op:
 // [10], [11] = row / column block of the linear layer (0 = the host's choice), [12] = steps to skip in the linear layer
@@ -1272,6 +1273,7 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
 
             const uint64_t gov_q0 = HAP_perf_get_qtimer_count(), gov_c0 = hex_get_cycles();
             g_tb[0] = g_tb[1] = g_tb[2] = 0;
+            memset(g_wm_ph, 0, sizeof(g_wm_ph));
             op_status = proc_op_req(octx, tens, i, &ops[i]);
             for (int rep = 1; ops[i].opcode != HTP_OP_FLASH_ATTN_EXT && rep < ops[i].params[15] && op_status == HTP_STATUS_OK; rep++) {
                 op_status = proc_op_req(octx, tens, i, &ops[i]);
@@ -1309,6 +1311,15 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
                 for (int j = 0; j < HEX_NUM_PMU_COUNTERS; j++) {
                     pds[i].pmu[j] = prof.pmu_counters[j];
                 }
+                // experiment: the tile-order linear kernels report their phase timers (16-cycle units) in slots 0 - 6 and
+                // the KB moved by the transfer engine in slot 7; a whole-layer op reports these, not its attention's
+                if (g_wm_ph[7]) {
+                    for (int j = 0; j < 7; j++) {
+                        pds[i].pmu[j] = (uint32_t) (g_wm_ph[j] >> 4);
+                    }
+                    pds[i].pmu[7] = (uint32_t) (g_tb[0] >> 10);
+                    g_fa_ph[7]    = 0;
+                } else
                 // experiment: the fused attention kernel reports its phase timers (16-cycle units) in the pmu slots
                 if (g_fa_ph[7]) {
                     for (int j = 0; j < HEX_NUM_PMU_COUNTERS; j++) {
