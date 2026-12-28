@@ -296,11 +296,79 @@ typedef struct {
     int      act;        // wm_vec_fn mode applied to every output tile: 0 none, 1 squared ReLU, 3 GELU, 4 SiLU
     uint32_t n_tiles;    // column tiles of the whole output
     int      n_threads;
+    float *  ores;       // f32 output with a residual: fast-memory rows of wm_ores_fn, per thread 2 x WM_OR rows of a chunk
 } wm_out_t;
+
+// f32 output rows with the residual added (layout bit 128), through the transfer engine. Per thread, in steps of WM_OR
+// rows: the residual rows are fetched into fast memory, the fp16 tile values are widened and added to them there (the
+// arithmetic of the store through the cache, wm_out_sf), and the rows leave through the engine. A store through the
+// cache reads every line before it writes it: three bus streams for one output stream (Matrix-Game o: 0.85 ms for
+// 16 MB out + 16 MB residual, at the bus limit). Here it is two.
+#define WM_OR 8
+typedef struct {
+    const wm_out_t * o;
+    const __fp16 *   tiles;  // the chunk in fast memory, [row tile][column tile]
+    uint8_t *        dst;    // the chunk's first output row at its first column
+    uint32_t         n_rows, cols;
+} wm_ores_job_t;
+
+static void wm_ores_fn(unsigned int n, unsigned int i, void * data) {
+    const wm_ores_job_t * a = (const wm_ores_job_t *) data;
+    const wm_out_t *      o = a->o;
+    wm_dma_t              own = { o->ctx->dma[i], 0, 0 };
+    wm_dma_t *            d   = i == 0 ? o->d : &own;  // thread 0 is the caller: its engine has the caller's transfers in flight
+    const uint32_t        steps = hmx_ceil_div(a->n_rows, WM_OR), s0 = steps * i / n, s1 = steps * (i + 1) / n;
+    const size_t          stride = o->dst->nb[1], row = (size_t) a->cols * sizeof(float), tile_row = (size_t) (a->cols / 32) * WM_ELMS;
+    float * const         buf = o->ores + (size_t) i * 2 * WM_OR * a->cols;
+    const HVX_Vector      one = hvx_vec_splat_f16(1.0);
+#define WM_OR_ROWS(s)  hex_smin(a->n_rows - (s) * WM_OR, WM_OR)
+#define WM_OR_BUF(s)   (buf + (size_t) (((s) - s0) % 2) * WM_OR * a->cols)
+#define WM_OR_FETCH(s) wm_push(d, WM_OR_BUF(s), a->dst + (size_t) (s) * WM_OR * stride + g_mm_res, row, stride, row, WM_OR_ROWS(s))
+    uint32_t seq = s0 < s1 ? WM_OR_FETCH(s0) : 0;
+    for (uint32_t s = s0; s < s1; ++s) {
+        float * const  b  = WM_OR_BUF(s);
+        const uint32_t nr = WM_OR_ROWS(s);
+        wm_wait(d, seq);
+        if (s + 1 < s1) {
+            seq = WM_OR_FETCH(s + 1);  // into the other buffer: its rows of step s - 1 were queued to leave before this
+        }
+        for (uint32_t rr = 0; rr < nr; rr += 2) {
+            const uint32_t     r  = s * WM_OR + rr;
+            const HVX_Vector * t  = (const HVX_Vector *) (a->tiles + (r / 32) * tile_row) + (r % 32) / 2;
+            HVX_Vector *       o0 = (HVX_Vector *) (b + (size_t) rr * a->cols), * o1 = (HVX_Vector *) (b + (size_t) (rr + 1) * a->cols);
+            for (uint32_t c = 0; c < a->cols / 32; ++c) {
+                const HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(t[c * 16], one);
+                o0[c]                   = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(vp), o0[c]));
+                if (rr + 1 < nr) {
+                    o1[c] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(vp), o1[c]));
+                }
+            }
+        }
+        wm_push(d, a->dst + (size_t) s * WM_OR * stride, b, stride, row, row, nr);
+    }
+#undef WM_OR_ROWS
+#undef WM_OR_BUF
+#undef WM_OR_FETCH
+    if (i) {
+        wm_drain(&own);  // thread 0's rows: the caller drains its engine before the op returns
+    }
+}
 
 // One column chunk of a row block leaves fast memory: rows [mr, mr + n_rows), columns [c0, c0 + cols)
 static void wm_store(const wm_out_t * o, __fp16 * tiles, uint32_t mr, uint32_t n_rows, uint32_t c0, uint32_t cols) {
     const uint32_t n_rt = hmx_ceil_div(n_rows, 32), n_ct = cols / 32;
+    // from 256 rows: with 128 rows (2 steps per thread) the waits for the engine cost more than the cache store (+57 us
+    // per Waypoint layer), with 256 the engine wins (-39 us for two passes), with 2,640 it is 1.3x
+    if (!o->out_t && o->ores && g_mm_res && g_mm_act != 1 && cols % 32 == 0 && n_rows >= 32 * WM_OR) {
+        wm_ores_job_t job = { o, tiles, (uint8_t *) o->dst->data + (size_t) mr * o->dst->nb[1] + (size_t) c0 * sizeof(float), n_rows, cols };
+        const int     n   = hex_smin(o->n_threads, (int) hmx_ceil_div(n_rows, WM_OR));
+        if (n < 2) {
+            wm_ores_fn(1, 0, &job);
+        } else {
+            worker_pool_run_func(o->ctx->worker_pool, wm_ores_fn, &job, n);
+        }
+        return;
+    }
     if (!o->out_t) {
         // stock store to f32 rows; the squared ReLU follows g_mm_act inside it
         transfer_output_chunk_threaded(o->ctx, (float *) o->dst->data + ((size_t) mr * (o->dst->nb[1] / sizeof(float)) + c0), tiles, n_rows, cols,
@@ -359,6 +427,15 @@ static float wm_norm_eps(const struct htp_ops_context * octx) {
     return eps;
 }
 
+// Threads of the f32 input conversion: as many as have room in the fast memory left after p for their
+// HTP_MM_DMA_ACT_MULTIPLIER rows of k f32 values (it is the last thing allocated). 4 -> 8 threads: 394 -> 247 - 290 us
+// for 2,640 rows of 1,536.
+static int wm_act_threads(const struct htp_context * ctx, const uint8_t * p, int n_threads, size_t k) {
+    const size_t used = (size_t) (p - (const uint8_t *) ctx->vtcm_base) + WM_TILE, per = HTP_MM_DMA_ACT_MULTIPLIER * k * sizeof(float);
+    const int    fit  = ctx->vtcm_size > used ? (int) ((ctx->vtcm_size - used) / per) : 0;
+    return fit < 1 ? 1 : hex_smin(n_threads, fit);
+}
+
 // ---- one linear layer ----
 static int wm_linear(struct htp_ops_context * octx) {
     extern int g_mm_mc, g_mm_nc, g_mm_ks;
@@ -388,7 +465,7 @@ static int wm_linear(struct htp_ops_context * octx) {
         (out_t && dst->ne[1] < hex_align_up(m, 32)) || (!out_t && dst->ne[1] != m)) {
         WM_FAIL("wm-linear: bad block sizes mc %u nc %u slabs %u for m %u k %u n %u", mc, nc, ks, m, k, n);
     }
-    const int      n_threads = (int) octx->n_threads, act_threads = hex_smin(n_threads, 4);
+    const int      n_threads = (int) octx->n_threads;
     const uint32_t ksz = k / ks, ks_tiles = ksz / 32, k_tiles = k / 32, n_tiles = n / 32;
     const uint32_t x_rt  = in_t ? x->nb[1] / (32 * sizeof(__fp16)) : k_tiles;  // tiles from one row tile of x to the next (a view may be wider)
     const uint32_t cnt   = hmx_ceil_div(n, nc);
@@ -405,6 +482,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     __fp16 *     w_til[2], * a16[2] = { NULL, NULL };
     if (convert) {
         a16[0] = (__fp16 *) vtcm_seq_alloc(&p, a_size);
+        const int act_threads = wm_act_threads(ctx, p, n_threads, k);
         float * a32c = (float *) vtcm_seq_alloc(&p, hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * k * sizeof(float), WM_TILE));
         if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size) {
             WM_FAIL("wm-linear: fast memory overflow in conversion, mc %u k %u", mc, k);
@@ -436,8 +514,10 @@ static int wm_linear(struct htp_ops_context * octx) {
     }
     __fp16 * const out    = (__fp16 *) vtcm_seq_alloc(&p, (size_t) n_out * o_size);
     __fp16 * const eye    = (__fp16 *) vtcm_seq_alloc(&p, WM_TILE);
-    float * const  a32    = in_t ? NULL : (float *) vtcm_seq_alloc(&p, hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * ksz * sizeof(float), WM_TILE));
     __fp16 * const scales = (__fp16 *) vtcm_seq_alloc(&p, 256);
+    float * const  ores   = (lay & 128) ? (float *) vtcm_seq_alloc(&p, (size_t) n_threads * 2 * WM_OR * nc * sizeof(float)) : NULL;
+    const int      act_threads = wm_act_threads(ctx, p, n_threads, ksz);
+    float * const  a32    = in_t ? NULL : (float *) vtcm_seq_alloc(&p, hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * ksz * sizeof(float), WM_TILE));
     if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size || (ks > 1 && in_t && cnt < 3)) {  // slabs + look-ahead need 3 column chunks
         WM_FAIL("wm-linear: fast memory overflow: used %zu budget %zu, m %u k %u n %u mc %u nc %u slabs %u", (size_t) (p - (uint8_t *) ctx->vtcm_base),
                 (size_t) ctx->vtcm_size, m, k, n, mc, nc, ks);
@@ -449,7 +529,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
 
     wm_dma_t       d   = { ctx->dma[0], 0, 0 };
-    const wm_out_t o   = { ctx, &d, dst, out_t, out_dma, tr0, tr1, g_mm_act >= 2 ? g_mm_act + 1 : g_mm_act, n_tiles, n_threads };
+    const wm_out_t o   = { ctx, &d, dst, out_t, out_dma, tr0, tr1, g_mm_act >= 2 ? g_mm_act + 1 : g_mm_act, n_tiles, n_threads, ores };
     const uint32_t n_t = hmx_ceil_div(m, mc) * ks;  // streams: (row block, slab)
     const uint8_t * const wd = (const uint8_t *) w->data, * const xd = (const uint8_t *) x->data;
     const size_t   x_stride = x->nb[1] / sizeof(float);
@@ -593,7 +673,7 @@ static int wm_mlp(struct htp_ops_context * octx) {
     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
         return 0;
     }
-    const int      n_threads = (int) octx->n_threads, act_threads = hex_smin(n_threads, 4);
+    const int      n_threads = (int) octx->n_threads;
     const uint32_t Hs = H / ks, hs_tiles = Hs / 32, k1_tiles = k1 / 32, h_tiles = H / 32, n2_tiles = n2 / 32;
     const uint32_t cu = hmx_ceil_div(Hs, nc1), cd = hmx_ceil_div(n2, nc2);
     const size_t   y_size = (size_t) mc * nc2 * sizeof(__fp16);
@@ -608,8 +688,10 @@ static int wm_mlp(struct htp_ops_context * octx) {
     __fp16 * const h16    = (__fp16 *) vtcm_seq_alloc(&p, (size_t) mc * Hs * sizeof(__fp16));
     __fp16 * const y16    = (__fp16 *) vtcm_seq_alloc(&p, (size_t) cd * y_size);
     __fp16 * const eye    = (__fp16 *) vtcm_seq_alloc(&p, WM_TILE);
-    float * const  a32    = in_t ? NULL : (float *) vtcm_seq_alloc(&p, hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * k1 * sizeof(float), WM_TILE));
     __fp16 * const scales = (__fp16 *) vtcm_seq_alloc(&p, 256);
+    float * const  ores   = (lay & 128) ? (float *) vtcm_seq_alloc(&p, (size_t) n_threads * 2 * WM_OR * nc2 * sizeof(float)) : NULL;
+    const int      act_threads = wm_act_threads(ctx, p, n_threads, k1);
+    float * const  a32    = in_t ? NULL : (float *) vtcm_seq_alloc(&p, hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * k1 * sizeof(float), WM_TILE));
     if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size) {
         WM_FAIL("wm-mlp: fast memory overflow: used %zu budget %zu, mc %u nc %u / %u slabs %u", (size_t) (p - (uint8_t *) ctx->vtcm_base),
                 (size_t) ctx->vtcm_size, mc, nc1, nc2, ks);
@@ -624,7 +706,7 @@ static int wm_mlp(struct htp_ops_context * octx) {
     g_mm_og            = 0;
 
     wm_dma_t       d = { ctx->dma[0], 0, 0 };
-    const wm_out_t o = { ctx, &d, dst, out_t, out_dma, 0, 0, 0, n2_tiles, n_threads };
+    const wm_out_t o = { ctx, &d, dst, out_t, out_dma, 0, 0, 0, n2_tiles, n_threads, ores };
     const uint8_t * const w1d = (const uint8_t *) w1->data, * const w2d = (const uint8_t *) w2->data;
     wm_job_t job[2];
     uint32_t seq1[2] = { 0, 0 }, seq2[2] = { 0, 0 };
