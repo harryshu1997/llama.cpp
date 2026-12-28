@@ -1,12 +1,15 @@
 # med.py RAW [-v]: replay run -> per step (index + name) median host time and median time inside the NPU (profile-op
 # usec printed just before the STEP line), over the COLD passes only: passes 2.. in which every op ran at the full
-# clock (>= 1990 MHz). Also: how many passes were cold and when the first clock cut came.
+# clock (>= 1990 MHz). Also: how many passes were cold and when the first clock cut came. A step with several ops
+# (WM_ONE: the whole layer is one step) counts the sum of their times and the lowest clock among them.
 import sys, statistics as st, collections, re
 P = collections.OrderedDict(); last = None; t0 = None
 for l in open(sys.argv[1], errors='replace'):
     f = l.split()
     m = re.search(r'usec (\d+) cycles .* mhz ([0-9.]+)', l)
-    if m and 'profile-op' in l: last = (int(m.group(1)) / 1000.0, float(m.group(2)))
+    if m and 'profile-op' in l:
+        u, z = int(m.group(1)) / 1000.0, float(m.group(2))
+        last = (u, z) if last is None else (last[0] + u, min(last[1], z))
     if f[:1] == ['STEP']:
         t0 = float(f[4]) if t0 is None else t0
         P.setdefault(int(f[1]), []).append((int(f[2]), f[3], float(f[5]), last, float(f[4]) - t0)); last = None

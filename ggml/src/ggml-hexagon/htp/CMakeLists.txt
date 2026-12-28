@@ -50,6 +50,10 @@ target_compile_definitions(${HTP_LIB} PRIVATE
     $<IF:$<BOOL:${HEXAGON_HTP_DEBUG}>,HTP_DEBUG=1,NDEBUG=1>
     $<IF:$<BOOL:${HEXAGON_HTP_DEBUG}>,FARF_HIGH=1,>)
 
+if (HTP_PROBE_NO_FLUSH)  # timing probe only: no cache flush around an op, results may be stale
+    target_compile_definitions(${HTP_LIB} PRIVATE HTP_PROBE_NO_FLUSH=1)
+endif()
+
 if (GGML_HEXAGON_FA_EXP2_HF)
     message(STATUS "ggml-htp: HMX_FA_USE_EXP2_HF=1 (use FP16 exp2 polynomial in FA softmax)")
     target_compile_definitions(${HTP_LIB} PRIVATE HMX_FA_USE_EXP2_HF=1)

@@ -1079,6 +1079,10 @@ static void fa_temp_governor(struct htp_context * ctx) {
     g_fa_pace_us  = pause_us > read_us ? pause_us - read_us : 0;  // the reading itself is part of this op's pause
 }
 
+#ifdef HTP_PROBE_NO_FLUSH  // timing probe: what the cache flushes around every op cost (results may be stale)
+#define hex_l2flush(addr, size) ((void) (addr), (void) (size))
+#endif
+
 static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, uint32_t idx, struct htp_op_desc * op) {
     memcpy(octx->op_params, op->params, sizeof(octx->op_params));
     g_fa_corun_scratch = octx->op_params[8] >= 5 && octx->op_params[8] <= 8;

@@ -7,6 +7,8 @@
 //   STEP pass index name start_ms(wall clock) run_ms sensor_read_ms sensor values...
 // A step name with "_linkK" (and "_lsS", default source 1, attention 0) takes the output tensor of op step K as its source
 // S: the hand-off then goes through the same memory on the phone, with no host in between.
+// WM_ALLOC_REV=1 (with WM_LAYERS): the layers' buffers are allocated last layer first.
+// WM_ONE=1: all steps as one graph, one submission to the NPU per pass (one STEP line per pass).
 // Env: WM_BACKEND=NAME (default HTP0). WM_PASSES=N stops after N passes. WM_CHECK=1: squared-ReLU pairs. WM_CHECK=3: fused GELU / SiLU pairs. WM_CHECK=4: residual pairs. WM_CHECK=5: the last two steps must agree. WM_CHECK=6: m rows against 2m rows. WM_CHECK=7: attention, two passes in one call against one pass twice. WM_CHECK=2: tile-order layouts (op param 8),
 // see the check loop; WM_XSCALE=F scales the f32 inputs (keeps a chained MLP inside the fp16 range).
 // WM_WFILL=V: every f16 input (the weights of a linear step with f32 input) holds the one value V, not random numbers.
@@ -198,9 +200,11 @@ int main(int argc, char ** argv) {
     shared_out = GGML_PAD(shared_out, pad);
     out_bytes += shared_out;
     ggml_backend_buffer_t              b_out = ggml_backend_alloc_buffer(be, GGML_PAD(out_bytes, pad));
-    std::vector<ggml_backend_buffer_t> b_ins;
-    for (size_t g = 0; g < gbytes.size(); g++) {
-        b_ins.push_back(gbytes[g] ? ggml_backend_alloc_buffer(be, gbytes[g]) : nullptr);
+    std::vector<ggml_backend_buffer_t> b_ins(gbytes.size(), nullptr);
+    const bool                         rev = getenv("WM_ALLOC_REV") != nullptr;  // last layer's buffer first: does a layer's speed follow its memory?
+    for (size_t gi = 0; gi < gbytes.size(); gi++) {
+        const size_t g = rev ? gbytes.size() - 1 - gi : gi;
+        b_ins[g] = gbytes[g] ? ggml_backend_alloc_buffer(be, gbytes[g]) : nullptr;
         if ((gbytes[g] && !b_ins[g]) || !b_out) {
             fprintf(stderr, "buffer allocation failed (input buffer %zu of %zu bytes; all inputs %zu, outputs %zu bytes)\n", g, gbytes[g], in_bytes, out_bytes);
             return 5;
@@ -804,6 +808,27 @@ int main(int argc, char ** argv) {
     }
     const double t_end  = now_ms() + atof(argv[2]) * 1e3;
     const int    passes = getenv("WM_PASSES") ? atoi(getenv("WM_PASSES")) : 1 << 30;
+    if (getenv("WM_ONE")) {  // the whole step list as ONE graph: one submission to the NPU per pass (with WM_LAYERS: N layers)
+        if (outs.size() != steps.size()) {
+            fprintf(stderr, "WM_ONE: no sleep steps\n");
+            return 2;
+        }
+        ggml_cgraph * all = ggml_new_graph_custom(ctx, steps.size() * 8, false);
+        for (ggml_tensor * o : outs) {
+            ggml_build_forward_expand(all, o);
+        }
+        for (int pass = 0; now_ms() < t_end && pass < passes; pass++) {
+            const double t0 = now_ms();
+            if (ggml_backend_graph_compute(be, all) != GGML_STATUS_SUCCESS) {
+                fprintf(stderr, "the one-graph pass failed\n");
+                return 6;
+            }
+            ggml_backend_synchronize(be);
+            printf("STEP %d 0 all_%zu_steps %.3f %.3f 0.000\n", pass, steps.size(), t0, now_ms() - t0);
+        }
+        ggml_backend_free(be);
+        return 0;
+    }
     for (int pass = 0; now_ms() < t_end && pass < passes; pass++) {
         for (size_t i = 0; i < steps.size(); i++) {
             const double t0 = now_ms();

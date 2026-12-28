@@ -107,3 +107,36 @@ The one call gives each pass its own keys: pass 1 (first 128 rows) does not see 
 writes), pass 2 not the first 128 (the frame that left its window). Attention: 2 x 0.553 -> 0.754 ms.
 Check (`WM_CHECK=7`, `check_attn2pass_wp.txt`): each half against a single-pass call on its own keys: 5.5e-7 of the
 signal; without the mask 5.5e-2 (the check sees it). Against two passes of the baseline layer (5.948 ms): -55.1 %.
+
+## One submission per layer (`WM_ONE=1`), and what a call costs
+
+The driver ran every step as a submission of its own. `WM_ONE=1` hands the whole step list to the NPU as one graph
+(with `WM_LAYERS=N`: N layers). Cold, median of 3; "host" = wall time on the host per layer.
+
+| one layer | submissions | inside the NPU | host |
+|---|---|---|---|
+| Waypoint, per step | 4 | 2.226 ms | 2.756 ms |
+| Waypoint, one submission | 1 | 2.261 ms | 2.521 ms (-8.5 %) |
+| Waypoint, 4 layers per submission | 1/4 | 2.304 ms | 2.470 ms |
+| Waypoint two passes, per step | 4 | 2.671 ms | 3.207 ms |
+| Waypoint two passes, one submission | 1 | 2.742 ms | 3.108 ms (-3.1 %) |
+| Matrix-Game, per step | 8 | 19.34 ms | 20.44 ms |
+| Matrix-Game, one submission | 1 | 19.74 ms | 20.28 ms (-0.8 %) |
+
+A submission costs about 0.13 ms on the host; inside one submission an op still costs about 0.03 ms outside its
+kernel. Run back to back the ops themselves are 1.5 - 2.5 % slower than with a host round trip between them.
+Without the profile (it prints a line per op) the host numbers are the same within 0.01 ms per step.
+
+Cache flushes: after every op the NPU side flushes and empties its whole data cache (any output above 128 KB,
+`hex_l2flush`). Library built with `-DHTP_PROBE_NO_FLUSH=ON` (timing probe, results may be stale): Waypoint 2.220 ->
+2.109 ms (-5.0 %; host 2.748 -> 2.565), two passes 2.667 -> 2.560, Matrix-Game 19.69 -> 19.16 ms (-2.7 %).
+
+## A layer's speed follows the memory its weights sit in
+
+24 Waypoint layers in one submission, every layer with weights of its own (2.2 GB): 65.0 - 68.9 ms inside the NPU =
+2.71 - 2.87 ms per layer, against 2.26 ms for one layer alone. The clock is full in every op. MLP per layer: 1.21 -
+1.24 ms for the layers whose buffers were allocated first (0, 1, 6, 7), 1.30 - 1.38 ms (2, 3, 8 - 11), 1.5 - 2.8 ms
+(12 - 23). With the buffers allocated last layer first (`WM_ALLOC_REV=1`) the pattern is mirrored (23, 22, 17, 16
+fast). The phone had 642 MB free, all of it in blocks of 32 KB or less (`/proc/buddyinfo`: nothing at order 4 or
+above; up 4 days 21 h), so most of the 2.2 GB is made of 4 KB pages. Not fixed: needs free large blocks (memory
+compaction or a fresh boot, both the phone owner's call).
