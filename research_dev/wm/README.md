@@ -342,3 +342,49 @@ Waypoint attention now: softmax 159 of 269 us (the threads compute all of that t
 unit is busy 3.73 of 4.39 ms, so it sets the pace there.
 Open: the output tiles of a group are zeroed on the main thread (Matrix-Game: 360 KB per group, part of 0.28 ms
 "finish"); an update job with no previous output would skip that.
+
+## Where variant 37 stands against the hardware (probes 38 - 45), step 10
+
+Probes on the pipelined kernel (`steps/pipe_probe_*.txt`, output wrong on purpose; Waypoint attention, cold, 2 runs,
+microseconds; "softmax" = the main thread's softmax phase):
+
+| softmax replaced by | total | softmax phase |
+|---|---|---|
+| nothing (37) | 270 | 160 |
+| no row sums (42) | 263 | 154 |
+| row maxima, then P = S (41) | 236 | 102 |
+| P = S (40) | 233 | 74 |
+| threads woken, no work (39) | 231 | 24 |
+| no softmax at all (38) | 228 | 11 |
+| exponentials + sums on register values, no memory access (43) | 248 | 138 |
+
+Measured, per score vector and thread (139,264 vectors per call): arithmetic alone 13.4 cycles with 8 threads, 13.1
+with 4, 13.0 with 2 (scales with the threads, the vector units are not shared); reads and writes of the fast memory
+alone (2 reads, 1 write, maximum) 9.2 cycles with 8 threads and 5.0 with 2 (shared: the cost per thread grows 1.8x);
+the whole softmax 15.9 - 16.5 cycles with 8 threads, 15.1 with 2. The compiled loops hold 7 packets per vector (4
+vectors: 4 for the maxima, 24 for the exponential; 3 multiplies, 2 float add / sub, 3 conversions per vector), so a
+packet takes about 2 cycles. Probes that change the packing did not move it: sums kept in qf16 (44) 138 us, eight
+exponentials per step (45) 133 us against 138 us.
+
+Lower limits of the parts if each ran alone (Waypoint attention): vector threads 136 us (arithmetic 114), matrix unit
+120 us busy, K / V fetch 112 us of waits (3.5 us per key block). They overlap, so the hardware would allow about
+140 - 150 us (derived, not measured). Measured: 261 us after step 10. The difference is work of the main thread that
+overlaps nothing: transfer calls 18, queue pushes 8, queue pops 17, per-group finish (rescale tiles, store, zeroing)
+32, running maximum / sum and wake-ups 24, set-up 19 us.
+Matrix-Game self-attention (probes: 1 - 2 cold passes): no softmax 3,434 - 3,518 us, measured 4,222 us after step 10;
+the matrix unit is busy 3,728 us of it (3,343 us when the vector threads are idle: the fast memory is shared).
+
+Step 10 (`hmx-queue.h`): a push to the matrix-unit queue made a kernel wake-up call each time; it is skipped while
+the queue thread polls. Same bits (`check_sm_*.txt`, whole layer, two-pass layer). Cold, median of 3:
+
+| | before | step 10 |
+|---|---|---|
+| Waypoint attention | 270 us | 261 us (-3.5 %) |
+| Matrix-Game self / cross attention | 4,399 / 1,066 us | 4,222 / 1,069 us |
+| Waypoint layer / two passes | 1.911 / 2.446 ms | 1.854 / 2.390 ms (-3.0 % / -2.3 %) |
+| Matrix-Game layer | 18.18 ms | 17.89 ms (-1.6 %) |
+| 24 Waypoint layers (phone up 2 h 53 min) | 48.90 ms | 47.38 ms (-3.1 %) |
+
+Earlier softmax work (2026-12-14: row sums on the matrix unit, scores copied to the stack, strip order, zero-vector
+skip) is either in this kernel or was measured slower; the one idea left from it, a one-pass softmax with the maximum
+of the block before, changes rounding and needs an overflow fall-back (not done).

@@ -280,12 +280,16 @@ static void fa_look_fused_thread(unsigned int n, unsigned int i, void * data) {
     fa_look_fused_args_t * a = (fa_look_fused_args_t *) data;
     if (i < a->n_sm) {
         const int var = a->sm->factx->variant;
-        if (var == 28) {
+        if (var == 28 || var == 39) {
             return;  // timing probe: the worker dispatch alone
         }
         if (var >= 32) {  // 32: rows dealt out in groups of 8 (all threads busy, even shares); 33: 32 + row sums on the matrix unit
             // 34 / 35 / 36: 32 + the workers poll between the key blocks (400 / 100 / 1600 polls) and do not sleep
-            (var == 33 ? fa_softmax_tio_5 : fa_softmax_tio_7)(a->n_sm, i, a->sm);
+            // 37: one pipeline across heads; timing probes on it (output wrong on purpose): 38 no softmax, 39 dispatch only,
+            // 40 copy only, 41 maxima + copy, 42 no row sums, 43 the exponentials and sums on register values (no memory access)
+            // 44 = 43 with qf16 sums, 45 = 43 with eight exponentials per step
+            (var == 33 || var == 42 ? fa_softmax_tio_5 : var == 40 ? fa_softmax_tio_9 : var == 41 ? fa_softmax_tio_8 : var == 43 ? fa_softmax_tio_10 : var == 44 ? fa_softmax_tio_11 : var == 45 ? fa_softmax_tio_12 :
+                                                                                                                                      fa_softmax_tio_7)(a->n_sm, i, a->sm);
             return;
         }
         if (var >= 18 && var <= 31) {  // strip-major order: 18 / 19 copy only (16 / 4 row pairs), 20 / 21 / 22 = 14 with 4 / 8 / 16
@@ -414,7 +418,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     const size_t col_vec_bytes     = hex_align_up(g_br * sizeof(__fp16), 256);
 
     // variant 37: one pipeline across heads and query blocks (below); needs the tile-order sources of one batch entry
-    const bool pipe = octx->op_params[8] == 37 && neq3 == 1;
+    const bool pipe = octx->op_params[8] >= 37 && octx->op_params[8] <= 45 && neq3 == 1;  // 38 - 45: timing probes
     uint8_t * vtcm_cur = ctx->vtcm_base;
     __fp16 *  o_tiles[2], *k_tiles[2], *sp_tiles[2], *d_tiles[2], *q_buf[2];
     factx.vtcm_q_tiles = q_buf[0] = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, q_tile_bytes);
@@ -474,7 +478,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     ou_job[0].ones_tile = ou_job[1].ones_tile = ones_tile;
 
     // only inside the attention: polling through the whole layer made the linear stages slower (Waypoint layer +4 %)
-    worker_pool_set_spin(wp, factx.variant == 34 || factx.variant == 37 ? 400 : factx.variant == 35 ? 100 : factx.variant == 36 ? 1600 : 0);
+    worker_pool_set_spin(wp, factx.variant == 34 || factx.variant >= 37 ? 400 : factx.variant == 35 ? 100 : factx.variant == 36 ? 1600 : 0);
     memset(g_fa_ph, 0, sizeof(g_fa_ph));
     g_look_mx_busy    = 0;
     uint64_t fa_lap_t = hex_get_cycles();
@@ -581,7 +585,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                 PG_Q_FETCH(u2);
                 n_fetch += G;
             }
-            FA_LAP(3);
+            FA_LAP(0);  // slot 0 in this path: the transfer calls
 
             factx.vtcm_s_tiles = sp_tiles[g & 1];
             factx.vtcm_p_tiles = sp_tiles[g & 1];
@@ -602,7 +606,9 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
             sargs.kv_start         = b * Bc;
             sargs.q_start          = q_start;
             fa_look_fused_args_t fargs = { &sargs, NULL, NULL, (unsigned int) hex_smax(1, hex_smin(n_threads, n_rows_g / 8)) };
-            worker_pool_run_func(wp, fa_look_fused_thread, &fargs, n_threads);
+            if (factx.variant != 38) {
+                worker_pool_run_func(wp, fa_look_fused_thread, &fargs, n_threads);
+            }
             fa_ml_update_and_build_d(&factx, n_rows_g, n_row_tiles, 0);
             FA_LAP(5);
             for (uint32_t c_ = 0; c_ < n_fetch; ++c_) {
@@ -645,6 +651,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
             ou->n_tiles_per_bc   = n_tiles_per_bc;
             ou->DV_tiles         = DV / 32;
             hmx_queue_push(hq, hmx_queue_make_desc(fa_look_ou_worker, ou));
+            FA_LAP(2);  // slot 2 in this path: pushes to the matrix-unit queue
             if (b == n_blk - 1) {
                 // O = diag(1/l) @ O of this group, queued behind its last update: o_tiles[(g + 1) & 1] -> o_tiles[g & 1]
                 factx.vtcm_d_tiles = d_fin;
@@ -656,12 +663,13 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                 on_job.n_row_tiles      = n_row_tiles;
                 on_job.n_row_tiles_g_br = n_row_tiles_g_br;
                 on_job.DV_tiles         = DV / 32;
-                hmx_queue_push(hq, hmx_queue_make_desc(fa_look_on_worker, &on_job));
                 FA_LAP(6);
+                hmx_queue_push(hq, hmx_queue_make_desc(fa_look_on_worker, &on_job));
             }
             if (has2) {
                 PG_PUSH_QK(u2, b2, g + 2);  // S buffer g & 1: queued behind OU(g), which reads it as P
             }
+            FA_LAP(2);
             if (b > 0) {
                 hmx_queue_pop(hq);  // OU(g - 1)
             }

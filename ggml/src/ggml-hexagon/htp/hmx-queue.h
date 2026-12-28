@@ -44,6 +44,7 @@ struct hmx_queue {
     uint32_t         capacity;
 
     atomic_uint      seqn;      // incremented for all pushes, used with futex
+    atomic_uint asleep;  // the queue thread is inside (or about to enter) its futex wait
     qurt_thread_t    thread;
     void *           stack;
     uint32_t         hap_rctx;
@@ -74,9 +75,12 @@ static inline bool hmx_queue_push(struct hmx_queue * q, struct hmx_queue_desc d)
 
     q->desc[iw] = d;
     atomic_store(&q->idx_write, (iw + 1) & q->idx_mask);
-    // wake up our thread
+    // wake up our thread, unless it is polling (the kernel call cost about 0.25 us per push in the attention loop).
+    // The thread sets asleep before it waits and the wait checks seqn, so a push between the two is not lost.
     atomic_fetch_add(&q->seqn, 1);
-    qurt_futex_wake(&q->seqn, 1);
+    if (atomic_load(&q->asleep)) {
+        qurt_futex_wake(&q->seqn, 1);
+    }
 
     return true;
 }

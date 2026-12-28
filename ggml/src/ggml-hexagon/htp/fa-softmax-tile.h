@@ -228,6 +228,69 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
     HVX_Vector       sh[4]     = { v_zero, v_zero, v_zero, v_zero };                                             // mode 7: fp16 lane sums
     const HVX_Vector v_neg_inf = Q6_Vh_vsplat_R(0xfbff);
 
+    if (mode == 11) {  // timing probe: mode 10 with the sums kept in qf16 between the adds (one conversion less per vector)
+        HVX_Vector       c     = v_zero;
+        const HVX_Vector c_inc = Q6_Vh_vsplat_R(1);
+        HVX_Vector       aq[4];
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            aq[j] = Q6_Vqf16_vadd_VhfVhf(v_zero, v_zero);
+        }
+        for (size_t t = 0; t < n_ct; ++t) {
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                aq[j] = Q6_Vqf16_vadd_Vqf16Vhf(aq[j], fa_exp2_int(Q6_V_vxor_VV(m_prev[j], c), m_prev[j]));
+            }
+            c = Q6_Vh_vadd_VhVh(c, c_inc);
+        }
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            m_out[j]   = m_prev[j];
+            sum_out[j] = Q6_Vhf_equals_Vqf16(aq[j]);
+        }
+        return;
+    }
+    if (mode == 12) {  // timing probe: mode 10 with eight exponentials per step (two column tiles)
+        HVX_Vector       c     = v_zero;
+        const HVX_Vector c_one = Q6_Vh_vsplat_R(1), c_two = Q6_Vh_vsplat_R(2);
+        for (size_t t = 0; t < n_ct; t += 2) {
+            const HVX_Vector c1 = Q6_Vh_vadd_VhVh(c, c_one);
+            HVX_Vector       e[8];
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                e[j]     = fa_exp2_int(Q6_V_vxor_VV(m_prev[j], c), m_prev[j]);
+                e[j + 4] = fa_exp2_int(Q6_V_vxor_VV(m_prev[j], c1), m_prev[j]);
+            }
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                sh[j] = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vadd_VhfVhf(sh[j], e[j]), e[j + 4]);
+            }
+            c = Q6_Vh_vadd_VhVh(c, c_two);
+        }
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            m_out[j]   = m_prev[j];
+            sum_out[j] = sh[j];
+        }
+        return;
+    }
+    if (mode == 10) {  // timing probe: the exponentials and the sums of a strip on register values, no score read, no P written
+        HVX_Vector       c     = v_zero;
+        const HVX_Vector c_inc = Q6_Vh_vsplat_R(1);
+        for (size_t t = 0; t < n_ct; ++t) {
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                sh[j] = Q6_Vhf_vadd_VhfVhf(sh[j], fa_exp2_int(Q6_V_vxor_VV(m_prev[j], c), m_prev[j]));
+            }
+            c = Q6_Vh_vadd_VhVh(c, c_inc);
+        }
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            m_out[j]   = m_prev[j];
+            sum_out[j] = sh[j];
+        }
+        return;
+    }
     if (mode == 9) {
         for (size_t t = 0; t < n_ct; ++t) {
 #pragma clang loop unroll(full)

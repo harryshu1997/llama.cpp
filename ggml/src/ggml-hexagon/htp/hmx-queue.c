@@ -74,7 +74,9 @@ static void hmx_queue_thread(void * arg) {
         if (seqn == prev_seqn) {
             if (--poll_cnt) { hex_pause(); continue; }
             FARF(HIGH, "hmx-queue-thread: sleeping");
+            atomic_store(&q->asleep, 1);
             qurt_futex_wait(&q->seqn, prev_seqn);
+            atomic_store(&q->asleep, 0);
             continue;
         }
         prev_seqn = seqn;

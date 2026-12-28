@@ -2,6 +2,7 @@
 # (fa-look.h, profile slots in 16-cycle units) in microseconds, over the cold passes (passes 2.., every op >= 1990 MHz).
 # Columns: total | q load | key fetch + first products | fetch waits | waits for the matrix unit | softmax (dispatch,
 # vector threads, running max / sum, rescale tiles) | finish (normalise, store) | matrix unit busy (overlaps the others).
+# Pipelined variants (37 and up): "q load" = time inside the transfer calls, "keys" = pushes to the matrix-unit queue.
 import sys, re, statistics as st, collections
 P = collections.OrderedDict(); last = None
 for l in open(sys.argv[1], errors='replace'):

@@ -1154,7 +1154,7 @@ FA_INLINE void fa_softmax_tio_impl(unsigned int n, unsigned int i, void * data, 
             for (int j = 0; j < 4; ++j) {
                 const HVX_VectorPred q_ins = Q6_Q_and_QQn(Q6_Q_vsetq2_R((off + 2 * j + 2) * 2), Q6_Q_vsetq_R((off + 2 * j) * 2));
                 acc_m                      = Q6_V_vmux_QVV(q_ins, mo[j], acc_m);
-                acc_s                      = Q6_V_vmux_QVV(q_ins, mode == 7 ? so[j] : v_one, acc_s);
+                acc_s                      = Q6_V_vmux_QVV(q_ins, (mode == 7 || mode >= 10) ? so[j] : v_one, acc_s);  // 10 - 12: keeps the probe's arithmetic alive
             }
         }
         // the lanes of groups [gf, ge): 16 bytes per group
@@ -1165,6 +1165,11 @@ FA_INLINE void fa_softmax_tio_impl(unsigned int n, unsigned int i, void * data, 
 }
 static void fa_softmax_tio_7(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 7); }
 static void fa_softmax_tio_5(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 5); }
+static void fa_softmax_tio_8(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 8); }
+static void fa_softmax_tio_9(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 9); }
+static void fa_softmax_tio_10(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 10); }
+static void fa_softmax_tio_11(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 11); }
+static void fa_softmax_tio_12(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 12); }
 #endif
 
 // Serial m/l update + build_D.  Must run after softmax barrier (s_rowmax written by all threads).
