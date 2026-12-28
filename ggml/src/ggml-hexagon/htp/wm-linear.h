@@ -21,6 +21,7 @@
 //  128  f32 output: the store adds the residual = the op's last source (src[2]; fused MLP: src[3])
 //  256  f32 input: RMS norm of every row inside the input conversion (epsilon = op_params[0], float bits), so the norm
 //       before a projection needs no pass of its own; not with depth slabs (the conversion must see the whole row)
+// 1024  (alone) hand-off with another engine (wm_handoff below)
 //  512  a whole transformer layer as one op (wm_layer below): its params and sources are described there
 // 4096, 8192  timing probes (g_wm_probe below)
 // Other params as on the stock path: [6] 1 = squared ReLU on the output, 2 = GELU, 3 = SiLU on the output (2 and 3 with
@@ -1145,8 +1146,34 @@ static int wm_layer(struct htp_ops_context * octx) {
 }
 #endif
 
+// Layout bit 1024 alone: no layer, a hand-off with another engine over a page of shared memory (src[0], 32-bit counters,
+// each on its own cache lines). op_params[9] = 1: counter 0 goes up by one (all outputs so far are in memory: every op
+// ends with a cache flush); 2: waits until counter 32, written by the other side, has reached the number of waits so far
+// (counter 64). Gives up after 100 ms, so a dead partner cannot hang the queue. Users: research_dev/wm/gpu/vk/vklayer.c
+static int wm_handoff(struct htp_ops_context * octx) {
+    volatile uint32_t * f = (volatile uint32_t *) octx->src[0]->data;
+    if (octx->op_params[9] == 1) {
+        f[0] = f[0] + 1;
+        hex_l2flush((void *) f, 256);
+        return HTP_STATUS_OK;
+    }
+    const uint32_t want = f[64] + 1;
+    f[64] = want;
+    const uint64_t t0 = HAP_perf_get_time_us();
+    while (hex_l2flush((void *) (f + 32), 256), (int32_t) (f[32] - want) < 0) {
+        if (HAP_perf_get_time_us() - t0 > 100000) {
+            return HTP_STATUS_INTERNAL_ERR;
+        }
+        hex_pause();
+    }
+    return HTP_STATUS_OK;
+}
+
 static int wm_op(struct htp_ops_context * octx) {
     const int lay = octx->op_params[8];
+    if (lay == 1024) {
+        return wm_handoff(octx);
+    }
     g_wm_probe    = (lay >> 12) & 3;
     g_wm_ph[7]    = 1;
     const int ret = (lay & 512) ? wm_layer(octx) : (lay & 8) ? wm_mlp(octx) : wm_linear(octx);

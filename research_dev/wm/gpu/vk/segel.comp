@@ -1,0 +1,62 @@
+// segel.comp: the passes between the products of the row segment (vkseg.c). One work group = one subgroup of 64.
+// mode 0 GELU (tanh form) in place; 1 residual add + RMS norm: x = f32[a] + fp16[b], f32[c] = x, fp16[d] = x / rms(x), one
+// row per group; 2 softmax over n keys of a row of 320 (the rest is 0), one row and head per group; 3 rows -> 32 x 32
+// tiles of row pairs (the NPU's order), 4 back, 5 as 3 but every tile transposed. Offsets in values.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer BS4 { f16vec4 h[]; };
+layout(set = 0, binding = 0) buffer BS1 { float16_t s[]; };
+layout(set = 0, binding = 2) buffer BF { vec4 f[]; };
+layout(push_constant) uniform P { uint mode, a, b, c, d, n, w, eps; } p;
+void main() {
+    const uint g = gl_WorkGroupID.x, l = gl_LocalInvocationID.x, id = gl_GlobalInvocationID.x;
+    if (p.mode == 0u) {
+        for (uint i = id * 4; i < id * 4 + 4 && i < p.n / 4; i++) {
+            const vec4 x = vec4(h[p.a / 4 + i]);
+            h[p.a / 4 + i] = f16vec4(0.5 * x * (1.0 + tanh(clamp(0.7978845608 * (x + 0.044715 * x * x * x), -8.0, 8.0))));
+        }
+    } else if (p.mode == 1u) {
+        const uint per = p.w / 256, o = g * p.w / 4 + l * per;
+        vec4 x[8]; float sq = 0.0;
+        for (uint i = 0; i < per; i++) {
+            x[i] = f[p.a / 4 + o + i] + vec4(h[p.b / 4 + o + i]);
+            f[p.c / 4 + o + i] = x[i]; sq += dot(x[i], x[i]);
+        }
+        const float k = inversesqrt(subgroupAdd(sq) / float(p.w) + uintBitsToFloat(p.eps));
+        for (uint i = 0; i < per; i++) h[p.d / 4 + o + i] = f16vec4(x[i] * k);
+    } else if (p.mode == 2u) {
+        const uint o = p.a + (gl_WorkGroupID.y * p.w + g) * 320 + l * 5;
+        float x[5]; float m = -1e30;
+        for (uint i = 0; i < 5; i++) { x[i] = l * 5 + i < p.n ? float(s[o + i]) * 0.08838834765 : -1e30; m = max(m, x[i]); }
+        m = subgroupMax(m); float t = 0.0;
+        for (uint i = 0; i < 5; i++) { x[i] = l * 5 + i < p.n ? exp(x[i] - m) : 0.0; t += x[i]; }
+        t = 1.0 / subgroupAdd(t);
+        for (uint i = 0; i < 5; i++) s[o + i] = float16_t(x[i] * t);
+    } else if (p.mode == 5u) {
+        // rows -> tiles transposed (what the attention reads as K): invocation = (row tile, column tile, 4 columns)
+        const uint nt = p.w / 32, r = id / (p.d * 8) * 32, t = p.c + id / 8 % p.d, j = id % 8;
+        if (r >= p.n) return;
+        const uint q = (r * p.w + t * 32 + 4 * j) / 4, e = ((r / 32 * nt + t) * 1024 + j * 128) / 4;
+        for (uint i = 0; i < 16; i++) {
+            const f16vec4 x = h[p.a / 4 + q + 2 * i * p.w / 4], y = h[p.a / 4 + q + (2 * i + 1) * p.w / 4];
+            h[p.b / 4 + e + i] = f16vec4(x.xy, y.xy); h[p.b / 4 + e + 16 + i] = f16vec4(x.zw, y.zw);
+        }
+    } else {
+        // invocation = (row pair, column tile c + 0 .. d - 1); w = row width
+        const uint nt = p.w / 32, r = id / p.d * 2, t = p.c + id % p.d;
+        if (r >= p.n) return;
+        const uint q = (r * p.w + t * 32) / 4, e = ((r / 32 * nt + t) * 1024 + r % 32 / 2 * 64) / 4;
+        for (uint i = 0; i < 8; i++) {
+            if (p.mode == 3u) {
+                const f16vec4 x = h[p.a / 4 + q + i], y = h[p.a / 4 + q + p.w / 4 + i];
+                h[p.b / 4 + e + 2 * i] = f16vec4(x.x, y.x, x.y, y.y); h[p.b / 4 + e + 2 * i + 1] = f16vec4(x.z, y.z, x.w, y.w);
+            } else {
+                const f16vec4 x = h[p.a / 4 + e + 2 * i], y = h[p.a / 4 + e + 2 * i + 1];
+                h[p.b / 4 + q + i] = f16vec4(x.x, x.z, y.x, y.z); h[p.b / 4 + q + p.w / 4 + i] = f16vec4(x.y, x.w, y.y, y.w);
+            }
+        }
+    }
+}

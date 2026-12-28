@@ -1,0 +1,33 @@
+// segmm.comp: C = A B with VK_KHR_cooperative_matrix (as mm.comp) on parts of shared buffers: offsets and strides come as
+// push constants, dimension z of the dispatch steps through heads. The input direction is summed in pieces of kseg
+// values: fp16 sums over 8,960 products lose 1.4e-2, short pieces added up lose far less.
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer BS { float16_t s[]; };   // activations
+layout(set = 0, binding = 1) readonly buffer BW { float16_t w[]; };   // weights
+layout(set = 0, binding = 3) writeonly buffer BO { float16_t o[]; };  // the same buffer as s: the driver (Adreno 840) refuses a pipeline that loads and stores tiles through one binding
+layout(push_constant) uniform P { uint K, a0, astr, az, b0, bstr, bz, c0, cstr, cz, kseg; } p;
+void main() {
+    const uint r0 = gl_WorkGroupID.y * 64, n0 = gl_WorkGroupID.x * 64, z = gl_WorkGroupID.z;
+    const uint a = p.a0 + z * p.az + r0 * p.astr, b = p.b0 + z * p.bz + n0, c = p.c0 + z * p.cz + r0 * p.cstr + n0;
+    coopmat<float16_t, gl_ScopeSubgroup, 64, 64, gl_MatrixUseAccumulator> sum =
+        coopmat<float16_t, gl_ScopeSubgroup, 64, 64, gl_MatrixUseAccumulator>(float16_t(0));
+    for (uint k0 = 0; k0 < p.K; k0 += p.kseg) {
+        coopmat<float16_t, gl_ScopeSubgroup, 64, 64, gl_MatrixUseAccumulator> acc =
+            coopmat<float16_t, gl_ScopeSubgroup, 64, 64, gl_MatrixUseAccumulator>(float16_t(0));
+        const uint k1 = min(k0 + p.kseg, p.K);
+        for (uint k = k0; k < k1; k += 16) {
+            coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> ma;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 64, gl_MatrixUseB> mb;
+            coopMatLoad(ma, s, a + k, p.astr, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb, w, b + k * p.bstr, p.bstr, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(ma, mb, acc);
+        }
+        sum = sum + acc;
+    }
+    coopMatStore(sum, o, c, p.cstr, gl_CooperativeMatrixLayoutRowMajor);
+}

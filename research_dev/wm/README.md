@@ -718,3 +718,58 @@ Other sizes for the self-attention (3 runs): 672 x 1,792 3.94; 1,344 x 896 4.09;
 and 544 x 2,176 4.46 (no room left for the third output buffer, so the stores wait); 2,656 x 384 4.86. The matrix unit
 is busy for 3.70 of the 3.92 ms. Waypoint: same bits as before (its rows are multiples of 32), 1.62 ms.
 K and V may now be views into one wide q, k, v tensor (the step from one tile row to the next comes from nb[1]).
+
+## Step 19: rows shared with the GPU from the attention's output to the next q, k, v (`gpu/vk/vklayer.c`): +5 % cold, a loss when it runs on
+
+Where the 15.29 ms of the Matrix-Game layer go (step 18, phase timers, NPU alone):
+
+| op | total ms | matrix unit busy | the rest: it waits |
+|---|---|---|---|
+| self-attention | 3.97 | 3.70 | 0.27 |
+| down + residual | 3.53 | 3.03 | 0.49 |
+| up + GELU | 3.13 | 2.87 | 0.26 |
+| q, k, v | 1.69 | 1.47 | 0.22 |
+| o + residual | 0.91 | 0.49 | 0.42 |
+| xo + residual | 0.87 | 0.49 | 0.38 |
+| xq | 0.70 | 0.49 | 0.21 |
+| cross-attention | 0.50 | 0.23 | 0.26 |
+| layer | 15.29 | 12.77 | 2.52 (16 %) |
+
+So the NPU alone cannot get below 12.8 ms at these matrix rates (23 - 25.5 TFLOP/s), whatever the kernels do (derived).
+
+Everything after the self-attention works row by row, so the GPU can take rows through the whole stretch o - residual -
+norm - xq - cross-attention - xo - residual - norm - up - GELU - down - residual - norm - q, k, v with ONE hand-off each way
+per layer (before: only up and down, two hand-offs for 6 ms of work). `vkseg.h` is that stretch in one Vulkan submit;
+`vklayer.c` chains real layers, NPU alone against shared, on one block of memory (no copies). The NPU's graph is queued
+once; it computes the attention of the GPU's rows first, signals, and waits inside the queue for the GPU's q, k, v
+(`wm_handoff`, layout bit 1024).
+
+GPU alone, 448 rows: 8.4 ms (6.1 TFLOP/s in the products); next to the NPU 14 ms, all of it slower, at an unchanged
+1,200 MHz: both sides are at the memory. Cold, 4 chained layers, 12 rounds, NPU clock 2,035 MHz in every pass:
+
+| GPU rows (16 are padding) | NPU alone | shared | GPU signal -> done |
+|---|---|---|---|
+| 320 | 15.63 ms per layer | 15.12 (-3.2 %) | 9.5 ms, idle at the end |
+| 384 | 15.62 | 14.83 (-5.1 %) | 12.9 ms, balanced |
+| 448 (4 rounds) | 15.58 | 15.30 (-1.8 %) | 14.4 ms, the NPU waits |
+
+Back to back without pauses, each side in a run of its own (one run each, starts at 39.5 and 41.1 C), ms per layer:
+
+| seconds | 0-5 | 5-10 | 10-15 | 15-20 | 20-25 | 25-30 | 30-35 |
+|---|---|---|---|---|---|---|---|
+| NPU alone | 19.84 | 21.09 | 21.66 | 21.89 | 22.05 | 22.34 | 22.57 |
+| shared, 384 rows | 19.19 | 20.98 | 21.75 | 22.17 | 22.85 | 23.86 | 25.10 |
+
+After about 10 s the GPU's heat costs the NPU more clock than the GPU's rows save: 11 % slower at 30 s. Alternating
+passes of 60 ms had shown -13 % there: wrong, both sides then carry the GPU's heat. Compare long runs one side at a time.
+
+Correct: after one layer the NPU's rows are bit-identical, the GPU's rows differ by 8.5e-4 (residual) and 3.5e-3 (q, k, v);
+after 4 layers 1.5e-3 / 3.7e-3 on the GPU's rows and 1.7e-4 / 3.9e-4 on the NPU's; two shared runs give the same bits. The
+error is the length of the fp16 partial sums: 448 rows against double, q k v: 7.6e-3 with one sum over all inputs, 4.0e-3 with
+pieces of 512, 2.2e-3 with 128 (`KSEG`, no slower next to the NPU). The 1.5e-2 of the
+older row cut (one sum over 8,960 inputs) fits that, other test data (derived).
+Cost: a second copy of the weights in row order, 85 MB per layer, 2.5 GB for 30 layers. Verdict: not for the model.
+
+Traps: the Adreno driver refuses a pipeline that loads and stores cooperative matrices through one binding (two bindings
+to one buffer are fine); summing the pieces in f32 through element access hung the GPU once (one timeout, not used again).
+Block sizes and row counts for a cut layer: `cut_steps.py`. Per-op NPU times of a run: `gpu/vk/npuops.py`.
