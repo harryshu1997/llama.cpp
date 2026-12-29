@@ -46,6 +46,10 @@ FA_INLINE HVX_Vector fa_exp2_qf16(HVX_Vector x_qf16, const int order) {
     return Q6_V_vmux_QVV(q_underflow, zero_v, y);
 }
 
+// The integer exponential returns 2^FA_EXP2_UP times the weight: the row sums carry the same factor, the division by them takes it out,
+// and weights down to 2^-15 of the row's largest one count (fp16 has no normal number below 2^-14; 5,280 keys have long tails).
+#define FA_EXP2_UP 1
+
 // 2^(s - m) for s <= m, IEEE fp16 in and out, integer arithmetic after one subtraction and one conversion:
 // t = trunc(2048 * (s - m)), k = t >> 11, f = t & 2047, result = 2^k * 2^(f / 2048).  The 10-bit mantissa of
 // 2^(f / 2048) is a fixed-point cubic (fit_exp2_int.py: at most 0.62 mantissa steps off) and the fp16 bits are assembled.
@@ -63,7 +67,7 @@ FA_INLINE HVX_Vector fa_exp2_int(HVX_Vector s, HVX_Vector m) {
     y            = Q6_Vh_vmpy_VhVh_s1_rnd_sat(y, u);
     y            = Q6_Vh_vadd_VhVh(y, Q6_Vh_vsplat_R(0x2c83));
     HVX_Vector g = Q6_Vh_vmpy_VhVh_s1_rnd_sat(y, f);                // mantissa, 0..1023
-    HVX_Vector e = Q6_Vh_vadd_VhVh(k, Q6_Vh_vsplat_R(15));          // biased exponent
+    HVX_Vector e = Q6_Vh_vadd_VhVh(k, Q6_Vh_vsplat_R(15 + FA_EXP2_UP));  // biased exponent
     return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(e, zero_v), Q6_Vh_vaslacc_VhVhR(g, e, 10), zero_v);
 }
 

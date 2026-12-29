@@ -79,7 +79,7 @@ typedef struct {
     const __fp16 * ones;                // the activation tile that picks the row set, one per row tile (ones_stride = 1) or one for all (0)
     uint32_t       ones_stride;
     const __fp16 * gate;                // a 256-byte output scale table per column tile, or NULL; then
-    __fp16 *       tmp;                 // the gated sum is rounded to fp16 in this tile before the residual is added
+    __fp16 *       tmp;                 // the gated sum is rounded to fp16 in one of these two tiles before the residual is added
 } wm_job_t;
 
 // c (+)= a b for a block of row tiles and column tiles; as core_mma_chunk_fp16, with the row strides of c and a free
@@ -98,6 +98,19 @@ static void wm_job_fn(void * data) {
     const uint64_t t0 = hex_get_cycles();
 
     hmx_job_begin(job->scales);
+    __fp16 * gated = NULL;  // output tile whose gated sum waits in tmp[(n - 1) % 2]: read one tile later, never right after its store
+    uint32_t n     = 0;
+#define WM_GATED()                                                                                    \
+    do {                                                                                              \
+        const __fp16 * e_ = job->eye, * t_ = job->tmp + (size_t) ((n - 1) % 2) * WM_ELMS;             \
+        __asm__ __volatile__("" : "+r"(e_), "+r"(t_) : : "memory");                                   \
+        Q6_activation_hf_mxmem_RR((unsigned int) t_, 2047);                                           \
+        Q6_weight_hf_mxmem_RR((unsigned int) e_, 2047);                                               \
+        __asm__ __volatile__("" : "+r"(e_));                                                          \
+        Q6_activation_hf_mxmem_RR((unsigned int) (job->res + (gated - job->c)), 2047);                \
+        Q6_weight_hf_mxmem_RR((unsigned int) e_, 2047);                                               \
+        hmx_store_hf(gated);                                                                          \
+    } while (0)
     for (uint32_t i = 0; i < n_row_tiles; ++i) {
         const __fp16 * row_base = job->a + (size_t) i * job->a_stride * WM_ELMS;
         __fp16 *       res_base = job->c + (size_t) i * job->c_stride * WM_ELMS;
@@ -136,20 +149,23 @@ static void wm_job_fn(void * data) {
                 col_tiles += kb * WM_ELMS;
             }
             if (job->gate) {
-                const __fp16 * e = job->eye, * t = job->tmp;
                 Q6_bias_mxmem2_A((void *) (job->gate + (size_t) j * 128));
-                hmx_store_hf(job->tmp);
+                hmx_store_hf(job->tmp + (size_t) (n % 2) * WM_ELMS);
                 Q6_bias_mxmem2_A((void *) job->scales);
-                __asm__ __volatile__("" : "+r"(e), "+r"(t) : : "memory");
-                Q6_activation_hf_mxmem_RR((unsigned int) t, 2047);
-                Q6_weight_hf_mxmem_RR((unsigned int) e, 2047);
-                __asm__ __volatile__("" : "+r"(e));
-                Q6_activation_hf_mxmem_RR((unsigned int) (job->res + (acc - job->c)), 2047);
-                Q6_weight_hf_mxmem_RR((unsigned int) e, 2047);
+                if (gated) {
+                    WM_GATED();
+                }
+                gated = acc;
+                ++n;
+                continue;
             }
             hmx_store_hf(acc);
         }
     }
+    if (gated) {
+        WM_GATED();
+    }
+#undef WM_GATED
     g_wm_ph[1] += hex_get_cycles() - t0;
 }
 
@@ -246,7 +262,7 @@ typedef struct {
 // rows 2j and 2j+1), then a pair of fp16 is one 32-bit word and the layout is a 32 x 32 word transpose, five rounds of
 // word shuffles (as fa_k_transpose_tiles in the attention kernel).
 static inline void wm_transpose_pair(HVX_Vector * o, const HVX_Vector * s) {  // o may be s
-    HVX_Vector a[32], b[32];
+    HVX_Vector a[32];  // the rounds go back and forth between a and o: the callers' stacks have no room for a second one
     for (int j = 0; j < 16; ++j) {
         const HVX_VectorPair p = Q6_W_vdeal_VVR(s[16 + j], s[j], -2);
         a[2 * j]               = Q6_V_lo_W(p);
@@ -258,13 +274,15 @@ static inline void wm_transpose_pair(HVX_Vector * o, const HVX_Vector * s) {  //
         (out)[2 * j]            = Q6_V_lo_W(p_);                         \
         (out)[2 * j + 1]        = Q6_V_hi_W(p_);                         \
     }
-    WM_ROUND(b, a);
-    WM_ROUND(a, b);
-    WM_ROUND(b, a);
-    WM_ROUND(a, b);
+    WM_ROUND(o, a);
+    WM_ROUND(a, o);
+    WM_ROUND(o, a);
+    WM_ROUND(a, o);
     WM_ROUND(o, a);
 #undef WM_ROUND
 }
+
+#include "wm-real.h"
 
 typedef struct {
     uint16_t u, scale;  // fp16 bits of U and 2 / U
@@ -568,8 +586,6 @@ static int wm_act_threads(const struct htp_context * ctx, const uint8_t * p, int
     return fit < 1 ? 1 : hex_smin(n_threads, fit);
 }
 
-#include "wm-real.h"
-
 // Rows [r0, r1) of a row block's f32 input to fp16 tiles, with the arithmetic of the stock conversion
 // (transfer_activation_chunk_fp32_to_fp16_dma_pipelined), but starting at any even row: the next block is converted in
 // small pieces while the matrix unit works on this one. Thread 0, the caller, leaves its share to the others: its
@@ -754,7 +770,10 @@ static int wm_linear(struct htp_ops_context * octx) {
     const size_t   fixed  = w_vtcm + t_size + (ks > 1 ? 2 * a_size + cnt * o_size : a_size + 4 * o_size);
     const uint32_t n_res  = ks > 1 && fixed < ctx->vtcm_size ? hex_smin(hex_smin(cnt, ks - 1), (ctx->vtcm_size - fixed) / o_size) : 0;
     const bool     res_mx = res_t && in_t && !norm_t && !g_wm_pre_n && (ks > 1 ? n_res >= 2 : fixed <= ctx->vtcm_size);
-    const uint32_t n_out  = ks > 1 ? cnt : unit ? hex_smax(3, unit + 2) : (out_t && out_dma ? (res_mx ? 4 : 3) : 2);  // slabs: every chunk's sums stay; else a rotating few
+    // whole-row passes: the matrix unit goes on while the vector threads are at a unit, as far as there is room for more buffers
+    const size_t   u_fix  = w_vtcm + t_size + 2 * a_size;
+    const uint32_t u_out  = hex_smax(unit + 2, hex_smin(2 * unit + 4, u_fix < ctx->vtcm_size ? (ctx->vtcm_size - u_fix) / o_size : 0));
+    const uint32_t n_out  = ks > 1 ? cnt : unit ? u_out : (out_t && out_dma ? (res_mx ? 4 : 3) : 2);  // slabs: every chunk's sums stay; else a rotating few
     // f32 input, several row blocks: when a second input buffer fits, the next block is converted during this one
     // residual rows in fast memory, per thread: 2 x WM_OR f32 rows or 2 fp16 row tiles of a chunk
     const size_t ores_size = !(lay & 128) || res_mx ? 0 : (size_t) n_threads * 2 * nc * (res_t ? 32 * sizeof(__fp16) : WM_OR * sizeof(float));
@@ -857,14 +876,19 @@ static int wm_linear(struct htp_ops_context * octx) {
     // Without an activation or a transposed part (which need the vector threads for every chunk) the threads normalise
     // each next block in one go while this thread hands out jobs.
     const bool    prog = n_threads > 1 && mc / 32 <= WM_MAX_RT && (ahead || (norm_t && conv2));
-    const bool    bg   = prog && norm_t && !o.act && !tr && !unit;
-    bool          open = false;  // the vector threads are at work on nj
+    const bool    bg   = prog && norm_t && !o.act && !tr;
+    bool          norm_due = false;  // bg: the next block's norm has not been started
+    bool          open = false;  // the vector threads are at work on nj or on xr.post
     wm_conv_job_t nj;
 #define WM_JOIN()                                    \
     do {                                             \
         if (open) {                                  \
+            if (xr.busy) {                           \
+                wm_post_fn(n_threads, 0, &xr.post);  \
+            }                                        \
             worker_pool_finish(ctx->worker_pool);    \
             open = false;                            \
+            wm_ext_flush(&xr, &d, out, o_size, n_out, o_seq); \
         }                                            \
     } while (0)
 #define WM_NOT_READY(t)                              \
@@ -883,11 +907,11 @@ static int wm_linear(struct htp_ops_context * octx) {
 
 #define WM_POST_PREV()                                                                                              \
     do {                                                                                                            \
-        if (!bg) {                                                                                                  \
+        if (!bg && !unit) {                                                                                         \
             WM_JOIN();                                                                                              \
         }                                                                                                           \
         if (prev_t % ks == ks - 1 && ext && ext->n_parts) {                                                         \
-            wm_ext_store(&xr, &d, n_threads, out, o_size, n_out, o_seq, prev_o, WM_MR(prev_t), WM_ROWS(prev_t), prev_i); \
+            open |= wm_ext_store(&xr, &d, out, o_size, n_out, o_seq, prev_o, WM_MR(prev_t), WM_ROWS(prev_t), prev_i); \
         } else if (prev_t % ks == ks - 1) {                                                                         \
             wm_store(&o, WM_OUT(prev_o), WM_MR(prev_t), WM_ROWS(prev_t), prev_i * nc, WM_COLS(prev_i)); \
             o_seq[prev_o] = d.pushed - 1;                                                                            \
@@ -895,6 +919,7 @@ static int wm_linear(struct htp_ops_context * octx) {
     } while (0)
 
     wm_lap_t = hex_get_cycles();
+    wm_ext_rope(&xr, &d, 0);
     if (in_t && !norm_t) {
         if (res_mx && ks == 1) {
             WM_R(0, 0, WM_OUT(0));
@@ -927,6 +952,7 @@ static int wm_linear(struct htp_ops_context * octx) {
                 hmx_queue_pop(ctx->hmx_queue);
                 WM_LAP(3);
                 WM_POST_PREV();
+                WM_JOIN();
                 WM_LAP(4);
                 have_prev = false;
             }
@@ -974,6 +1000,9 @@ static int wm_linear(struct htp_ops_context * octx) {
             WM_LAP(5);
             if (!pw) {
                 wm_wait(&d, w_seq[g % 2]);  // its weights (and a residual queued before them)
+            }
+            if (xr.busy >> o_idx & 1) {
+                WM_JOIN();  // the vector threads still have it
             }
             wm_wait(&d, o_seq[o_idx]);  // the last store out of its output buffer
             WM_LAP(2);
@@ -1041,11 +1070,17 @@ static int wm_linear(struct htp_ops_context * octx) {
             }
             // jobs tr_a .. tr_b - 1 store the transposed chunks (vector threads, longer than a job): no conversion next to them
             const uint32_t tr_a = tr0 / nc + 1, tr_b = tr1 / nc + 1, n_tr = tr_part && tr_b < cnt ? tr_b - tr_a : 0;
+            if (xr.busy && !worker_pool_busy(ctx->worker_pool)) {
+                WM_JOIN();
+            }
             if (bg) {
-                if (i == 0 && t + 1 < n_t) {  // its buffer is free: the last job of block t - 1 was waited for above
+                norm_due = i == 0 ? t + 1 < n_t : norm_due;
+                // its buffer is free: the last job of block t - 1 was waited for above. A pass over whole rows goes first, its buffers are waited for
+                if (norm_due && (!xr.busy || i + 1 == cnt)) {
                     WM_LAP(5);
                     WM_JOIN();
                     WM_NORM_START(t + 1);
+                    norm_due = false;
                     WM_LAP(0);
                 }
             } else if (conv2 && t + 1 < n_t && !(n_tr && i >= tr_a && i < tr_b) && !(prog && g == 0)) {  // job 1 first: job 0 ends with the first block's norm

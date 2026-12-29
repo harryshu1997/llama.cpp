@@ -116,7 +116,7 @@ if __name__ == "__main__" and sys.argv[1] == "check":
 
 # ---- files for the phone ----
 from vae_export import Out, tiles
-MC = {k: tuple(map(int, v.split("/"))) for k, v in dict(qkv="672/192", o="448/192", xq="672/192", xo="448/192", up="672/320", dn="672/384", a1="448/256", a2="672/256",
+MC = {k: tuple(map(int, v.split("/"))) for k, v in dict(qkv="448/192", o="448/192", xq="544/192", xo="448/192", up="672/320", dn="672/384", a1="448/256", a2="672/256",
       a3="896/256", a4="672/192", a5="448/256", a6="672/192", emb="896/192", head="896/64", **dict(x.split("=") for x in os.environ.get("MC", "").split())).items()}  # row / column block of every projection
 def inner(b): return b.reshape(*b.shape[:2], 16, 2, 32).transpose(0, 1, 2, 4, 3).astype(np.float16)  # [row tile, column tile, 32, 32] -> tiles
 def cut(a, rows): a = np.pad(a, [(0, rows - len(a)), (0, 0)]); return a.reshape(rows // 32, 32, -1, 32).transpose(0, 2, 1, 3)
@@ -125,7 +125,7 @@ def rope_tab(c, s, reps=1):  # [rows, dims] -> per row tile the cosines, then -s
     r = np.zeros((MP, c.shape[1])); co, si = r.copy(), r.copy(); co[:M], si[:M] = c.repeat(reps, 0), s.repeat(reps, 0); si[:, ::2] *= -1
     return np.concatenate([act(co, MP), act(si, MP)], 1)
 two = lambda b: np.stack([f16(b), b - f16(b)], -1).astype(np.float16)  # high and low part
-def ext(S=None, bias=None, gate=None, parts=(), rope=0, dh=0, kk=None, kv=None):
+def ext(S=None, bias=None, gate=None, parts=(), rope=0, dh=0):
     """wm_ext_t of wm-real.h with its tables; parts: (c0, c1, source, post, columns per norm, 1 / w or None)"""
     h = np.zeros(32, np.int32); body = []; at = [128]
     def put(a):
@@ -136,7 +136,6 @@ def ext(S=None, bias=None, gate=None, parts=(), rope=0, dh=0, kk=None, kv=None):
     h[5] = len(parts)
     for i, (c0, c1, src, post, nd, iw) in enumerate(parts): h[6 + 6 * i:12 + 6 * i] = c0, c1, src, post, nd, 0 if iw is None else put(iw.repeat(2).astype(np.float16))
     h[24], h[25] = rope, dh
-    if kk is not None: h[26], h[27], h[28] = put(kk.repeat(2, 1).astype(np.float16)), put(kv.repeat(2, 1).astype(np.float16)), len(kk)
     return h.tobytes() + b"".join(body)
 
 def export(out, cond, blocks):
@@ -144,8 +143,8 @@ def export(out, cond, blocks):
     dyn = [bytearray() for _ in range(blocks)]
     def raw(name, b):
         o.f.write(b); o.t.append(f"T {name} 1 {len(b) // 2} 1 W {o.at}"); o.at += len(b); o.f.write(bytes(-o.at % 4096)); o.at += -o.at % 4096
-    def host(name, per_block):  # a tensor the host fills before every block
-        at = len(dyn[0]); o.t.append(f"T {name} 1 {len(per_block[0]) // 2} 1 D {at}")
+    def host(name, per_block, cols=0):  # a tensor the host fills before every block
+        at = len(dyn[0]); z = len(per_block[0]) // 2; o.t.append(f"T {name} 1 {cols or z} {z // cols if cols else 1} D {at}")
         for d, b in zip(dyn, per_block): assert len(d) == at and len(b) == len(per_block[0]), name; d += b
     W = lambda name, w: o.weight(name, tiles(w), w.shape[1], w.shape[0])
     start = [3 * b for b in range(blocks)]
@@ -165,16 +164,15 @@ def export(out, cond, blocks):
         o.mem(n + "k", D, 2 * MP); o.mem(n + "v", D, 2 * MP)
         if l.act:
             for a, w in (("a1", l.W1), ("a2", l.W2), ("a3", l.W3), ("a4", l.W4), ("a5", l.W5), ("a6", l.W6)): W(n + a + ".w", w)
-            raw(n + "a2.e", ext(bias=l.b2)); raw(n + "a3.e", ext(S=l.S3, bias=l.b3, parts=[(0, 1024, 0, 3, 64, None), (1024, 2048, 3, 3, 64, None), (2048, 3072, 4, 0, 0, None)], rope=5, dh=64))
+            raw(n + "a2.e", ext(bias=l.b2)); raw(n + "a3.e", ext(S=l.S3, bias=l.b3, parts=[(0, 1024, 0, 7, 64, None), (1024, 2048, 3, 7, 64, None), (2048, 3072, 4, 4, 64, None)], rope=5, dh=64))
             host(n + "a1.e", [ext(bias=l.mouse_bias(cm, s)) for s in start])
-            def kb(s):
-                k, v = l.keyboard_kv(ck, np.arange(max(0, s - 3), s + 3)); r = 6 // len(k)  # the first block has 3 frames: twice, the average over them is the same
-                return ext(parts=[(0, 1024, 0, 11, 64, None)], rope=3, dh=64, kk=np.tile(k, (r, 1)), kv=np.tile(v, (r, 1)))
-            host(n + "a5.e", [kb(s) for s in start]); o.mem(n + "mk", 1024, 2 * MP); o.mem(n + "mv", 1024, 2 * MP)
+            kb = [l.keyboard_kv(ck, np.tile(np.arange(max(0, s - 3), s + 3), 1 + (s == 0))) for s in start]  # the first block has 3 frames: twice, the average over them is the same
+            host(n + "kk", [key(k, 32).tobytes() for k, v in kb], 1024); host(n + "kv", [act(v, 32).tobytes() for k, v in kb], 1024); raw(n + "a5.e", ext(parts=[(0, 1024, 0, 3, 64, None)], rope=3, dh=64))
+            o.mem(n + "mk", 1024, 2 * MP); o.mem(n + "mv", 1024, 2 * MP)
         print("layer", i, "%.0f MB" % (o.at / 1e6), flush=True)
     def lin(name, dst, lay, srcs, ext=0, ks=0, act=0, eps=0.):
         mc, nc = MC[name.split(".")[-1]]; o.op(name, dst, {0: fbits(eps) if eps else 0, 3: ext, 6: act, 8: lay, 9: ks, 10: mc, 11: nc}, srcs)
-    att = lambda name, dst, srcs, keys, seg, br, bc: o.op(name, dst, {0: fbits(128 ** -.5), 3: seg, 4: 12, 5: 12, 6: M, 7: keys, 8: 37, 12: br, 13: bc}, srcs, 74)
+    att = lambda name, dst, srcs, keys, seg, br, bc, h=12: o.op(name, dst, {0: fbits((128 if h == 12 else 64) ** -.5), 3: seg, 4: h, 5: h, 6: M, 7: keys, 8: 37, 12: br, 13: bc}, srcs, 74)
     for t in range(4):
         for ph in range(3):  # 0 the first block, 1 / 2 later ones that write the second / first half
             o.o.append(f"L {t} {ph}"); R = lambda a: o.view(a, (ph == 1) * MP, MP)
@@ -190,7 +188,8 @@ def export(out, cond, blocks):
                     lin(n + "a1", "m1", 23, [n + "a1.w", "x", n + "a1.e"], 2, act=2); lin(n + "a2", "m2", 23, [n + "a2.w", "m1", n + "a2.e"], 2)
                     lin(n + "a3", "mq", 279, [n + "a3.w", "m2", n + "a3.e", R(n + "mk"), R(n + "mv"), "ropea"], 2, eps=1e-5)
                     o.op(n + "fattn", "ma", {1: S1, 6: M, 7: 2 if ph else 1, 8: 16384}, ["mq", n + "mk", n + "mv"] if ph else ["mq", R(n + "mk"), R(n + "mv")])
-                    lin(n + "a4", "x", 151, [n + "a4.w", "ma", "x"]); lin(n + "a5", "ma", 23, [n + "a5.w", "x", n + "a5.e", "ropea"], 2); lin(n + "a6", "x", 151, [n + "a6.w", "ma", "x"])
+                    lin(n + "a4", "x", 151, [n + "a4.w", "ma", "x"]); lin(n + "a5", "mq", 23, [n + "a5.w", "x", n + "a5.e", "ropea"], 2)
+                    att(n + "kattn", "ma", ["mq", n + "kk", n + "kv"], 6, 0, 2656, 64, 16); lin(n + "a6", "x", 151, [n + "a6.w", "ma", "x"])
                 lin(n + "up", "h", 279, [n + "up.w", "x", f"{n}up.e{t}"], 2, act=2, eps=1e-6); lin(n + "dn", "x", 151, [n + "dn.w", "h", "x", f"{n}dn.e{t}"], 3, ks=8)
             lin("head", "out", 279, ["head.w", "x", f"head.e{t}"], 2, eps=1e-6)
     torch.manual_seed(0); z = torch.randn(1, 16, 3 * blocks, 44, 80); cc = cond["cond_concat"][0].float()  # the draws of res16_real.py

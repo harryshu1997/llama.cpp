@@ -6,6 +6,7 @@
 
 #include <AEEStdDef.h>
 #include <AEEStdErr.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -50,6 +51,7 @@ WORKERPOOL_API AEEResult worker_pool_run_func(worker_pool_context_t context,
 // worker_pool_run_* call is made, until worker_pool_finish has returned.
 WORKERPOOL_API void worker_pool_start(worker_pool_context_t context, worker_callback_t func, void * data, unsigned int n);
 WORKERPOOL_API void worker_pool_finish(worker_pool_context_t context);
+WORKERPOOL_API bool worker_pool_busy(worker_pool_context_t context);  // between start and finish: some worker is not done yet
 
 WORKERPOOL_API void worker_pool_set_spin(worker_pool_context_t context, unsigned int polls);
 WORKERPOOL_API AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio);

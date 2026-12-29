@@ -228,6 +228,10 @@ void worker_pool_finish(worker_pool_context_t context) {
         ;
 }
 
+bool worker_pool_busy(worker_pool_context_t context) {
+    return atomic_load(&((worker_pool_t *) context)->n_pending) != 0;
+}
+
 AEEResult worker_pool_run_jobs(worker_pool_context_t context, worker_pool_job_t * job, unsigned int n) {
     worker_pool_t * me = (worker_pool_t *) context;
     if (NULL == me) {
