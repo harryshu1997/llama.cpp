@@ -262,26 +262,33 @@ typedef struct {
 // rows 2j and 2j+1), then a pair of fp16 is one 32-bit word and the layout is a 32 x 32 word transpose, five rounds of
 // word shuffles (as fa_k_transpose_tiles in the attention kernel).
 static inline void wm_transpose_pair(HVX_Vector * o, const HVX_Vector * s) {  // o may be s
-    HVX_Vector a[32];  // the rounds go back and forth between a and o: the callers' stacks have no room for a second one
-    for (int j = 0; j < 16; ++j) {
-        const HVX_VectorPair p = Q6_W_vdeal_VVR(s[16 + j], s[j], -2);
-        a[2 * j]               = Q6_V_lo_W(p);
-        a[2 * j + 1]           = Q6_V_hi_W(p);
+    // Six rounds, each pairs vectors j and j + 16 and writes 2 j and 2 j + 1: three rounds on 8 vectors 4 apart stay in registers
+    HVX_Vector a[32] __attribute__((aligned(128)));
+#define WM_ROUND(op, n, y, x)                                    \
+    _Pragma("clang loop unroll(full)") for (int m = 0; m < 4; ++m) { \
+        const HVX_VectorPair p_ = op(x[m + 4], x[m], n);         \
+        y[2 * m] = Q6_V_lo_W(p_), y[2 * m + 1] = Q6_V_hi_W(p_);  \
     }
-#define WM_ROUND(out, in)                                                \
-    for (int j = 0; j < 16; ++j) {                                       \
-        const HVX_VectorPair p_ = Q6_W_vshuff_VVR(in[j + 16], in[j], -4); \
-        (out)[2 * j]            = Q6_V_lo_W(p_);                         \
-        (out)[2 * j + 1]        = Q6_V_hi_W(p_);                         \
+#define WM_ROUNDS3(out, in, op, n)                               \
+    for (int i = 0; i < 4; ++i) {                                \
+        HVX_Vector x[8], y[8];                                   \
+        _Pragma("clang loop unroll(full)") for (int m = 0; m < 8; ++m) { \
+            x[m] = (in)[i + 4 * m];                              \
+        }                                                        \
+        WM_ROUND(op, n, y, x);                                   \
+        WM_ROUND(Q6_W_vshuff_VVR, -4, x, y);                     \
+        WM_ROUND(Q6_W_vshuff_VVR, -4, y, x);                     \
+        _Pragma("clang loop unroll(full)") for (int m = 0; m < 8; ++m) { \
+            (out)[8 * i + m] = y[m];                             \
+        }                                                        \
     }
-    WM_ROUND(o, a);
-    WM_ROUND(a, o);
-    WM_ROUND(o, a);
-    WM_ROUND(a, o);
-    WM_ROUND(o, a);
+    WM_ROUNDS3(a, s, Q6_W_vdeal_VVR, -2);
+    WM_ROUNDS3(o, a, Q6_W_vshuff_VVR, -4);
 #undef WM_ROUND
+#undef WM_ROUNDS3
 }
 
+#define WM_MAX_OUT 64  // output buffers of one row block
 #include "wm-real.h"
 
 typedef struct {
@@ -707,7 +714,6 @@ static __attribute__((noinline)) uint32_t wm_conv_piece(wm_conv_job_t * j, uint3
 }
 
 // ---- one linear layer ----
-#define WM_MAX_OUT 64  // output buffers of one row block
 #define WM_MAX_RT  128 // row tiles of a block whose rows are handed over one by one
 static atomic_uint wm_ready[2][WM_MAX_RT];  // by the parity of the row block
 static int wm_linear(struct htp_ops_context * octx) {
@@ -888,9 +894,12 @@ static int wm_linear(struct htp_ops_context * octx) {
             }                                        \
             worker_pool_finish(ctx->worker_pool);    \
             open = false;                            \
-            wm_ext_flush(&xr, &d, out, o_size, n_out, o_seq); \
+            wm_ext_flush(&xr, n_out);                \
         }                                            \
     } while (0)
+// Norm of a later block on 3 threads (one less than the number): all of them at once fetch 1.4 - 1.7 MB and hold up the weights by
+// 20 us. Not when every chunk has a pass that waits for the threads (unit 1)
+#define WM_BG_NORM 4
 #define WM_NOT_READY(t)                              \
     for (uint32_t r_ = 0; r_ < WM_RT(t); ++r_) {     \
         atomic_store(&wm_ready[(t) % 2][r_], 0);     \
@@ -900,7 +909,7 @@ static int wm_linear(struct htp_ops_context * octx) {
         WM_NOT_READY(t);                                                                                                             \
         nj = (wm_conv_job_t) { ctx, a16[(t) % n_act], xd + (size_t) (WM_MR(t) / 32) * x_rt * WM_TILE, (size_t) x_rt * WM_TILE, 0,    \
                                WM_RT(t) * 32, WM_ROWS(t), k, NULL, norm_eps, wm_ready[(t) % 2], xr.norm };                           \
-        worker_pool_start(ctx->worker_pool, wm_tnorm_fn, &nj, n_threads);                                                            \
+        worker_pool_start(ctx->worker_pool, wm_tnorm_fn, &nj, (t) && unit > 1 ? hex_smin(n_threads, WM_BG_NORM) : n_threads); \
         open = true;                                                                                                                 \
     } while (0)
 #define WM_A0_RT 4  // row tiles per transfer of the first block
@@ -956,6 +965,7 @@ static int wm_linear(struct htp_ops_context * octx) {
                 WM_LAP(4);
                 have_prev = false;
             }
+            wm_ext_late(&d, out, o_size, o_seq, n_out);
             wm_drain(&d);
             if (in_t && !norm_t) {
                 wm_wait(&d, WM_A(t, 0, WM_RT(t)));  // its first weight chunk was fetched ahead
@@ -1004,6 +1014,7 @@ static int wm_linear(struct htp_ops_context * octx) {
             if (xr.busy >> o_idx & 1) {
                 WM_JOIN();  // the vector threads still have it
             }
+            wm_ext_free(&d, out, o_size, o_seq, o_idx);
             wm_wait(&d, o_seq[o_idx]);  // the last store out of its output buffer
             WM_LAP(2);
             // a slab's residual was queued before this job's weights: they are here together
@@ -1040,6 +1051,7 @@ static int wm_linear(struct htp_ops_context * octx) {
             } else if (((in_t && !norm_t) || conv2) && t + 1 < n_t && !w_keep) {
                 w_seq[(g + 1) % 2] = WM_W(t + 1, 0, g + 1);
             }
+            wm_ext_late(&d, out, o_size, o_seq, 1);
             if (ahead && t + 1 < n_t) {
                 // its buffer belonged to stream t - 1, whose last job was waited for at i = 0. A share with every job: in
                 // one piece it held up the weights queued behind it
@@ -1106,6 +1118,7 @@ static int wm_linear(struct htp_ops_context * octx) {
         WM_LAP(4);
     }
     WM_JOIN();
+    wm_ext_late(&d, out, o_size, o_seq, n_out);
     wm_drain(&d);
     WM_LAP(2);
     if (!g_hmx_hold) {

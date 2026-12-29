@@ -7,7 +7,7 @@ the stand-alone GPU kernels. Results: claude-scratch/wm-models/RESULTS_models_op
   `fa-look.h` / `fa-softmax-tile.h` = attention variants.
 - `wm_layer.cpp`: replays a step file on the NPU (or with WM_BACKEND=GPUOpenCL on the GPU), one STEP line per step.
 - `steps/`: one transformer layer of Matrix-Game 2.0 (`mg2_*`) and Waypoint-1.5 (`waypoint_*`).
-  Current version (start here): `mg2_fuse14.txt` (fp16 residual, step 21, decided by the user on 2026-12-28; block sizes of step 27) and
+  Whole Matrix-Game model with its real weights: step 28. One layer, current version (start here): `mg2_fuse14.txt` (fp16 residual, step 21, decided by the user on 2026-12-28; block sizes of step 27) and
   `waypoint_layer1.txt` (fp32 residual). Matrix-Game with the fp32 residual: `mg2_fuse12.txt`. Before a new model gets the
   fp16 residual, measure its largest residual value (fp16 ends at 65,504; Matrix-Game: 1,072).
 - `gpu/clmm.c`: stand-alone tiled fp16 matmul on the GPU; `gpu/shmem.cpp`: NPU + GPU on one shared buffer.
@@ -1123,3 +1123,93 @@ Without any weight transfer (layout bit 8192) up is 30 us and down 72 us faster 
 So with these algorithms in fp16 the practical limit is an estimated 13.0 - 13.2 ms, not 11.5. Below that only fewer products help (step 26: 7 instead of 8 in the
 feed-forward, at most 0.73 ms, derived).
 Not measured: long runs.
+
+## Step 28: the whole Matrix-Game 2.0 transformer with its real weights: against the unmodified backend, and how far from the limit
+
+30 layers, 2640 tokens per block of 12 pictures, 3 denoising passes and one history pass per block, fp16, 362 ops per pass, 4290 MB in 9 buffers (more than the
+NPU can map at once: 2 remaps per pass, 1.0 ms). `model_export.py` writes the program, `wm_model.cpp` runs it, `model_check.py` checks it; `stock_export.py` and `wm_stock.cpp` are the same model as
+a plain ggml graph for the unmodified hexagon backend (upstream 80d05b1).
+
+**Against the unmodified backend** (commit 5d7f56151, cold, 3 alternating rounds, median ms per denoising pass)
+
+| | ours | unmodified | unmodified, frame attention rewritten for it |
+|---|---|---|---|
+| first block | 478 (475 - 480) | 1838 (1826 - 1849), 3.8x | 1290, 2.7x |
+| with history | 550 (547 - 553) | 2196 (2174 - 2213), 4.0x | 1757, 3.2x |
+| without pauses, per block 0 / 1 / 2 | 2090 / 2637 / 2734 | 7363 / 8780 / 8784 | |
+
+Pictures against fp32, PSNR by block: ours 42.7 / 33.2 / 17.8, unmodified 43.6 / 34.7 / 18.4, fp16 simulated 52.2 / 47.3 / 29.9, bf16 (the official
+precision) 33.1 / 25.6 / 16.3. Later blocks drift apart in every variant, so only the first block says something about accuracy.
+
+**Since then** (same series method, both in turn)
+
+| ms | commit 5d7f56151 | now | |
+|---|---|---|---|
+| denoising pass, first block | 474.6 (474 - 477) | 457.2 (456 - 459) | -3.7 % |
+| denoising pass with history | 545.0 (540 - 549) | 529.3 (527 - 531) | -2.9 % |
+| history pass | 546.6 | 513.9 | -6.0 % |
+| without pauses, per block 0 / 1 / 2 (2 runs) | 2061 / 2607 / 2698 | 1976 / 2504 / 2597 | -4 % |
+
+Against the unmodified backend that makes about 4.0x and 4.1x (derived: not the same series).
+
+The parts, from shorter comparisons (single runs unless noted; they add up to more than the 15.7 of the final series):
+
+| change | file | ms per pass with history |
+|---|---|---|
+| vector loops in the order of the memory's banks, transpose in registers | `wm-real.h`, `wm_transpose_pair` | 549.1 -> 544.8 (3 rounds) |
+| norm of 64-column heads on transposed tiles (one sum per head, post bit 8) | `wm_norm_rope_t` | about -8 (a3 20.1 -> 13.2, a5 7.9 -> 6.3) |
+| finished buffers stored one per job behind the weights, later norms on 3 threads | `wm_ext_late`, `WM_BG_NORM` | about -7, same bits |
+| history pass ends after the last layer's q, k, v (nothing reads the rest) | `model_export.py` | -16 per block |
+
+**How far from the limit** (denoising passes with history of one cold run, the phone cooler than in the series above, `GGML_HEXAGON_PROFILE=2`, ms). Floor = 4.93 cycles per pair of 2 KB tiles at 2036 MHz.
+
+| | ms | whose |
+|---|---|---|
+| matrix products at the unit's measured top rate | 385.2 | floor |
+| core clock below its top | 30.7 | chip |
+| products running slower than the top rate | 52.2 | chip: about 24 the matrix unit's own limiter, about 30 the vector threads on the same memory (split derived) |
+| no product to do | 48.3 | ours |
+| host, start, remaps | about 6.5 | mostly the driver |
+| whole pass | 523 (529 in the series) | |
+
+So the floor is 73 - 74 % of the pass, and what fp16 with these algorithms can reach on this chip (about 474 ms, derived) about 90 %. By op, ms per pass:
+
+| op | n | time | floor | clock | slow | idle |
+|---|---|---|---|---|---|---|
+| self-attention | 30 | 123.5 | 96.7 | 5.4 | 17.4 | 4.0 |
+| down | 30 | 108.4 | 81.9 | 11.7 | 13.2 | 1.6 |
+| up + GELU | 30 | 97.2 | 82.7 | 4.3 | 8.0 | 2.2 |
+| q, k, v | 30 | 61.1 | 42.5 | 5.4 | 4.9 | 8.2 |
+| xq, o, xo | 90 | 57.4 | 43.5 | 2.3 | 4.6 | 7.1 |
+| action modules, linear | 90 | 41.9 | 31.8 | 0.7 | 4.6 | 6.0 |
+| frame attention (vector threads only) | 15 | 11.2 | 0 | 0.2 | 0 | 11.0 |
+| cross-attention | 30 | 11.1 | 5.8 | 0.5 | 0.2 | 4.6 |
+| keyboard attention | 15 | 4.2 | 0.4 | 0.1 | 0.4 | 3.4 |
+
+Where the idle time is (event trace of layer ops, a separate run): frame attention 11.0, gaps over 3 us inside ops 15.6 (row block boundaries; a softmax the products wait
+for), before an op's first product 7.4, after its last 5.0, short gaps 3.1; about 6 not located. The 12.4 at the ends of ops can only go if the next op starts while
+this one finishes: a row-wise pipeline across ops, not built.
+
+**Fast memory works as 4 banks of 128 bytes** (probe, 8 threads, cycles per packet and thread; a thread issues one packet every 2 cycles)
+
+| access | cycles |
+|---|---|
+| loads in address order; 4 neighbours, then 2 KB on | 2.3; 2.4 |
+| loads 256 B / 512 B / 2 KB / 4 KB apart | 4.0 / 8.5 / 8.8 / 16 |
+| load and store in one packet; in two | 4.4; 2.2 each |
+| load from cached memory | 5.25 |
+
+So a loop over tiles takes 4 neighbouring vectors before it goes to the next tile, and does not pair a load with a store.
+
+Tried and dropped: votes for the bus and the core clock (from the same client they replace the clock vote, 588 ms; from another one no effect in 3 rounds);
+caches in buffers of their own (aborts) and buffers of 128 / 256 MB (the first layers of a pass stay slow, 2 - 3 ms); other block sizes (4 sets); frame attention
+with native multiply-accumulates (10.8 against 11.0 ms, and that version's output was wrong; not pursued). A single run misled twice, by up to 8 ms: only alternating rounds count.
+
+Stack trap: the compiler turned an 8-round loop in the calling thread into vector code with 6.9 KB of spills: crash 0x2701. Such loops carry a barrier, and
+`llvm-objdump` shows the frame (`allocframe`).
+
+Checks. Against exact arithmetic on the phone's own inputs (`model_check.py`; layers 0, 14 and 29): linear ops 1.3e-4 - 8.6e-4 (values of a3 1.0 - 3.2e-3),
+attentions 0.9 - 2.0e-3, frames 2.5e-4, as before the changes. The latents move by rounding: error by frame 0.003 0.017 0.018 0.021 0.023 0.036 (before 0.003 0.010 0.013 0.016
+0.018 0.045). The scheduling change alone, `mg2_fuse14`, `mg2_fuse13`, `waypoint_fuse9` and the 21 decoded pictures: same bits as before. Decoder 64.9 dB against
+fp32 (65.0 before the new exponential of 5d7f56151). A fresh export equals the program that was measured (4320 op lines, 922 tensors). GPU timeouts 0.
+Not measured: long runs, energy.

@@ -97,8 +97,8 @@ struct wm_prog {
         }
         if (graphs.empty()) { fail("no graphs in " + dir + "/" + name + ".prog"); }
         n_ops = ops.size();
-        // memory: tensors side by side in buffers of up to 512 MB (a larger tensor gets its own)
-        const size_t big = 512u << 20;
+        // memory: tensors side by side in buffers of up to WM_BUF_MB (512) MB (a larger tensor gets its own)
+        const size_t big = (size_t) (getenv("WM_BUF_MB") ? atoi(getenv("WM_BUF_MB")) : 512) << 20;
         std::vector<std::vector<std::string>> groups(1);
         size_t at = 0;
         for (const std::string & n : order) {

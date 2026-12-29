@@ -121,9 +121,9 @@ MC = {k: tuple(map(int, v.split("/"))) for k, v in dict(qkv="448/192", o="448/19
 def inner(b): return b.reshape(*b.shape[:2], 16, 2, 32).transpose(0, 1, 2, 4, 3).astype(np.float16)  # [row tile, column tile, 32, 32] -> tiles
 def cut(a, rows): a = np.pad(a, [(0, rows - len(a)), (0, 0)]); return a.reshape(rows // 32, 32, -1, 32).transpose(0, 2, 1, 3)
 act = lambda a, rows: inner(cut(a, rows)); key = lambda a, rows: inner(cut(a, rows).transpose(0, 1, 3, 2))  # activations; keys for the attention
-def rope_tab(c, s, reps=1):  # [rows, dims] -> per row tile the cosines, then -sin | +sin
+def rope_tab(c, s, reps=1, tile=None):  # [rows, dims] -> per row tile the cosines, then -sin | +sin; tile = key: transposed tiles
     r = np.zeros((MP, c.shape[1])); co, si = r.copy(), r.copy(); co[:M], si[:M] = c.repeat(reps, 0), s.repeat(reps, 0); si[:, ::2] *= -1
-    return np.concatenate([act(co, MP), act(si, MP)], 1)
+    return np.concatenate([(tile or act)(co, MP), (tile or act)(si, MP)], 1)
 two = lambda b: np.stack([f16(b), b - f16(b)], -1).astype(np.float16)  # high and low part
 def ext(S=None, bias=None, gate=None, parts=(), rope=0, dh=0):
     """wm_ext_t of wm-real.h with its tables; parts: (c0, c1, source, post, columns per norm, 1 / w or None)"""
@@ -149,7 +149,7 @@ def export(out, cond, blocks):
     W = lambda name, w: o.weight(name, tiles(w), w.shape[1], w.shape[0])
     start = [3 * b for b in range(blocks)]
     for n, c in (("x", D), ("q", D), ("a", D), ("h", FF), ("m1", 1024), ("m2", 1024), ("mq", 1024), ("ma", 1024), ("in", 160), ("out", 64)): o.mem(n, c, MP)
-    host("rope", [rope_tab(*rope(s)).tobytes() for s in start]); host("ropea", [rope_tab(*rope_a(np.arange(s, s + 3)), S1).tobytes() for s in start])
+    host("rope", [rope_tab(*rope(s)).tobytes() for s in start]); host("ropea", [rope_tab(*rope_a(np.arange(s, s + 3)), S1, key).tobytes() for s in start])
     w = g("patch_embedding.weight").reshape(D, 144); W("emb.w", np.pad(w, [(0, 0), (0, 16)])); raw("emb.e", ext(bias=g("patch_embedding.bias")))
     w = f16(g("head.head.weight")); W("head.w", w); md = g("head.modulation")[0]
     for t in range(4): e = md + EMB[t][0]; raw(f"head.e{t}", ext(S=1 + e[1], bias=g("head.head.bias") + w @ e[0]))
@@ -164,10 +164,10 @@ def export(out, cond, blocks):
         o.mem(n + "k", D, 2 * MP); o.mem(n + "v", D, 2 * MP)
         if l.act:
             for a, w in (("a1", l.W1), ("a2", l.W2), ("a3", l.W3), ("a4", l.W4), ("a5", l.W5), ("a6", l.W6)): W(n + a + ".w", w)
-            raw(n + "a2.e", ext(bias=l.b2)); raw(n + "a3.e", ext(S=l.S3, bias=l.b3, parts=[(0, 1024, 0, 7, 64, None), (1024, 2048, 3, 7, 64, None), (2048, 3072, 4, 4, 64, None)], rope=5, dh=64))
+            raw(n + "a2.e", ext(bias=l.b2)); raw(n + "a3.e", ext(S=l.S3, bias=l.b3, parts=[(0, 1024, 0, 15, 64, None), (1024, 2048, 3, 15, 64, None), (2048, 3072, 4, 4, 64, None)], rope=5, dh=64))
             host(n + "a1.e", [ext(bias=l.mouse_bias(cm, s)) for s in start])
             kb = [l.keyboard_kv(ck, np.tile(np.arange(max(0, s - 3), s + 3), 1 + (s == 0))) for s in start]  # the first block has 3 frames: twice, the average over them is the same
-            host(n + "kk", [key(k, 32).tobytes() for k, v in kb], 1024); host(n + "kv", [act(v, 32).tobytes() for k, v in kb], 1024); raw(n + "a5.e", ext(parts=[(0, 1024, 0, 3, 64, None)], rope=3, dh=64))
+            host(n + "kk", [key(k, 32).tobytes() for k, v in kb], 1024); host(n + "kv", [act(v, 32).tobytes() for k, v in kb], 1024); raw(n + "a5.e", ext(parts=[(0, 1024, 0, 11, 64, None)], rope=3, dh=64))
             o.mem(n + "mk", 1024, 2 * MP); o.mem(n + "mv", 1024, 2 * MP)
         print("layer", i, "%.0f MB" % (o.at / 1e6), flush=True)
     def lin(name, dst, lay, srcs, ext=0, ks=0, act=0, eps=0.):
@@ -180,6 +180,7 @@ def export(out, cond, blocks):
             for l in layers:
                 n = f"l{l.i:02d}."
                 lin(n + "qkv", "q", 279, [n + "qkv.w", "x", f"{n}qkv.e{t}", R(n + "k"), R(n + "v"), "rope"], 2, eps=1e-6)
+                if t == 3 and l is layers[-1]: break  # the history pass only leaves keys and values
                 att(n + "attn", "a", ["q", n + "k", n + "v"] if ph else ["q", R(n + "k"), R(n + "v")], M, 2 if ph else 0, 896, 1344)
                 lin(n + "o", "x", 151, [n + "o.w", "a", "x", f"{n}o.e{t}"], 3)
                 lin(n + "xq", "q", 279, [n + "xq.w", "x", n + "xq.e"], 2, eps=1e-6); att(n + "xattn", "a", ["q", n + "xk", n + "xv"], 257, 0, 2656, 320)
@@ -191,7 +192,7 @@ def export(out, cond, blocks):
                     lin(n + "a4", "x", 151, [n + "a4.w", "ma", "x"]); lin(n + "a5", "mq", 23, [n + "a5.w", "x", n + "a5.e", "ropea"], 2)
                     att(n + "kattn", "ma", ["mq", n + "kk", n + "kv"], 6, 0, 2656, 64, 16); lin(n + "a6", "x", 151, [n + "a6.w", "ma", "x"])
                 lin(n + "up", "h", 279, [n + "up.w", "x", f"{n}up.e{t}"], 2, act=2, eps=1e-6); lin(n + "dn", "x", 151, [n + "dn.w", "h", "x", f"{n}dn.e{t}"], 3, ks=8)
-            lin("head", "out", 279, ["head.w", "x", f"head.e{t}"], 2, eps=1e-6)
+            if t < 3: lin("head", "out", 279, ["head.w", "x", f"head.e{t}"], 2, eps=1e-6)
     torch.manual_seed(0); z = torch.randn(1, 16, 3 * blocks, 44, 80); cc = cond["cond_concat"][0].float()  # the draws of res16_real.py
     like = torch.empty(16, 3, 44, 80).transpose(0, 1)  # the official loop draws for a transposed tensor, which fills it in another order
     with open(os.path.join(out, "host.bin"), "wb") as f:
