@@ -27,7 +27,7 @@
 //  512  a whole transformer layer as one op (wm_layer below): its params and sources are described there
 // 2048  (alone) a 3 x 3 convolution (wm-conv.h)
 // 4096, 8192  timing probes (g_wm_probe below)
-// 16384  (alone) attention over the frames of a token (wm-real.h)
+// 16384  (alone) an attention with few keys, the projection of its result and the residual add as one stream (wm-stream.h)
 // [3] = index among the sources of the extras a real model needs: LayerNorm, scales, biases, gates, q / k norm with the
 //       rotary embedding, several output tensors (wm_ext_t in wm-real.h; 1 slab or more, fp16 tile order in and out)
 // Other params as on the stock path: [6] 1 = squared ReLU on the output, 2 = GELU, 3 = SiLU on the output (2 and 3 with
@@ -80,6 +80,7 @@ typedef struct {
     uint32_t       ones_stride;
     const __fp16 * gate;                // a 256-byte output scale table per column tile, or NULL; then
     __fp16 *       tmp;                 // the gated sum is rounded to fp16 in one of these two tiles before the residual is added
+    const __fp16 * const * rows;        // where each row tile of the input lies, instead of a and a_stride; or NULL
 } wm_job_t;
 
 // c (+)= a b for a block of row tiles and column tiles; as core_mma_chunk_fp16, with the row strides of c and a free
@@ -112,7 +113,7 @@ static void wm_job_fn(void * data) {
         hmx_store_hf(gated);                                                                          \
     } while (0)
     for (uint32_t i = 0; i < n_row_tiles; ++i) {
-        const __fp16 * row_base = job->a + (size_t) i * job->a_stride * WM_ELMS;
+        const __fp16 * row_base = job->rows ? job->rows[i] : job->a + (size_t) i * job->a_stride * WM_ELMS;
         __fp16 *       res_base = job->c + (size_t) i * job->c_stride * WM_ELMS;
         while (job->ready && !atomic_load(&job->ready[i])) {
             hex_pause();
@@ -1528,7 +1529,8 @@ static int wm_handoff(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
-#include "wm-conv.h"  // layout bit 2048
+#include "wm-conv.h"    // layout bit 2048
+#include "wm-stream.h"  // layout bit 16384
 
 static int wm_op(struct htp_ops_context * octx) {
     const int lay = octx->op_params[8];
@@ -1538,7 +1540,7 @@ static int wm_op(struct htp_ops_context * octx) {
     g_wm_probe    = (lay >> 12) & 3;
     g_wm_ph[7]    = 1;
     if (lay == 16384) {
-        return wm_frame_attn(octx) == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
+        return wm_frame_proj(octx) == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
     }
     if (lay == 2048) {
         return wm_conv(octx) == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;

@@ -4,10 +4,10 @@
   model_check.py lat A.f32 REF.pt           latents against the reference (file of the official code, or another run's .f32), per latent frame
 An fp16 result that is right to the last bit has an error of about 2e-4 to 4e-4."""
 import sys
-OPS = "qkv:q qkv:k qkv:v attn:a o:x xq:q xattn:a xo:x a1:m1 a2:m2 a3:mq a3:mk a3:mv fattn:ma a4:x a5:mq kattn:ma a6:x up:h dn:x".split()
+OPS = "qkv:q qkv:k qkv:v attn:a o:x xq:q xattn:a xo:x a1:m1 a2:m2 a3:mq a3:mk a3:mv a4:x a5:mq a6:x up:h dn:x".split()
 if sys.argv[1] == "list":
     p, i = int(sys.argv[2]), int(sys.argv[3]); n = f"l{i:02d}."; prev = f"l{i - 1:02d}.dn" if i else "emb"
-    act = i < 15; print(" ".join([f"{p}:{prev}:x"] + [f"{p}:{n}{o.split(':')[0]}:{n if o.split(':')[1] in ('k', 'v', 'mk', 'mv') else ''}{o.split(':')[1]}" for o in OPS if act or not (o[0] == "a" and o[1].isdigit() or o[0] in "fk")])); sys.exit()
+    act = i < 15; print(" ".join([f"{p}:{prev}:x"] + [f"{p}:{n}{o.split(':')[0]}:{n if o.split(':')[1] in ('k', 'v', 'mk', 'mv') else ''}{o.split(':')[1]}" for o in OPS if act or not (o[0] == "a" and o[1].isdigit())])); sys.exit()
 import numpy as np
 if sys.argv[1] == "lat":
     a = np.fromfile(sys.argv[2], np.float32).reshape(-1, 16, 44, 80)
@@ -38,8 +38,8 @@ if l.act:
     m1 = get(n + "a1", "m1", 1024)[:M]; show("a1", m1, gelu(x @ l.W1.T + l.mouse_bias(cm, start).repeat(S1, 0))); m2 = get(n + "a2", "m2", 1024)[:M]; show("a2", m2, m1 @ l.W2.T + l.b2)
     y = (ln(m2, 1e-5) * l.S3) @ l.W3.T + l.b3; c, s = [b.repeat(S1, 0)[:, None] for b in rope_a(np.arange(start, start + 3))]; R = lambda b: rot(rms(b.reshape(M, 16, 64)), c, s).reshape(M, 1024)
     q, k, v = keys(n + "a3", "mq", 1024)[:M], keys(n + "a3", n + "mk", 1024), keys(n + "a3", n + "mv", 1024); show("a3 q", q, R(y[:, :1024])); show("a3 k", rows(k, now), R(y[:, 1024:2048])); show("a3 v", rows(v, now), y[:, 2048:])
-    T = lambda b: b.reshape(-1, S1, 16, 64).transpose(1, 2, 0, 3); a = get(n + "fattn", "ma", 1024)[:M]
-    show("frames", a, soft(T(q), T(np.concatenate([rows(k, j) for j in seg])), T(np.concatenate([rows(v, j) for j in seg]))).transpose(2, 0, 1, 3).reshape(M, 1024))
-    xo = get(n + "a4", "x", D)[:M]; show("a4", xo, x + a @ l.W4.T); x = xo; kk, kv = l.keyboard_kv(ck, np.arange(max(0, start - 3), start + 3)); q = get(n + "a5", "mq", 1024)[:M]; show("a5", q, R(x @ l.W5.T)); q = q.reshape(M, 16, 64)
-    a = get(n + "kattn", "ma", 1024)[:M]; show("keyboard", a, U(soft(q.transpose(1, 0, 2), H(kk, 16), H(kv, 16)))); xo = get(n + "a6", "x", D)[:M]; show("a6", xo, x + a @ l.W6.T); x = xo
+    T = lambda b: b.reshape(-1, S1, 16, 64).transpose(1, 2, 0, 3); a = soft(T(q), T(np.concatenate([rows(k, j) for j in seg])), T(np.concatenate([rows(v, j) for j in seg]))).transpose(2, 0, 1, 3).reshape(M, 1024)
+    xo = get(n + "a4", "x", D)[:M]; show("a4", xo, x + a @ l.W4.T); show(" best fp16", f16(x + a @ l.W4.T), x + a @ l.W4.T); x = xo; kk, kv = l.keyboard_kv(ck, np.arange(max(0, start - 3), start + 3))
+    q = keys(n + "a5", "mq", 1024)[:M]; show("a5", q, R(x @ l.W5.T)); a = U(soft(H(q, 16), H(kk, 16), H(kv, 16)))
+    xo = get(n + "a6", "x", D)[:M]; show("a6", xo, x + a @ l.W6.T); show(" best fp16", f16(x + a @ l.W6.T), x + a @ l.W6.T); x = xo
 h = get(n + "up", "h", FF)[:M]; show("up", h, gelu((ln(x) * pp["S2"]) @ l.Wup.T + pp["b2"])); xo = get(n + "dn", "x", D)[:M]; show("down", xo, x + pp["g2"] * (h @ l.Wdn.T + l.bdn)); show(" down alone", xo - x, pp["g2"] * (h @ l.Wdn.T + l.bdn))

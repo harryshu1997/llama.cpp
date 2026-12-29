@@ -117,7 +117,7 @@ if __name__ == "__main__" and sys.argv[1] == "check":
 # ---- files for the phone ----
 from vae_export import Out, tiles
 MC = {k: tuple(map(int, v.split("/"))) for k, v in dict(qkv="448/192", o="448/192", xq="544/192", xo="448/192", up="672/320", dn="672/384", a1="448/256", a2="672/256",
-      a3="896/256", a4="672/192", a5="448/256", a6="672/192", emb="896/192", head="896/64", **dict(x.split("=") for x in os.environ.get("MC", "").split())).items()}  # row / column block of every projection
+      a3="896/256", a4="4/256", a5="448/256", a6="4/256", emb="896/192", head="896/64", **dict(x.split("=") for x in os.environ.get("MC", "").split())).items()}  # row / column block of every projection; a4, a6: position tiles / column block of the stream (wm-stream.h)
 def inner(b): return b.reshape(*b.shape[:2], 16, 2, 32).transpose(0, 1, 2, 4, 3).astype(np.float16)  # [row tile, column tile, 32, 32] -> tiles
 def cut(a, rows): a = np.pad(a, [(0, rows - len(a)), (0, 0)]); return a.reshape(rows // 32, 32, -1, 32).transpose(0, 2, 1, 3)
 act = lambda a, rows: inner(cut(a, rows)); key = lambda a, rows: inner(cut(a, rows).transpose(0, 1, 3, 2))  # activations; keys for the attention
@@ -148,7 +148,7 @@ def export(out, cond, blocks):
         for d, b in zip(dyn, per_block): assert len(d) == at and len(b) == len(per_block[0]), name; d += b
     W = lambda name, w: o.weight(name, tiles(w), w.shape[1], w.shape[0])
     start = [3 * b for b in range(blocks)]
-    for n, c in (("x", D), ("q", D), ("a", D), ("h", FF), ("m1", 1024), ("m2", 1024), ("mq", 1024), ("ma", 1024), ("in", 160), ("out", 64)): o.mem(n, c, MP)
+    for n, c in (("x", D), ("q", D), ("a", D), ("h", FF), ("m1", 1024), ("m2", 1024), ("mq", 1024), ("in", 160), ("out", 64)): o.mem(n, c, MP)
     host("rope", [rope_tab(*rope(s)).tobytes() for s in start]); host("ropea", [rope_tab(*rope_a(np.arange(s, s + 3)), S1, key).tobytes() for s in start])
     w = g("patch_embedding.weight").reshape(D, 144); W("emb.w", np.pad(w, [(0, 0), (0, 16)])); raw("emb.e", ext(bias=g("patch_embedding.bias")))
     w = f16(g("head.head.weight")); W("head.w", w); md = g("head.modulation")[0]
@@ -167,12 +167,13 @@ def export(out, cond, blocks):
             raw(n + "a2.e", ext(bias=l.b2)); raw(n + "a3.e", ext(S=l.S3, bias=l.b3, parts=[(0, 1024, 0, 15, 64, None), (1024, 2048, 3, 15, 64, None), (2048, 3072, 4, 4, 64, None)], rope=5, dh=64))
             host(n + "a1.e", [ext(bias=l.mouse_bias(cm, s)) for s in start])
             kb = [l.keyboard_kv(ck, np.tile(np.arange(max(0, s - 3), s + 3), 1 + (s == 0))) for s in start]  # the first block has 3 frames: twice, the average over them is the same
-            host(n + "kk", [key(k, 32).tobytes() for k, v in kb], 1024); host(n + "kv", [act(v, 32).tobytes() for k, v in kb], 1024); raw(n + "a5.e", ext(parts=[(0, 1024, 0, 11, 64, None)], rope=3, dh=64))
+            host(n + "kk", [key(k, 32).tobytes() for k, v in kb], 1024); host(n + "kv", [act(v, 32).tobytes() for k, v in kb], 1024); raw(n + "a5.e", ext(parts=[(0, 1024, 0, 15, 64, None)], rope=3, dh=64))
             o.mem(n + "mk", 1024, 2 * MP); o.mem(n + "mv", 1024, 2 * MP)
         print("layer", i, "%.0f MB" % (o.at / 1e6), flush=True)
     def lin(name, dst, lay, srcs, ext=0, ks=0, act=0, eps=0.):
         mc, nc = MC[name.split(".")[-1]]; o.op(name, dst, {0: fbits(eps) if eps else 0, 3: ext, 6: act, 8: lay, 9: ks, 10: mc, 11: nc}, srcs)
     att = lambda name, dst, srcs, keys, seg, br, bc, h=12: o.op(name, dst, {0: fbits((128 if h == 12 else 64) ** -.5), 3: seg, 4: h, 5: h, 6: M, 7: keys, 8: 37, 12: br, 13: bc}, srcs, 74)
+    stream = lambda name, qkv, frame, seg: o.op(name, "x", {1: frame, 6: M, 7: seg, 8: 16384, 10: MC[name[-2:]][0], 11: MC[name[-2:]][1]}, qkv + [name + ".w", "x"])
     for t in range(4):
         for ph in range(3):  # 0 the first block, 1 / 2 later ones that write the second / first half
             o.o.append(f"L {t} {ph}"); R = lambda a: o.view(a, (ph == 1) * MP, MP)
@@ -188,9 +189,8 @@ def export(out, cond, blocks):
                 if l.act:
                     lin(n + "a1", "m1", 23, [n + "a1.w", "x", n + "a1.e"], 2, act=2); lin(n + "a2", "m2", 23, [n + "a2.w", "m1", n + "a2.e"], 2)
                     lin(n + "a3", "mq", 279, [n + "a3.w", "m2", n + "a3.e", R(n + "mk"), R(n + "mv"), "ropea"], 2, eps=1e-5)
-                    o.op(n + "fattn", "ma", {1: S1, 6: M, 7: 2 if ph else 1, 8: 16384}, ["mq", n + "mk", n + "mv"] if ph else ["mq", R(n + "mk"), R(n + "mv")])
-                    lin(n + "a4", "x", 151, [n + "a4.w", "ma", "x"]); lin(n + "a5", "mq", 23, [n + "a5.w", "x", n + "a5.e", "ropea"], 2)
-                    att(n + "kattn", "ma", ["mq", n + "kk", n + "kv"], 6, 0, 2656, 64, 16); lin(n + "a6", "x", 151, [n + "a6.w", "ma", "x"])
+                    stream(n + "a4", ["mq", n + "mk", n + "mv"] if ph else ["mq", R(n + "mk"), R(n + "mv")], S1, 2 if ph else 1)  # attention over the frames, projection, add
+                    lin(n + "a5", "mq", 23, [n + "a5.w", "x", n + "a5.e", "ropea"], 2); stream(n + "a6", ["mq", n + "kk", n + "kv"], 0, 0)  # .. to the 6 keyboard keys
                 lin(n + "up", "h", 279, [n + "up.w", "x", f"{n}up.e{t}"], 2, act=2, eps=1e-6); lin(n + "dn", "x", 151, [n + "dn.w", "h", "x", f"{n}dn.e{t}"], 3, ks=8)
             if t < 3: lin("head", "out", 279, ["head.w", "x", f"head.e{t}"], 2, eps=1e-6)
     torch.manual_seed(0); z = torch.randn(1, 16, 3 * blocks, 44, 80); cc = cond["cond_concat"][0].float()  # the draws of res16_real.py

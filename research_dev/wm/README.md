@@ -3,11 +3,11 @@
 Baseline for all later comparisons: the fastest NPU kernels (tile-order linear layers, tile-order attention) plus
 the stand-alone GPU kernels. Results: claude-scratch/wm-models/RESULTS_models_op15.md (data disk), log in research_dev/talks.md.
 
-- `ggml/src/ggml-hexagon/htp/`: NPU library. `wm-linear.h` = linear layers (op_params[8] selects the layout),
+- `ggml/src/ggml-hexagon/htp/`: NPU library. `wm-linear.h` = linear layers (op_params[8] selects the layout), `wm-stream.h` = two ops as one stream,
   `fa-look.h` / `fa-softmax-tile.h` = attention variants.
 - `wm_layer.cpp`: replays a step file on the NPU (or with WM_BACKEND=GPUOpenCL on the GPU), one STEP line per step.
 - `steps/`: one transformer layer of Matrix-Game 2.0 (`mg2_*`) and Waypoint-1.5 (`waypoint_*`).
-  Whole Matrix-Game model with its real weights: step 28. One layer, current version (start here): `mg2_fuse14.txt` (fp16 residual, step 21, decided by the user on 2026-12-28; block sizes of step 27) and
+  Whole Matrix-Game model with its real weights: steps 28 and 29. One layer, current version (start here): `mg2_fuse14.txt` (fp16 residual, step 21, decided by the user on 2026-12-28; block sizes of step 27) and
   `waypoint_layer1.txt` (fp32 residual). Matrix-Game with the fp32 residual: `mg2_fuse12.txt`. Before a new model gets the
   fp16 residual, measure its largest residual value (fp16 ends at 65,504; Matrix-Game: 1,072).
 - `gpu/clmm.c`: stand-alone tiled fp16 matmul on the GPU; `gpu/shmem.cpp`: NPU + GPU on one shared buffer.
@@ -1203,7 +1203,7 @@ So a loop over tiles takes 4 neighbouring vectors before it goes to the next til
 
 Tried and dropped: votes for the bus and the core clock (from the same client they replace the clock vote, 588 ms; from another one no effect in 3 rounds);
 caches in buffers of their own (aborts) and buffers of 128 / 256 MB (the first layers of a pass stay slow, 2 - 3 ms); other block sizes (4 sets); frame attention
-with native multiply-accumulates (10.8 against 11.0 ms, and that version's output was wrong; not pursued). A single run misled twice, by up to 8 ms: only alternating rounds count.
+with native multiply-accumulates (output wrong; why: step 29). A single run misled twice, by up to 8 ms: only alternating rounds count.
 
 Stack trap: the compiler turned an 8-round loop in the calling thread into vector code with 6.9 KB of spills: crash 0x2701. Such loops carry a barrier, and
 `llvm-objdump` shows the frame (`allocframe`).
@@ -1213,3 +1213,42 @@ attentions 0.9 - 2.0e-3, frames 2.5e-4, as before the changes. The latents move 
 0.018 0.045). The scheduling change alone, `mg2_fuse14`, `mg2_fuse13`, `waypoint_fuse9` and the 21 decoded pictures: same bits as before. Decoder 64.9 dB against
 fp32 (65.0 before the new exponential of 5d7f56151). A fresh export equals the program that was measured (4320 op lines, 922 tensors). GPU timeouts 0.
 Not measured: long runs, energy.
+
+## Step 29: two ops as one stream: attentions with few keys and the projection behind them (`htp/wm-stream.h`, layout 16384)
+
+The matrix unit's idle time between neighbouring ops (`pairs.py` on the event trace, us per layer): frame attention between a3 and a4 about 800, x-query -> cross-attention 68,
+down -> next q k v 54, q k v -> attention 52, up -> down 43, all others below 50, o -> x-query 9. So the frame attention came first, not the pair o -> x-query.
+
+The frame attention runs on the vector threads only, the projection behind it (a4) on the matrix unit only. Now one op does both: a block is a range of positions in all
+three frames; when its 16 heads are done the matrix unit multiplies it while the threads are at the next block. The threads take units (32 positions of one head) from
+one counter and never meet at a barrier. The attention's result never leaves fast memory. The same kernel runs the keyboard attention with a6: there all rows share 6 keys.
+
+| us, median over 15 layers and 3 passes | separate ops | stream | what limits it now |
+|---|---|---|---|
+| frame attention + a4 | 663 + 405 = 1068 | 766 - 776 | the bus: 46.6 MB, 634 us at 73.5 GB/s (derived) |
+| keyboard attention + a6 | 278 + 406 = 684 | 485 | the matrix unit, after 118 us until the first block is done |
+
+Whole model, 3 alternating cold rounds, median ms (warmer phone than in step 28, battery 35 - 36 C):
+
+| | separate | streams | |
+|---|---|---|---|
+| denoising pass, first block | 460.9 (459 - 463) | 454.4 (452 - 455) | -1.4 % |
+| denoising pass with history | 533.7 (529 - 535) | 524.0 (517 - 528) | -1.8 % |
+| history pass | 515.1 | 510.4 | -0.9 % |
+| without pauses, per block 0 / 1 / 2 (2 runs) | 1984 / 2533 / 2628 | 1956 / 2495 / 2595 | -1.3 to -1.5 % |
+
+Checks: the stream gives the bits of the separate ops of the same library (frame attention). Against exact arithmetic the residual stream after a4 and a6 has the error of a
+correctly rounded fp16 result (2.20e-4 / 1.42e-4 in layer 0, 1.88e-4 / 1.30e-4 in layer 14: the same as the best possible to three digits). Latents, error by frame 0.003 0.011 0.013 0.014
+0.014 0.018 (before 0.003 0.017 0.018 0.021 0.023 0.036). `mg2_fuse14`, `waypoint_fuse9` same bits. A fresh export gives the bits of the measured program. GPU timeouts 0.
+
+The unit's own loops (one head, 32 positions; keyboard attention 594 -> 485 us): 4 neighbours of q stay in registers for all keys (q and a key in turn hit the same memory bank:
+11 cycles per product measured), the six exponentials side by side, transposed straight into the result.
+
+**The IEEE multiply-accumulates (`Vx.sf += vdmpy(Vu.hf,Vv.hf)` and the like) give 0 on this chip.** They assemble with `-mhvx-ieee-fp` and take their time, but with either loop on them the
+a4 result was off by the size of the attention's whole contribution (1.4 %), and in the simulator (v81) all of them return 0 while qf32 is right. The compiler never emits them.
+A speed probe does not show it: check values.
+
+Block sizes (position tiles / columns): 4 / 256. For a6 2 / 256, 2 / 512, 3 / 256, 3 / 384, 1 / 512 take 2 - 28 % more cycles, for a4 all are within 2 %.
+
+Not built: a3 in the same stream (q and the new k, v would not travel to memory and back: 16 of 46.6 MB; at most about 5 ms per pass, derived, and both weight matrices must share fast
+memory); the ends of the other ops (about 7 ms per pass together at most).
