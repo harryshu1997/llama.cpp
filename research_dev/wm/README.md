@@ -1415,6 +1415,11 @@ Tried, no gain:
 - 7 or 6 vector threads in place of 8: 96 channels 10 / 24 % slower, i.e. they are needed.
 - Not built: a and b of a residual block in one stream at 96 channels. It saves a third of the traffic, but the vector threads are right behind the bus: at most about 6 ms per latent, 0.7 % of a block (derived).
 
+**Where the transformer still waits** (one cold run with library L127, ms per pass with history: 505 = floor 375 + clock 27 + slower than its rate 50 + idle 52; about 10 of the 52 are products of the
+streams a4 and a6, which the accounting counts as idle). The largest single item is q, k, v with 9.6. The event trace shows the gaps at the change of the row block, 4 - 18 us each, most of them ending with a
+transfer: a column chunk there needs 0.59 MB of weights and stores 0.17 MB = 10.4 us at 73 GB/s, its products take 9.8 us (derived). So the bus is the limit, not the order of the work; larger row blocks do not
+fit in fast memory. x-query: 4.7, cross-attention 4.7, self-attention 4.0, the head of a4 about 2: nothing left that is worth more than about 1 % by itself.
+
 ## Step 36: 7 products instead of 8 in the feed-forward, error on six scenes (`res16_real.py`, server CPU; not built)
 
 Step 26 had two pictures. Now six scenes of 3 blocks with the real weights, the phone's fp16 arithmetic simulated, pictures (fp32 decoder) against the exact fp32 run, PSNR in dB:
