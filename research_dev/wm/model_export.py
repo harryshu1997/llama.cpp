@@ -9,7 +9,9 @@ What is folded so that one kernel does norm, scale, shift, projection, bias, gat
 model.prog: the line format of vae_export.py; PARENT "D" = a tensor the host fills before every block (offset in the block's part of host.bin).
 Graphs "L t phase": t = pass 0..3 of a block, phase 0 = first block (one key segment), 1 / 2 = later blocks writing the second / first half of the caches.
 t = 4: the first pass over a quarter of the tokens (line "I": which ones of a frame), WM_PASS1=quarter in wm_model.cpp; the control module's attention
-over the frames then sees the block's own frames only, self-attention the whole history."""
+over the frames then sees the block's own frames only, self-attention the whole history.
+t = 5: a history pass that ends in layer N (WM_HIST=short), whose keys and values are the last computed ones; those of the layers behind it are linear maps of what goes
+into layer N there. FIT = the maps, fitted by hist_fit.py (w: {layer: [1536 + 1, 3072]}, n: N). HO=1: self-attention there sees the block's own rows only."""
 import os, struct, sys
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 import numpy as np, torch
@@ -118,12 +120,13 @@ if __name__ == "__main__" and sys.argv[1] == "check":
 
 # ---- files for the phone ----
 from vae_export import Out, tiles
-MC = {k: tuple(map(int, v.split("/"))) for k, v in dict(qkv="448/192", o="448/192", xq="544/192", xo="448/192", up="672/320", dn="672/384", a1="448/256", a2="672/256",
+MC = {k: tuple(map(int, v.split("/"))) for k, v in dict(qkv="448/192", hx="448/192", o="448/192", xq="544/192", xo="448/192", up="672/320", dn="672/384", a1="448/256", a2="672/256",
       a3="896/256", a4="4/256", a5="448/256", a6="4/256", emb="896/192", head="896/64", **dict(x.split("=") for x in os.environ.get("MC", "").split())).items()}  # row / column block of every projection; a4, a6: position tiles / column block of the stream (wm-stream.h)
 def inner(b): return b.reshape(*b.shape[:2], 16, 2, 32).transpose(0, 1, 2, 4, 3).astype(np.float16)  # [row tile, column tile, 32, 32] -> tiles
 def cut(a, rows): a = np.pad(a, [(0, rows - len(a)), (0, 0)]); return a.reshape(rows // 32, 32, -1, 32).transpose(0, 2, 1, 3)
 act = lambda a, rows: inner(cut(a, rows)); key = lambda a, rows: inner(cut(a, rows).transpose(0, 1, 3, 2))  # activations; keys for the attention
 SEL = sorted([y * 40 + x for y in range(0, 22, 2) for x in range(0, 40, 2)] + [21 * 40 + x for x in (9, 19, 29, 39)]); Q1 = len(SEL); QM = 3 * Q1  # 224 a frame = 7 tiles
+HO = int(os.environ.get("HO", "0"))
 def rope_tab(c, s, reps=1, tile=None, rows=MP):  # [rows, dims] -> per row tile the cosines, then -sin | +sin; tile = key: transposed tiles
     n = len(c) * reps; r = np.zeros((rows, c.shape[1])); co, si = r.copy(), r.copy(); co[:n], si[:n] = c.repeat(reps, 0), s.repeat(reps, 0); si[:, ::2] *= -1
     return np.concatenate([(tile or act)(co, rows), (tile or act)(si, rows)], 1)
@@ -150,7 +153,7 @@ def export(out, cond, blocks):
         at = len(dyn[0]); z = len(per_block[0]) // 2; o.t.append(f"T {name} 1 {cols or z} {z // cols if cols else 1} D {at}")
         for d, b in zip(dyn, per_block): assert len(d) == at and len(b) == len(per_block[0]), name; d += b
     W = lambda name, w: o.weight(name, tiles(w), w.shape[1], w.shape[0])
-    start = [3 * b for b in range(blocks)]
+    start = [3 * b for b in range(blocks)]; fit = torch.load(os.environ["FIT"]) if "FIT" in os.environ else None
     for n, c in (("x", D), ("q", D), ("a", D), ("h", FF), ("m1", 1024), ("m2", 1024), ("mq", 1024), ("in", 160), ("out", 64)): o.mem(n, c, MP)
     host("rope", [rope_tab(*rope(s)).tobytes() for s in start]); host("ropea", [rope_tab(*rope_a(np.arange(s, s + 3)), S1, key).tobytes() for s in start])
     at = np.concatenate([np.array(SEL) + f * S1 for f in range(3)]); o.mem("ins", 160, QM)
@@ -174,13 +177,16 @@ def export(out, cond, blocks):
             kb = [l.keyboard_kv(ck, np.tile(np.arange(max(0, s - 3), s + 3), 1 + (s == 0))) for s in start]  # the first block has 3 frames: twice, the average over them is the same
             host(n + "kk", [key(k, 32).tobytes() for k, v in kb], 1024); host(n + "kv", [act(v, 32).tobytes() for k, v in kb], 1024); raw(n + "a5.e", ext(parts=[(0, 1024, 0, 15, 64, None)], rope=3, dh=64))
             o.mem(n + "mk", 1024, 2 * MP); o.mem(n + "mv", 1024, 2 * MP)
+        if fit and i in fit["w"]:
+            w = fit["w"][i].double().numpy(); p = layers[fit["n"]].step(3); e = layers[fit["n"]].mod + EMB[3][1]; W(n + "hx.w", w[:D].T)
+            raw(n + "hx.e", ext(S=p["S1"], bias=w[D] + f16(w[:D].T) @ e[0], parts=[(0, D, 3, 7, D, l.uk ** .5), (D, 2 * D, 4, 0, 0, None)], rope=5, dh=128))
         print("layer", i, "%.0f MB" % (o.at / 1e6), flush=True)
     def lin(name, dst, lay, srcs, ext=0, ks=0, act=0, eps=0.):
         mc, nc = MC[name.split(".")[-1]]; mc = max(mc, QM) if t == 4 else mc; o.op(name, dst, {0: fbits(eps) if eps else 0, 3: ext, 6: act, 8: lay, 9: ks, 10: mc, 11: nc}, srcs)
     att = lambda name, dst, srcs, keys, seg, br, bc, keys2=0: o.op(name, dst, {0: fbits(128 ** -.5), 3: seg, 4: 12, 5: 12, 6: m, 7: keys, 8: 37, 12: br, 13: bc, 14: keys2}, srcs, 74)
     stream = lambda name, qkv, frame, seg: o.op(name, X, {1: frame, 6: m, 7: seg, 8: 16384, 10: MC[name[-2:]][0], 11: MC[name[-2:]][1]}, qkv + [name + ".w", X])
-    for t in range(5):
-        m, mp, s1, es, te = (M, MP, S1, "", t) if t < 4 else (QM, QM, Q1, "s", 0)  # rows, padded, rows per frame, tables, time step
+    for t, te in enumerate((0, 1, 2, 3, 0, 3) if fit else (0, 1, 2, 3, 0)):  # te: time step
+        m, mp, s1, es = (M, MP, S1, "") if t != 4 else (QM, QM, Q1, "s")  # rows, padded, rows per frame, tables
         X, Q, A, H1, M1, M2, MQ, OUT = [o.view(a, 0, mp) for a in ("x", "q", "a", "h", "m1", "m2", "mq", "out")]
         for ph in range(3):  # 0 the first block, 1 / 2 later ones that write the second / first half
             o.o.append(f"L {t} {ph}"); R = lambda a: o.view(a, (ph == 1) * MP, mp)
@@ -188,18 +194,22 @@ def export(out, cond, blocks):
             for l in layers:
                 n = f"l{l.i:02d}."
                 lin(n + "qkv", Q, 279, [n + "qkv.w", X, f"{n}qkv.e{te}", R(n + "k"), R(n + "v"), "rope" + es], 2, eps=1e-6)
-                if t == 3 and l is layers[-1]: break  # the history pass only leaves keys and values
-                att(n + "attn", A, [Q, n + "k", n + "v"] if ph else [Q, R(n + "k"), R(n + "v")], M if ph == 1 else m, 2 if ph else 0, min(896, mp), 1344, 0 if t < 4 or not ph else m if ph == 1 else M)
+                if t == 5 and l.i == fit["n"]:
+                    for j in sorted(fit["w"]): lin(f"l{j:02d}.hx", Q, 279, [f"l{j:02d}.hx.w", X, f"l{j:02d}.hx.e", R(f"l{j:02d}.k"), R(f"l{j:02d}.v"), "rope"], 2, eps=1e-6)  # Q is not written
+                    break
+                if te == 3 and l is layers[-1]: break  # the history pass only leaves keys and values
+                both = ph and not (t == 5 and HO)  # history and own rows
+                att(n + "attn", A, [Q, n + "k", n + "v"] if both else [Q, R(n + "k"), R(n + "v")], M if ph == 1 else m, 2 if both else 0, min(896, mp), 1344, 0 if t != 4 or not ph else m if ph == 1 else M)
                 lin(n + "o", X, 151, [n + "o.w", A, X, f"{n}o.e{te}"], 3)
                 lin(n + "xq", Q, 279, [n + "xq.w", X, n + "xq.e"], 2, eps=1e-6); att(n + "xattn", A, [Q, n + "xk", n + "xv"], 257, 0, mp, 320)
                 lin(n + "xo", X, 151, [n + "xo.w", A, X, n + "xo.e"], 3)
                 if l.act:
                     lin(n + "a1", M1, 23, [n + "a1.w", X, n + "a1.e" + es], 2, act=2); lin(n + "a2", M2, 23, [n + "a2.w", M1, n + "a2.e"], 2)
-                    lin(n + "a3", MQ, 279, [n + "a3.w", M2, n + "a3.e", R(n + "mk"), R(n + "mv"), "ropea" + es], 2, eps=1e-5); hist = ph and t < 4
+                    lin(n + "a3", MQ, 279, [n + "a3.w", M2, n + "a3.e", R(n + "mk"), R(n + "mv"), "ropea" + es], 2, eps=1e-5); hist = ph and t != 4
                     stream(n + "a4", [MQ, n + "mk", n + "mv"] if hist else [MQ, R(n + "mk"), R(n + "mv")], s1, 2 if hist else 1)  # attention over the frames, projection, add
                     lin(n + "a5", MQ, 23, [n + "a5.w", X, n + "a5.e", "ropea" + es], 2); stream(n + "a6", [MQ, n + "kk", n + "kv"], 0, 0)  # .. to the 6 keyboard keys
                 lin(n + "up", H1, 279, [n + "up.w", X, f"{n}up.e{te}"], 2, act=2, eps=1e-6); lin(n + "dn", X, 151, [n + "dn.w", H1, X, f"{n}dn.e{te}"], 3, ks=8)
-            if t != 3: lin("head", OUT, 279, ["head.w", X, f"head.e{te}"], 2, eps=1e-6)
+            if te != 3: lin("head", OUT, 279, ["head.w", X, f"head.e{te}"], 2, eps=1e-6)
     torch.manual_seed(0); z = torch.randn(1, 16, 3 * blocks, 44, 80); cc = cond["cond_concat"][0].float()  # the draws of res16_real.py
     like = torch.empty(16, 3, 44, 80).transpose(0, 1)  # the official loop draws for a transposed tensor, which fills it in another order
     with open(os.path.join(out, "host.bin"), "wb") as f:
@@ -209,7 +219,7 @@ def export(out, cond, blocks):
     head = [f"S {blocks} {len(dyn[0])} " + " ".join(map(repr, SIG)), "I " + " ".join(map(str, SEL))]
     open(os.path.join(out, "model.prog"), "w").write("\n".join(head + o.t + o.o) + "\n"); o.f.close()
     own = sum(int(x.split()[3]) * int(x.split()[4]) * 2 for x in o.t if x.split()[5] == "-")
-    print(f"weights {o.at / 1e6:.0f} MB, memory {own / 1e6:.0f} MB, host tables per block {len(dyn[0]) / 1e6:.1f} MB, tensors {len(o.t)}, ops per pass {sum(s[0] == 'O' for s in o.o) // 15}, sigmas {SIG}, steps {TS}")
+    print(f"weights {o.at / 1e6:.0f} MB, memory {own / 1e6:.0f} MB, host tables per block {len(dyn[0]) / 1e6:.1f} MB, tensors {len(o.t)}, ops per pass {sum(s[0] == 'O' for s in o.o) // sum(s[0] == 'L' for s in o.o)}, sigmas {SIG}, steps {TS}")
 
 if __name__ == "__main__":
     os.makedirs(sys.argv[1], exist_ok=True); export(sys.argv[1], torch.load(sys.argv[2]), int(sys.argv[3]))

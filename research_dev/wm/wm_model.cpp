@@ -8,6 +8,8 @@
 // WM_PASS1: the first denoising pass gets pure noise, and only 1 - sigma of the second = 9 % of its result is used. "skip" = not computed, the last
 // frame of the block before stands in for its result (first block: the picture's latent); "quarter" = computed for 224 of the 880 tokens
 // of every frame, which correct that frame everywhere. Not the same video as "full", see README step 31.
+// WM_HIST: the pass that writes the history. "short" = it ends after 20 of the 30 layers (HN of model_export.py), "skip" = there is none: the other
+// layers' history is then what the third denoising pass left. Not the same video either, see README step 32.
 #include "wm_decoder.h"
 
 static const int C = 16, H = 44, W = 80, F = 3, IN = 160;
@@ -60,13 +62,15 @@ int main(int argc, char ** argv) {
     const std::string pass1 = getenv("WM_PASS1") ? getenv("WM_PASS1") : "full";
     const bool        quarter = pass1 == "quarter";
     if (!quarter && pass1 != "skip" && pass1 != "full") { fail("WM_PASS1"); }
+    const std::string hist = getenv("WM_HIST") ? getenv("WM_HIST") : "full";
+    if (hist != "short" && hist != "skip" && hist != "full") { fail("WM_HIST"); }
     const int         cool = getenv("WM_COOL_MS") ? atoi(getenv("WM_COOL_MS")) : 0;
     wm_prog           m;
     m.load(dir, "model", split);
     int    blocks = 0;
     size_t dyn    = 0;
     double sigma[4];
-    if (m.head.empty() || sscanf(m.head[0].c_str(), "S %d %zu %lf %lf %lf %lf", &blocks, &dyn, sigma, sigma + 1, sigma + 2, sigma + 3) != 6 || (m.graphs.size() != 12 && m.graphs.size() != 15)) {
+    if (m.head.empty() || sscanf(m.head[0].c_str(), "S %d %zu %lf %lf %lf %lf", &blocks, &dyn, sigma, sigma + 1, sigma + 2, sigma + 3) != 6 || (m.graphs.size() != 12 && m.graphs.size() != 15 && m.graphs.size() != 18)) {
         fail("model.prog");
     }
     std::vector<int> sel;  // tokens of a frame that the quarter pass computes
@@ -74,7 +78,8 @@ int main(int argc, char ** argv) {
         std::istringstream is(m.head[1].substr(2));
         for (int i; is >> i;) { sel.push_back(i); }
     }
-    if (quarter && (sel.empty() || m.graphs.size() != 15)) { fail("model.prog has no quarter pass"); }
+    if (quarter && (sel.empty() || m.graphs.size() < 15)) { fail("model.prog has no quarter pass"); }
+    if (hist == "short" && m.graphs.size() != 18) { fail("model.prog has no short history pass"); }
     std::vector<float> mask(H * W), mask_b, d, tmp(H * W);
     for (int i : sel) {
         for (int j = 0; j < 4; j++) { mask[(i / 40 * 2 + j / 2) * W + i % 40 * 2 + j % 2] = 1; }
@@ -150,11 +155,11 @@ int main(int argc, char ** argv) {
             }
             for (size_t i = 0; i < LAT; i++) { x[i] = (1 - s1) * (g[i % one] + d[i]) + s1 * h[LAT + i]; }
         }
-        for (int t = pass1 == "full" ? 0 : 1; t < 4; t++) {
+        for (int t = pass1 == "full" ? 0 : 1; t < (hist == "skip" ? 3 : 4); t++) {
             if (cool) { usleep(cool * 1000); slept += cool; }
             const double t0 = now_ms();
             to_tokens(in, x.data(), 0, 16);
-            wm_graph & g = m.graphs[t * 3 + (b == 0 ? 0 : 2 - b % 2)];
+            wm_graph & g = m.graphs[(t == 3 && hist == "short" ? 5 : t) * 3 + (b == 0 ? 0 : 2 - b % 2)];
             const double t1 = now_ms();
             for (size_t i = 0; i < g.gf.size(); i++) {
                 const double o0 = now_ms();

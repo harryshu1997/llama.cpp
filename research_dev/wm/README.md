@@ -1333,3 +1333,37 @@ Does not work (server CPU, fp32, real weights):
 | neurons of the feed-forward | 91 - 97 % of them carry 99 % of its energy |
 | key tiles with next to no attention | about 2 % of the time at most (derived) |
 | layers 10 - 19 in the first pass | further off than leaving out the whole pass |
+
+## Step 32: a shorter history pass (`WM_HIST=short`, not the default; evaluation stopped after 2 of 10 scenes)
+
+The history pass runs all 30 layers only to leave their keys and values behind. Changes the video, like step 31, so it stays off: picture quality must not change (user, 2026-12-29).
+
+`WM_HIST=short`: layers 0 - 16 are computed (self-attention sees the block's own rows only), layer 17 up to its keys and values; those of layers 18 - 29 are linear maps of what goes into layer 17
+(`hist_fit.py`, ridge regression on 6 - 8 scenes; `FIT=` and `HO=1` of `model_export.py`). On the phone a map is one more projection op, no new kernel.
+
+OnePlus 15, transformer + decoder, 12 pictures, first pass a quarter (step 31), cold, one run each: a survey, not a series.
+
+| history pass | ms of the pass | ms per block | pictures/s |
+|---|---|---|---|
+| full | 481 | 2365 | 5.07 |
+| 17 layers + maps | 282 | 2169 | 5.53 |
+| 14 layers + maps | 249 | 2116 | 5.67 |
+| none (`WM_HIST=skip`): what the third pass leaves | - | 1850 | 6.49 |
+
+Distance to the full model on the phone, block 3, scenes 0005 / 0009: other noise 17.5 / 22.0 dB, first pass a quarter 23.3 / 23.9, short history alone 22.9 / 20.6, both 21.8 / 20.8, a quarter and no
+history pass 18.1 / 17.9 (blurred: sharpness 0.94). Phone against the simulation: 0.003 - 0.026 of the latents.
+
+What the simulation says (server CPU, fp32, scene 0005, error of the latents of blocks 2 and 3):
+
+| history | error |
+|---|---|
+| a quarter of the places, with or without weights for the missing ones | 0.44 - 0.70 |
+| none computed, the third pass' stays | 0.31 - 0.41 |
+| predicted from the third pass by linear maps (values 62 % off in place of 100 %) | 0.30 - 0.49: no better |
+| 20 / 18 / 15 layers computed, the rest stays from the third pass | 0.18 - 0.27 / 0.27 - 0.37 / 0.33 - 0.44 |
+| the same, the rest from linear maps | 0.10 - 0.16 / 0.15 - 0.21 / 0.19 - 0.30 |
+
+Other cuts tried there: cross-attention or control module for every 4th token and interpolated (22.0 / 19.3 - 19.9 dB in blocks 2 / 3, no nearer than other noise: 19.7 / 18.8), ending the second pass early
+with a linear read-out (its x0 30 - 37 % off at layer 21), own keys of the quarter pass weighted by the places they stand for (no difference).
+
+Related: ScoutCache (arXiv 2611.21038) builds the cache from pooled tokens and fits a ridge regression for denoising updates; FlashForward (2609.32540) takes the cache from the denoising passes.
