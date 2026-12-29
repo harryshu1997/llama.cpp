@@ -270,9 +270,10 @@ struct ggml_hexagon_shared_buffer {
     int                    fd;
     bool                   mapped;
     bool                   pinned;
+    bool                   extended;  // beyond the NPU's 4 GB, see ggml_backend_hexagon_alloc_extended
 
     void mmap() {
-        fastrpc_map_flags flags = this->pinned ? FASTRPC_MAP_FD : FASTRPC_MAP_FD_DELAYED;
+        fastrpc_map_flags flags = this->pinned ? FASTRPC_MAP_FD : this->extended ? FASTRPC_MAP_FD_DELAYED_EXTENDED : FASTRPC_MAP_FD_DELAYED;
 
         int err = fastrpc_mmap(sess->domain_id, this->fd, (void *) this->base, 0, this->size, flags);
         if (err != 0) {
@@ -337,7 +338,8 @@ struct ggml_hexagon_shared_buffer {
         this->base = NULL;
     }
 
-    ggml_hexagon_shared_buffer(ggml_hexagon_session * sess, size_t size, bool pinned = false) {
+    ggml_hexagon_shared_buffer(ggml_hexagon_session * sess, size_t size, bool pinned = false, bool extended = false) {
+        this->extended = extended;
         this->sess   = sess;
         this->size   = 0;
         this->base   = nullptr;
@@ -1305,6 +1307,24 @@ static ggml_backend_buffer_t ggml_backend_hexagon_repack_buffer_type_alloc_buffe
     }
 }
 
+// A buffer mapped beyond the NPU's 4 GB of 32-bit addresses (v81 and up): it does not count against the session's address space,
+// but only the transfer engine reaches it. For weight tensors of the tile-order linear kernels (htp/main.c: extended_src);
+// any other op with such a tensor fails.
+static ggml_backend_buffer_t ggml_backend_hexagon_alloc_extended(ggml_backend_t backend, size_t size) {
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+    auto sess = static_cast<ggml_backend_hexagon_buffer_type_context *>(buft->context)->sess;
+    if (opt_arch < 81) {
+        return nullptr;
+    }
+    try {
+        size = GGML_PAD(size, (size_t) 2 << 20);
+        return ggml_backend_buffer_init(buft, ggml_backend_hexagon_buffer_interface, new ggml_hexagon_shared_buffer(sess, size, false, true), size);
+    } catch (const std::exception & exc) {
+        GGML_LOG_ERROR("ggml-hex: %s failed to allocate an extended buffer: %s\n", sess->c_name(), exc.what());
+        return nullptr;
+    }
+}
+
 static size_t ggml_backend_hexagon_buffer_type_get_alignment(ggml_backend_buffer_type_t buffer_type) {
     return 128;  // HVX alignment
     GGML_UNUSED(buffer_type);
@@ -1442,8 +1462,9 @@ struct ggml_hexagon_opbatch {
         b.base = (uint64_t) sbuf->base;
         b.fd   = sbuf->fd;
         b.size = sbuf->size;
+        b.flags = sbuf->extended ? HTP_BUF_EXTENDED : 0;
 
-        b_vmem += b.size;
+        b_vmem += sbuf->extended ? 0 : b.size;
 
         HEX_VERBOSE("ggml-hex: %s add-buffer #%u : fd %d base %p size %zu : vmem %zu\n", sess->c_name(), bi, b.fd, (void*) sbuf->base, (size_t) b.size, b_vmem);
 
@@ -1543,7 +1564,7 @@ struct ggml_hexagon_opbatch {
 
                 auto sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
                 if (!b_map.count(sbuf->fd)) {
-                    extra_vmem += sbuf->size;
+                    extra_vmem += sbuf->extended ? 0 : sbuf->size;
                     extra_bufs += 1;
                 }
             }
@@ -4428,6 +4449,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     if (strcmp(name, "ggml_backend_hexagon_buffer_get_fd") == 0) {
         auto fct = ggml_backend_hexagon_buffer_get_fd;
         return (void *) fct;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_alloc_extended") == 0) {
+        return (void *) ggml_backend_hexagon_alloc_extended;
     }
 
     return NULL;

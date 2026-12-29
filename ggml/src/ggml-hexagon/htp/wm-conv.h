@@ -570,7 +570,7 @@ static int wm_conv_x4(struct htp_ops_context * octx, uint32_t W, uint32_t H, uin
     wm_lap_t = hex_get_cycles();
     for (uint32_t n0 = 0; n0 < n; n0 += nc) {
         const uint32_t cols = hex_smin(n - n0, nc) / 32;
-        const uint32_t w_seq = wm_fetch(&d, wb_, (const uint8_t *) w->data, K, n0 / 32, cols, 0, K);
+        const uint32_t w_seq = wm_fetch_w(&d, wb_, (const uint8_t *) w->data, K, n0 / 32, cols, 0, K);
         act = n_act && !n0, back = act && (fuse & 1);
         for (uint32_t y = 0; y < hex_smin(H, 2); ++y) {
             WX_FETCH(y);
@@ -687,7 +687,7 @@ static int wm_conv_1(struct htp_ops_context * octx, uint32_t W, uint32_t H, uint
     const uint32_t  first = (uint32_t) octx->op_params[6], R = x->ne[1] / (W * H);
     uint32_t        in_seq[2] = { 0, 0 }, out_seq[2] = { 0, 0 };
 #define W1_FETCH(y) in_seq[(y) % 2] = wx_ring(&d, raw + (size_t) ((y) % 2) * kt * row, (uint8_t *) x->data + (size_t) (y) * row, first, R, kt, (size_t) H * row, row, false)
-    const uint32_t w_seq = wm_fetch(&d, wv, (const uint8_t *) w->data, K, 0, nt, 0, K);
+    const uint32_t w_seq = wm_fetch_w(&d, wv, (const uint8_t *) w->data, K, 0, nt, 0, K);
     for (uint32_t y = 0; y < hex_smin(H, 2); ++y) {
         W1_FETCH(y);
     }
@@ -780,7 +780,7 @@ static int wm_conv(struct htp_ops_context * octx) {
     struct htp_context * const      ctx = octx->ctx;
     const struct htp_tensor * const w = octx->src[0], * const x = octx->src[1], * const dst = octx->dst;
     const uint32_t W = (uint32_t) octx->op_params[1], H = (uint32_t) octx->op_params[2], kt = (uint32_t) octx->op_params[3], nc = (uint32_t) g_mm_nc;
-    if (!w || !x || w->type != HTP_TYPE_F16 || !w->data || w->data % 128 || !W || W % 32 || !H || (kt != 1 && kt != 3) || !nc || nc % 32) {
+    if (!w || !x || w->type != HTP_TYPE_F16 || !(w->data | w->flags >> 24) || w->data % 128 || !W || W % 32 || !H || (kt != 1 && kt != 3) || !nc || nc % 32) {
         WM_FAIL("wm-conv: weights F16 in tile order, W a multiple of 32, 1 or 3 pictures");
     }
     if (octx->op_params[4] == 3) {
@@ -853,7 +853,7 @@ static int wm_conv(struct htp_ops_context * octx) {
     wm_lap_t = hex_get_cycles();
     for (uint32_t n0 = 0; n0 < n; n0 += nc) {
         const uint32_t cols = hex_smin(n - n0, nc) / 32;
-        const uint32_t w_seq = wm_fetch(&d, wb, (const uint8_t *) w->data, K, n0 / 32, cols, 0, K);
+        const uint32_t w_seq = wm_fetch_w(&d, wb, (const uint8_t *) w->data, K, n0 / 32, cols, 0, K);
         for (uint32_t y = 0; y < hex_smin(H, 3); ++y) {
             WC_FETCH(y);
         }

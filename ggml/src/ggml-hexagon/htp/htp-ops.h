@@ -119,6 +119,11 @@ enum htp_op_code {
 enum htp_tensor_flags {
     HTP_TENSOR_COMPUTE = (1U << 0), // Tensor buffer temporal compute data (not weights)
     HTP_TENSOR_FLUSHED = (1U << 1)  // Tensor buffer has been flushed (set by the NPU)
+    // bits 24 - 31: address bits 32 - 39 of a tensor in an extended buffer (set by the NPU)
+};
+
+enum htp_buf_flags {
+    HTP_BUF_EXTENDED = (1U << 0),  // mapped beyond 4 GB: only the transfer engine reaches it (v81 and up)
 };
 
 // Tensor descriptor
@@ -136,7 +141,7 @@ struct htp_tensor {
 struct htp_buf_desc {
     uint64_t base;     // base address
     uint64_t size;     // total size
-    uint32_t flags;    // buffer flags (unused)
+    uint32_t flags;    // buffer flags (enum htp_buf_flags)
     uint32_t fd;       // file descriptor
 };
 

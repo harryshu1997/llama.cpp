@@ -67,7 +67,9 @@ typedef struct dma_descriptor_2d_s {
     void *   src;
     void *   dst;
     uint32_t desc_type:8;
-    uint32_t reserved0:24;
+    uint32_t src_upper:8;  // address bits 32 - 39, type 10 (v81 and up)
+    uint32_t dst_upper:8;
+    uint32_t reserved0:8;
     uint32_t row_size:24;
     uint32_t nrows_lo:8;
     uint32_t nrows_hi:8;
@@ -163,8 +165,9 @@ static inline bool dma_queue_push_single_1d(dma_queue * q, dma_ptr dptr, size_t 
     return true;
 }
 
+// src_hi: address bits 32 - 39 of a source beyond 4 GB (v81 and up)
 // order 1: the transfer starts only when all transfers queued before it are complete (it may overwrite what they read)
-static inline bool dma_queue_push_2d_order(dma_queue * q, dma_ptr dptr, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows, uint32_t order) {
+static inline bool dma_queue_push_2d_order(dma_queue * q, dma_ptr dptr, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows, uint32_t order, uint32_t src_hi) {
     if (((q->push_idx + 1) & q->idx_mask) == q->pop_idx) {
         FARF(HIGH, "dma-push: queue full\n");
         return false;
@@ -194,7 +197,9 @@ static inline bool dma_queue_push_2d_order(dma_queue * q, dma_ptr dptr, size_t d
     desc->src_offset     = 0;
     desc->dst_offset     = 0;
 #else
-    desc->desc_type      = 9; // 2d (24-bit) mode
+    desc->desc_type      = src_hi ? 10 : 9; // 2d (24-bit) mode, 10 = with 40-bit addresses
+    desc->src_upper      = src_hi;
+    desc->dst_upper      = 0;
     desc->nrows_lo       = (nrows & 0xff);
     desc->nrows_hi       = (nrows >> 8);
     desc->offset         = 0;
@@ -216,7 +221,7 @@ static inline bool dma_queue_push_2d_order(dma_queue * q, dma_ptr dptr, size_t d
 }
 
 static inline bool dma_queue_push_single_2d(dma_queue * q, dma_ptr dptr, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows) {
-    return dma_queue_push_2d_order(q, dptr, dst_stride, src_stride, row_size, nrows, 0);
+    return dma_queue_push_2d_order(q, dptr, dst_stride, src_stride, row_size, nrows, 0, 0);
 }
 
 static inline dma_ptr dma_queue_pop(dma_queue * q) {

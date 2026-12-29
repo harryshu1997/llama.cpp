@@ -1252,3 +1252,37 @@ Block sizes (position tiles / columns): 4 / 256. For a6 2 / 256, 2 / 512, 3 / 25
 
 Not built: a3 in the same stream (q and the new k, v would not travel to memory and back: 16 of 46.6 MB; at most about 5 ms per pass, derived, and both weight matrices must share fast
 memory); the ends of the other ops (about 7 ms per pass together at most).
+
+## Step 30: weights beyond 4 GB, and the first real frame rate: transformer and decoder in one process (`wm_model DIR OUT BLOCKS VAE_DIR`)
+
+An NPU session has 3.36 GB of 32-bit addresses. The transformer needs 4.28 GB, the decoder 2.47 GB. On v81 the transfer engine (and nothing else) takes 40-bit addresses, so tensors that only
+the engine reads can live beyond 4 GB. That holds for the weights of the tile-order linear layers and of the convolutions, so the kernels change in one place (`wm_fetch_w`).
+
+| MB | 32-bit range | beyond 4 GB |
+|---|---|---|
+| transformer (keys and values of the histories, activations, tables) | 1468 | 2816 |
+| decoder (histories of the convolutions 1460, pictures 346) | 1806 | 302 |
+| together, limit 3355 | 3274 | 3118 |
+
+- Mapping: `HAP_mem_request` with `HAP_MEM_FLAGS_EXTENDED_MAP`, on the host `FASTRPC_MAP_FD_DELAYED_EXTENDED`; transfer descriptor type 10 with 8 more address bits. The layout of the descriptor and
+  the calls were read in upstream llama.cpp (MIT, `htp/dma-queue.h`, `htp/main.c`, option `GGML_HEXAGON_DMA64`), which maps whole weight buffers that way; here a buffer is asked for with
+  `ggml_backend_hexagon_alloc_extended` and an op that would read such a tensor in any other way fails instead of reading a wrong address. Before v81 the loader uses ordinary buffers.
+- The decoder's pictures that live inside one latent now share memory (709 -> 346 MB, `vae_export.py`). Its graphs repeat every 6 latents, so a stream has no end.
+
+Real pictures, OnePlus 15, NPU, 640 x 352, 3 denoising passes + history pass + decoder + conversion to 8-bit RGBA, wall time:
+
+| | first block, 9 pictures | next blocks, 12 pictures |
+|---|---|---|
+| cold (6 s before every pass and latent, 3 runs) | 2367 ms (2364 - 2375), 3.80 pictures/s | 2760 ms (2749 - 2763), **4.35 pictures/s** |
+| of it transformer / decoder / host | 1765 / 564 / 38 | 2034 / 681 / 45 |
+| without pauses (2 runs, 3 blocks) | 2656 - 2660 ms, 3.38 pictures/s | 3379 - 3484 ms, 3.45 - 3.55 pictures/s |
+| cold: start of the block to its first pictures | 1488 ms | 1800 ms |
+
+What the mapping itself gives, cold, in turn: transformer alone 504.0 against 505.0 ms per pass with history (no difference); both programs 2775 / 2760 against 2790 / 2794 ms per block (-0.9 %).
+Without it the session remaps buffers all the time and still works: the gain is address space, not speed.
+
+Checks: latents and pictures have the bits of the separate runs, with and without the mapping. The 33 pictures of 9 latents against the official decoder (fp32, server CPU): 64.8 dB, worst picture 62.9.
+A library built with `CFLAGS=-DWM_EXT_BITS=22` (a dividing line every 4 MB in place of 4 GB) gives the same bits for both programs. It found a real fault: a chunk cut in two is two transfers, and the
+matrix unit's thread waited for one; such an op now takes the ordinary path. `mg2_fuse14`, `waypoint_fuse9` same bits as before. GPU timeouts 0.
+
+Not done: the host's 45 ms per block could overlap with the NPU's work (1.6 %).

@@ -183,7 +183,7 @@ static inline uint32_t wm_push(wm_dma_t * d, void * dst, const void * src, size_
 
 // A transfer into fast memory that the transfers queued before it still read
 static inline uint32_t wm_push_after(wm_dma_t * d, void * dst, const void * src, size_t dst_stride, size_t src_stride, size_t row, size_t n_rows) {
-    dma_queue_push_2d_order(d->q, dma_make_ptr(dst, src), dst_stride, src_stride, row, n_rows, 1);
+    dma_queue_push_2d_order(d->q, dma_make_ptr(dst, src), dst_stride, src_stride, row, n_rows, 1, 0);
     return d->pushed++;
 }
 
@@ -206,9 +206,43 @@ static inline uint32_t wm_fetch(wm_dma_t * d, void * dst, const uint8_t * mat, u
                    (size_t) n_t0 * WM_TILE, n_r);
 }
 
+// Weights beyond 4 GB (main.c: extended_src): address bits 32 - 39 of the op's weight tensor, 0 = an ordinary buffer;
+// cut: a 4 GB line runs through it, so that a chunk can take more than one transfer
+static uint32_t g_wm_w_hi, g_wm_w_cut;
+#ifndef WM_EXT_BITS
+#define WM_EXT_BITS 32  // a test build lowers it, so that the pieces below occur
+#endif
+// Rows of row bytes, stride bytes apart, from a 40-bit address, in pieces that do not cross a 4 GB line
+static __attribute__((noinline)) uint32_t wm_fetch_ext(wm_dma_t * d, uint8_t * dst, uint64_t src, uint32_t stride, uint32_t row, uint32_t n_rows) {
+    for (uint32_t r = 0, n; r < n_rows; r += n) {
+        const uint64_t s    = src + (uint64_t) r * stride, left = (1ull << WM_EXT_BITS) - (s & ((1ull << WM_EXT_BITS) - 1));
+        uint32_t       done = 0;
+        n = 1;
+        if (left >= row) {
+            n = (uint32_t) hex_smin(n_rows - r, (left - row) / stride + 1);
+        } else {
+            done = (uint32_t) left;
+            dma_queue_push_2d_order(d->q, dma_make_ptr(dst + (size_t) r * row, (const void *) (uint32_t) s), done, done, done, 1, 0, (uint32_t) (s >> 32));
+            d->pushed++;
+        }
+        dma_queue_push_2d_order(d->q, dma_make_ptr(dst + (size_t) r * row + done, (const void *) (uint32_t) (s + done)), row, stride, row - done, n, 0, (uint32_t) ((s + done) >> 32));
+        d->pushed++;
+    }
+    g_tb[0] += (uint64_t) row * n_rows;
+    g_tb[2]++;
+    return d->pushed - 1;
+}
+
 // A weight chunk. Timing probe 2: nothing is fetched, the returned number counts as done.
 static inline uint32_t wm_fetch_w(wm_dma_t * d, void * dst, const uint8_t * mat, uint32_t row_tiles, uint32_t r0, uint32_t n_r, uint32_t t0, uint32_t n_t0) {
-    return (g_wm_probe & 2) ? d->pushed - 1 : wm_fetch(d, dst, mat, row_tiles, r0, n_r, t0, n_t0);
+    if (g_wm_probe & 2) {
+        return d->pushed - 1;
+    }
+    if (g_wm_w_hi) {
+        return wm_fetch_ext(d, (uint8_t *) dst, ((uint64_t) g_wm_w_hi << 32 | (uint32_t) (uintptr_t) mat) + ((uint64_t) r0 * row_tiles + t0) * WM_TILE,
+                            row_tiles * WM_TILE, n_t0 * WM_TILE, n_r);
+    }
+    return wm_fetch(d, dst, mat, row_tiles, r0, n_r, t0, n_t0);
 }
 
 // Weight chunks fetched ahead of a stage, by the matrix-unit thread's own transfer engine. A hardware thread has one
@@ -724,7 +758,8 @@ static int wm_linear(struct htp_ops_context * octx) {
     const int  lay     = octx->op_params[8];
     const bool convert = lay & 32;
     const bool in_t    = lay & 2, out_t = (lay & 4) || convert, out_dma = lay & 16;
-    if (!convert && (!(lay & 1) || !w || w->type != HTP_TYPE_F16 || !w->data || w->data % 128)) {
+    // an address of exactly 4 GB has 32 low zero bits and is no null pointer
+    if (!convert && (!(lay & 1) || !w || w->type != HTP_TYPE_F16 || !(w->data | w->flags >> 24) || w->data % 128)) {
         WM_FAIL("wm-linear: weights must be F16 in tile order");
     }
     const uint32_t k = convert ? x->ne[0] : w->ne[0], n = convert ? x->ne[0] : w->ne[1];
@@ -973,7 +1008,7 @@ static int wm_linear(struct htp_ops_context * octx) {
                 WM_LAP(2);
             } else {
                 WM_LAP(2);
-                const bool pre_job = pq && !n_pre && !(w_keep && t);
+                const bool pre_job = pq && !n_pre && !(w_keep && t) && !g_wm_w_cut;  // a job waits for one transfer per chunk
                 if (pre_job) {
                     // both weight buffers are idle: the first two chunks travel while the vector threads convert
                     preq.q = pq, preq.n = hex_smin(cnt, 2);
@@ -1539,6 +1574,9 @@ static int wm_op(struct htp_ops_context * octx) {
     }
     g_wm_probe    = (lay >> 12) & 3;
     g_wm_ph[7]    = 1;
+    const struct htp_tensor * w = octx->src[lay == 16384 ? 3 : 0];
+    g_wm_w_hi     = w ? w->flags >> 24 : 0;
+    g_wm_w_cut    = g_wm_w_hi && (w->data & ((1ull << WM_EXT_BITS) - 1)) + (uint64_t) w->size > (1ull << WM_EXT_BITS);
     if (lay == 16384) {
         return wm_frame_proj(octx) == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
     }

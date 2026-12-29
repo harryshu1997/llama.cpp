@@ -1,5 +1,5 @@
 // wm_prog.h: loads an op list of vae_export.py / model_export.py (NAME.prog, NAME.bin) into tensors and graphs of the NPU backend.
-// Used by wm_vae.cpp and wm_model.cpp. The line format is described in vae_export.py; lines this loader does not know are kept
+// Used by wm_decoder.h and wm_model.cpp. The line format is described in vae_export.py; lines this loader does not know are kept
 // with the graph they follow, for the caller.
 #pragma once
 #include <unistd.h>
@@ -42,12 +42,12 @@ struct wm_prog {
     std::vector<std::string>             order;
     std::vector<wm_graph>                graphs;
     std::vector<std::string>             head;  // unknown lines in front of the first graph
-    size_t                               n_ops = 0, n_buf = 0, total = 0;
+    size_t                               n_ops = 0, n_buf = 0, total = 0, total_far = 0;
 
     // split: every op a graph of its own
     void load(const std::string & dir, const std::string & name, bool split = false) {
         ggml_backend_load_all();
-        be = ggml_backend_dev_init(ggml_backend_dev_by_name("HTP0"), nullptr);
+        if (!be) { be = ggml_backend_dev_init(ggml_backend_dev_by_name("HTP0"), nullptr); }  // a second program uses the first one's
         if (!be) {
             fail("no HTP0 backend");
         }
@@ -97,16 +97,33 @@ struct wm_prog {
         }
         if (graphs.empty()) { fail("no graphs in " + dir + "/" + name + ".prog"); }
         n_ops = ops.size();
+        // weights that every op reads as the weights of a tile-order linear layer or a convolution go beyond the NPU's 4 GB (WM_EXT=0: not)
+        typedef ggml_backend_buffer_t (*alloc_ext_t)(ggml_backend_t, size_t);
+        alloc_ext_t ext = (alloc_ext_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(be)), "ggml_backend_hexagon_alloc_extended");
+        std::map<std::string, bool> far;
+        if (ext && !(getenv("WM_EXT") && !atoi(getenv("WM_EXT")))) {
+            for (const std::string & n : order) { far[n] = parent[n] == "W"; }
+            for (const std::string & n : order) { if (!own(n)) { far[parent[n]] = false; } }  // views: not looked into
+            for (ggml_tensor * x : ops) {
+                const int lay = x->op == GGML_OP_MUL_MAT ? x->op_params[8] : 0;
+                const int w   = lay == 16384 ? 3 : lay == 2048 ? (x->op_params[4] == 4 ? -1 : 0) : ((lay & 1) && !(lay & (8 | 32 | 512 | 1024 | 2048 | 16384))) ? 0 : -1;  // htp/main.c: extended_src
+                for (int i = 0; i < GGML_MAX_SRC; i++) {
+                    if (x->src[i] && i != w) { far[x->src[i]->name] = false; }
+                }
+            }
+        }
         // memory: tensors side by side in buffers of up to WM_BUF_MB (512) MB (a larger tensor gets its own)
         const size_t big = (size_t) (getenv("WM_BUF_MB") ? atoi(getenv("WM_BUF_MB")) : 512) << 20;
-        std::vector<std::vector<std::string>> groups(1);
-        size_t at = 0;
-        for (const std::string & n : order) {
-            if (!own(n)) { continue; }
-            const size_t b = GGML_PAD(ggml_nbytes(t[n]), 4096);
-            if (at && at + b > big) { groups.push_back({}); at = 0; }
-            groups.back().push_back(n);
-            at += b, total += b;
+        std::vector<std::vector<std::string>> groups;
+        for (int e = 0; e < 2; e++) {
+            size_t at = big;
+            for (const std::string & n : order) {
+                if (!own(n) || far[n] != (e == 1)) { continue; }
+                const size_t b = GGML_PAD(ggml_nbytes(t[n]), 4096);
+                if (at + b > big && at) { groups.push_back({}); at = 0; }
+                groups.back().push_back(n);
+                at += b, total += b;
+            }
         }
         n_buf = groups.size();
         FILE * w = fopen((dir + "/" + name + ".bin").c_str(), "rb");
@@ -114,7 +131,8 @@ struct wm_prog {
         for (auto & g : groups) {
             size_t size = 0;
             for (auto & n : g) { size += GGML_PAD(ggml_nbytes(t[n]), 4096); }
-            ggml_backend_buffer_t b = ggml_backend_alloc_buffer(be, size);
+            ggml_backend_buffer_t b = far[g[0]] ? ext(be, size) : nullptr;
+            if (b) { total_far += size; } else { b = ggml_backend_alloc_buffer(be, size); }  // also when the NPU has no such mapping
             if (!b) { fail("buffer"); }
             ggml_backend_buffer_clear(b, 0);
             size = 0;

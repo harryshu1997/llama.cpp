@@ -1,5 +1,5 @@
 # vae_export.py VAE.pth LATENTS.npy OUTDIR [N]: the Matrix-Game 2.0 video decoder (Wan 2.1 VAE, streaming) as a list of NPU ops
-# for wm_vae.cpp. Writes OUTDIR/vae.bin (weights, transformed for the fast convolutions, tile order, fp16), vae.prog (tensors
+# for wm_vae.cpp and wm_model.cpp. Writes OUTDIR/vae.bin (weights, transformed for the fast convolutions, tile order, fp16), vae.prog (tensors
 # and the ops of the first N latents; ring positions change with every latent, so each has its own ops) and z.bin.
 # Latents [N, 16, 44, 80]. vae.prog lines:
 #   T NAME TYPE NE0 NE1 PARENT OFFSET   PARENT: "W" = vae.bin, "-" = zeroed memory of its own, a tensor name = a view of it
@@ -102,10 +102,16 @@ def export(sd, z, out):
     for i, k in enumerate('qkv'): o.weight(f'at.{k}', tiles(qkv[i] * gm), 384, 384)
     o.weight('at.o', tiles(pw), 384, 384); o.weight('at.qb', qb[0], 384, 1); o.weight('at.b', pw @ qb[2] + pb, 384, 1); o.weight('at.0', np.zeros(384), 384, 1)
     T = 44 * 80; assert T % 32 == 0
-    for t in ('x', 'r', 'q', 'qq', 'k', 'v', 'o', 'p'): o.mem('at_' + t, 384, T)
-    for name, c, n in (('x0', 384, A[0]), ('h0', 384, A[0]), ('ring0', 384, 3 * A[0]), ('t0', 384, 2 * A[0]),
-                       ('i1', 192, 2 * A[1]), ('h1', 384, 2 * A[1]), ('x1', 384, 2 * A[1]), ('ring1', 384, 4 * A[1]), ('t1', 384, 4 * A[1]),
-                       ('x2', 192, 4 * A[2]), ('h2', 192, 4 * A[2]), ('x3', 96, 4 * A[3]), ('h3', 96, 4 * A[3]), ('out', 32, 4 * A[3])): o.mem(name, c, n)
+    o.mem('ring0', 384, 3 * A[0]); o.mem('ring1', 384, 4 * A[1])
+    # pictures that only live inside one latent share memory: x3 is made when all of the first group are done, h3 when x2 and h2
+    # are, and out when h3 is
+    small = [('at_' + t, 384, T) for t in ('x', 'r', 'q', 'qq', 'k', 'v', 'o', 'p')] + [
+        ('x0', 384, A[0]), ('h0', 384, A[0]), ('t0', 384, 2 * A[0]), ('i1', 192, 2 * A[1]), ('h1', 384, 2 * A[1]), ('x1', 384, 2 * A[1]), ('t1', 384, 4 * A[1])]
+    big = 96 * 4 * A[3] * 2; o.mem('tmp', 32, 2 * big // 64)
+    for at, end, group in ((0, big, small), (0, big, [('x3', 96, 4 * A[3])]), (big, 2 * big, [('x2', 192, 4 * A[2]), ('h2', 192, 4 * A[2])]),
+                           (big, 2 * big, [('h3', 96, 4 * A[3])]), (big, 2 * big, [('out', 32, 4 * A[3])])):
+        for name, c, n in group:
+            o.t.append(f'T {name} 1 {c} {n} tmp {at}'); o.names[name] = (c, n); at += -(-c * n * 2 // 4096) * 4096; assert at <= end, name
     pack = lambda name, dst, x, add, W, H, valid, back=0: o.op(name, dst, {1: W, 2: H, 3: 1, 4: 4, 5: back, 7: valid, 8: 2048, 11: 32}, [add, x])
     lin = lambda name, dst, w, x, lay, *res: o.op(name, dst, {0: EPS if lay & 256 else 0, 8: lay, 10: 1760, 11: 192}, [w, x, *res])
     def res(b, x, h, pics, dst=None):
@@ -118,7 +124,7 @@ def export(sd, z, out):
         for p in range(pics):
             o.op(f'up{i}.t', o.view(t, 2 * p * A[j], 2 * A[j]), {1: S[j][0], 2: S[j][1], 3: 3, 4: 3, 6: (slot + p - 2) % R, 8: 2048, 11: 32}, [f'up{i}.t', ring])
         ups[i](dst, t, 2 * pics, up=True); return 2 * pics
-    for l in range(n_lat):
+    for l in range(max(n_lat, 7)):  # from latent 1 on the ring positions repeat every 6 latents: wm_decoder.h goes on with these
         o.o.append(f'L {l}')
         ring = conv1.name + '.ring'; o.o.append(f'I {o.view(ring, conv1.pos % conv1.R * A[0], A[0])}')
         conv1('x0', None, 1)

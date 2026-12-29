@@ -1,10 +1,11 @@
 // wm_model: Matrix-Game 2.0's transformer with its real weights on the NPU, from the op list of model_export.py (model.prog, model.bin,
 // host.bin in DIR): BLOCKS blocks of 3 latent frames, each 3 denoising passes and the pass that writes the history. Writes the latents
-// [3 * BLOCKS, 16, 44, 80] f32 to OUT and prints the time of every pass.
-// usage: wm_model DIR OUT.f32 [BLOCKS]
+// [3 * BLOCKS, 16, 44, 80] f32 to OUT and prints the time of every pass. With VAE_DIR (vae_export.py) the video decoder runs in the
+// same process: every block's latents become pictures (8-bit RGBA) in front of the history pass; PICTURES as in wm_vae.cpp.
+// usage: wm_model DIR OUT.f32 [BLOCKS [VAE_DIR [PICTURES.f16]]]
 // env WM_SPLIT=1: every op its own graph, with its time; WM_DUMP="PASS:OP:TENSOR ..." (needs WM_SPLIT): after OP of that pass
 // (counted over all blocks) writes TENSOR to DIR/d_PASS_OP_TENSOR.f16, tile order. WM_COOL_MS: pause before every pass.
-#include "wm_prog.h"
+#include "wm_decoder.h"
 
 static const int C = 16, H = 44, W = 80, F = 3, IN = 160;
 static const size_t LAT = (size_t) F * C * H * W;  // one block of latents [F, C, H, W]
@@ -28,7 +29,7 @@ static void to_tokens(__fp16 * t, const float * p, int c0, int n) {
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        fail("usage: wm_model DIR OUT.f32 [BLOCKS]");
+        fail("usage: wm_model DIR OUT.f32 [BLOCKS [VAE_DIR [PICTURES.f16]]]");
     }
     setvbuf(stdout, nullptr, _IOLBF, 0);
     const std::string dir = argv[1];
@@ -51,10 +52,15 @@ int main(int argc, char ** argv) {
         std::istringstream is(e);
         for (std::string s; is >> s;) { dump[s.substr(0, s.rfind(':'))].push_back(s.substr(s.rfind(':') + 1)); }
     }
-    printf("READY graphs %zu ops per pass %zu buffers %zu, %.0f MB\n", m.graphs.size(), m.graphs[0].ops.size(), m.n_buf, m.total / 1e6);
+    wm_decoder dec;
+    if (argc > 4) { dec.load(argv[4], m.be); }
+    FILE * fo = argc > 5 ? fopen(argv[5], "wb") : nullptr;
+    printf("READY graphs %zu ops per pass %zu buffers %zu, %.0f MB, %.0f of them beyond 4 GB; decoder: buffers %zu, %.0f MB, %.0f\n", m.graphs.size(),
+           m.graphs[0].ops.size(), m.n_buf, m.total / 1e6, m.total_far / 1e6, dec.m.n_buf, dec.m.total / 1e6, dec.m.total_far / 1e6);
     double sum_npu = 0, sum_all = 0;
     for (int b = 0; b < blocks; b++) {
-        double tb = now_ms(), slept = 0, npu = 0;
+        double tb = now_ms(), slept = 0, npu = 0, dec_in = 0, dec_npu = 0, dec_out = 0, first = 0;
+        int    pics = 0;
         if (!hf.read((char *) h.data(), (std::streamsize) (h.size() * 4)) || !hf.read(tab.data(), (std::streamsize) dyn)) { fail("host.bin"); }
         for (auto & n : m.order) {
             if (m.parent[n] == "D") { ggml_backend_tensor_set(m.t[n], tab.data() + m.off[n], 0, ggml_nbytes(m.t[n])); }
@@ -89,13 +95,30 @@ int main(int argc, char ** argv) {
                 }
                 if (t == 2) { out.insert(out.end(), x.begin(), x.end()); }
             }
+            const double t3 = now_ms();
             npu += t2 - t1;
-            printf("PASS %d host_in %.2f npu %.2f host_out %.2f ms\n", b * 4 + t, t1 - t0, t2 - t1, now_ms() - t2);
+            for (int f = 0; t == 2 && argc > 4 && f < F; f++) {
+                if (cool) { usleep(cool * 1000); slept += cool; }
+                pics += dec.step(x.data() + (size_t) f * C * H * W);
+                dec_in += dec.t_in, dec_npu += dec.t_npu, dec_out += dec.t_out;
+                if (f == 0) { first = now_ms() - tb - slept; }
+                if (fo) {
+                    const double w0 = now_ms();
+                    dec.write(fo);
+                    slept += now_ms() - w0;
+                }
+            }
+            printf("PASS %d host_in %.2f npu %.2f host_out %.2f ms\n", b * 4 + t, t1 - t0, t2 - t1, t3 - t2);
         }
         const double all = now_ms() - tb - slept;
         sum_npu += npu, sum_all += all;
         printf("BLOCK %d npu %.1f all %.1f ms\n", b, npu, all);
+        if (pics) {
+            printf("VIDEO %d pictures %d decoder host_in %.1f npu %.1f host_out %.1f ms, first pictures after %.1f ms, %.2f pictures/s\n",
+                   b, pics, dec_in, dec_npu, dec_out, first, pics * 1e3 / all);
+        }
     }
+    if (fo) { fclose(fo); }
     std::ofstream(argv[2], std::ios::binary).write((const char *) out.data(), (std::streamsize) (out.size() * 4));
     printf("DONE npu %.1f all %.1f ms per block\n", sum_npu / blocks, sum_all / blocks);
     fflush(stdout);

@@ -26,7 +26,7 @@ struct htp_mmap {
     uint64_t size;
     uint64_t base;
     uint32_t fd;
-    uint32_t reserved;
+    uint32_t flags;  // enum htp_buf_flags
 };
 
 // Scratchpad state

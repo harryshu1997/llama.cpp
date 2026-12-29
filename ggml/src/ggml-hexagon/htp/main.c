@@ -197,6 +197,26 @@ AEEResult htp_iface_profiler(remote_handle64 handle, uint32_t mode, const htp_if
     return AEE_SUCCESS;
 }
 
+static void release_mmap(struct htp_mmap * m) {
+#if __HVX_ARCH__ > 79
+    if (m->flags & HTP_BUF_EXTENDED) {
+        HAP_mem_req_payload_t r = { .request_id = HAP_MEM_UNMAP };
+        r.munmap.dsp_va = m->base;
+        r.munmap.len    = m->size;
+        HAP_mem_request(&r);
+    } else
+#endif
+#if __HVX_ARCH__ > 73
+    HAP_munmap2((void *) m->base, m->size);
+#else
+    HAP_munmap((void *) m->base, m->size);
+#endif
+    m->size  = 0;
+    m->base  = 0;
+    m->fd    = -1;
+    m->flags = 0;
+}
+
 AEEResult htp_iface_close(remote_handle64 handle) {
     struct htp_context * ctx = (struct htp_context *) handle;
 
@@ -212,14 +232,7 @@ AEEResult htp_iface_close(remote_handle64 handle) {
     // release the mmaps (if any)
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
         if (ctx->mmap[i].size) {
-#if __HVX_ARCH__ > 73
-            HAP_munmap2((void *) ctx->mmap[i].base, ctx->mmap[i].size);
-#else
-            HAP_munmap((void *) ctx->mmap[i].base, ctx->mmap[i].size);
-#endif
-            ctx->mmap[i].size = 0;
-            ctx->mmap[i].base = NULL;
-            ctx->mmap[i].fd   = -1;
+            release_mmap(&ctx->mmap[i]);
         }
     }
 
@@ -272,6 +285,7 @@ AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint32_t size) {
             m->base   = (uint64_t) va;
             m->fd     = fd;
             m->size   = size;
+            m->flags  = 0;
 
             return AEE_SUCCESS;
         }
@@ -290,14 +304,7 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
         struct htp_mmap *m = &ctx->mmap[i];
         if (fd < 0 || m->fd == fd) {
             FARF(HIGH, "unmmap : base %p fd %u size %u", (void*) m->base, m->fd, (uint32_t) m->size);
-#if __HVX_ARCH__ > 73
-            HAP_munmap2((void *) m->base, m->size);
-#else
-            HAP_munmap((void *) m->base, m->size);
-#endif
-            m->size   = 0;
-            m->base   = NULL;
-            m->fd     = -1;
+            release_mmap(m);
         }
     }
 
@@ -734,14 +741,7 @@ static inline bool reuse_buf(struct htp_context *ctx, uint64_t *m_reuse, struct 
 static inline void drop_mmap(struct htp_context *ctx, struct htp_mmap *m) {
     if (m->size) {
         FARF(HIGH, "unmap : fd %u base %p size %u", m->fd, (void*) m->base, (uint32_t) m->size);
-#if __HVX_ARCH__ > 73
-        HAP_munmap2((void *) m->base, m->size);
-#else
-        HAP_munmap((void *) m->base, m->size);
-#endif
-        m->size = 0;
-        m->base = 0;
-        m->fd   = -1;
+        release_mmap(m);
     }
 }
 
@@ -752,6 +752,22 @@ static inline void mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
     for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = &ctx->mmap[i];
         if (!m->size) {
+            if (b->flags & HTP_BUF_EXTENDED) {
+#if __HVX_ARCH__ > 79
+                HAP_mem_req_payload_t r = { .request_id = HAP_MEM_MAP };
+                r.mmap.fd    = b->fd;
+                r.mmap.len   = b->size;
+                r.mmap.prot  = HAP_MEM_CACHE_NON_SHARED | HAP_PROT_READ;
+                r.mmap.flags = HAP_MEM_FLAGS_EXTENDED_MAP;
+                if (HAP_mem_request(&r) == 0 && r.mmap.dsp_va) {
+                    m->base = b->base = r.mmap.dsp_va;
+                    m->fd = b->fd, m->size = b->size, m->flags = b->flags;
+                    return;
+                }
+#endif
+                FARF(ERROR, "extended mmap failed : fd %u size %u", b->fd, (uint32_t) b->size);
+                abort();
+            }
 #if __HVX_ARCH__ > 73
             void *va = HAP_mmap2(NULL, b->size, HAP_PROT_READ | HAP_PROT_WRITE, 0, b->fd, 0);
 #else
@@ -770,6 +786,7 @@ static inline void mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
             m->base   = b->base = (uint64_t) va;
             m->fd     = b->fd;
             m->size   = b->size;
+            m->flags  = 0;
 
             FARF(HIGH, "mmap : fd %u base %p size %u", m->fd, (void*) m->base, (uint32_t) m->size);
             return;
@@ -795,7 +812,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
     // See what we can reuse
     for (uint32_t i=0; i < n_bufs; i++) {
         struct htp_buf_desc *b = bufs + i;
-        if (reuse_buf(ctx, &m_reuse, b)) { b_reuse++; } else { e_vmem += b->size; }
+        if (reuse_buf(ctx, &m_reuse, b)) { b_reuse++; } else if (!(b->flags & HTP_BUF_EXTENDED)) { e_vmem += b->size; }
         FARF(HIGH, "prep-buf #%u : pass0 fd %u base %p size %u flags 0x%x", i, b->fd, (void*) b->base, (uint32_t) b->size, b->flags);
     }
 
@@ -803,18 +820,19 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
 
     // See how much vmem we have mmaped right now
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-        m_vmem += ctx->mmap[i].size;
+        m_vmem += (ctx->mmap[i].flags & HTP_BUF_EXTENDED) ? 0 : ctx->mmap[i].size;
         m_count += ctx->mmap[i].size != 0;
     }
 
     FARF(HIGH, "prep-bufs : pass1 mmap-vmem %zu extra-vmem %zu max-vmem %zu : n-bufs %u b-reuse %u",
             (size_t) m_vmem, (size_t) e_vmem, (size_t) ctx->max_vmem, n_bufs, b_reuse);
 
-    if ((m_vmem + e_vmem) > ctx->max_vmem || m_count + n_bufs - b_reuse > HTP_MAX_MMAPS) {
-        // Drop unused mappings
+    const bool slots = m_count + n_bufs - b_reuse > HTP_MAX_MMAPS;
+    if ((m_vmem + e_vmem) > ctx->max_vmem || slots) {
+        // Drop unused mappings (extended ones take no 32-bit address space: only when the slots run out)
         for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
             bool used = m_reuse & (UINT64_C(1) << i);
-            if (!used) { drop_mmap(ctx, ctx->mmap + i); }
+            if (!used && (slots || !(ctx->mmap[i].flags & HTP_BUF_EXTENDED))) { drop_mmap(ctx, ctx->mmap + i); }
         }
     }
 
@@ -831,7 +849,8 @@ static void prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, uint
     uint32_t size   = t->size;
     uint32_t bi     = t->bi;
 
-    t->data = bufs[bi].base + offset; // update data to the actual pointer
+    t->data  = bufs[bi].base + offset; // update data to the actual pointer
+    t->flags = (t->flags & 0xFFFFFF) | (uint32_t) ((bufs[bi].base + offset) >> 32) << 24;
 
     FARF(HIGH, "prep-tensor #%u: bi %u offset %u size %u data %p : %u:%u:%u:%u", idx, t->bi, offset, t->size, (void*) t->data,
         t->ne[0], t->ne[1], t->ne[3], t->ne[3]);
@@ -1097,6 +1116,12 @@ static void fa_temp_governor(struct htp_context * ctx) {
 #define hex_l2flush(addr, size) ((void) (addr), (void) (size))
 #endif
 
+// The one input that a kernel reads through wm_fetch_w alone, so that it may be in an extended buffer, or -1
+static int extended_src(const struct htp_op_desc * op) {
+    const int lay = op->opcode == HTP_OP_MUL_MAT ? op->params[8] : 0;
+    return lay == 16384 ? 3 : lay == 2048 ? (op->params[4] == 4 ? -1 : 0) : ((lay & 1) && !(lay & (8 | 32 | 512 | 1024 | 2048 | 16384))) ? 0 : -1;
+}
+
 static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, uint32_t idx, struct htp_op_desc * op) {
     memcpy(octx->op_params, op->params, sizeof(octx->op_params));
     g_fa_corun_scratch = octx->op_params[8] >= 5 && octx->op_params[8] <= 8;
@@ -1130,6 +1155,10 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, u
 
         octx->src[i] = src;
         if (!src) continue;
+        if ((src->flags >> 24) && extended_src(op) != (int) i) {
+            FARF(ERROR, "op %u: input %u is in an extended buffer", op->opcode, i);
+            return HTP_STATUS_NO_SUPPORT;
+        }
 
         if (!(src->flags & HTP_TENSOR_FLUSHED) && (src->flags & HTP_TENSOR_COMPUTE)) {
             // flush compute buffers on input
@@ -1149,6 +1178,10 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, u
         }
         struct htp_tensor *dst = tens + dst_idx;
         octx->dsts[i] = dst;
+        if (dst->flags >> 24) {
+            FARF(ERROR, "op %u: the output is in an extended buffer", op->opcode);
+            return HTP_STATUS_NO_SUPPORT;
+        }
 
         FARF(HIGH, "prep-dst[%u] #%u: data %p size %u : %u:%u:%u:%u", i, dst_idx, (void*) dst->data, dst->size,
             dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3]);
