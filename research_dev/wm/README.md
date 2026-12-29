@@ -1435,3 +1435,54 @@ Step 26 had two pictures. Now six scenes of 3 blocks with the real weights, the 
 - Scale: the official code's bf16 is at 33.1 / 25.6 / 16.3 and 44.1 / 35.8 / 36.2 dB (step 26), so 7 products would still be nearer to the exact model than the official precision.
 - Speed (derived, nothing built): at most 0.73 ms of a 13.2 ms layer = 3.3 % of a block. Against that: 7 weight blocks in place of 4 = +1.24 GB of memory and +41 MB of reads per layer, 0.56 ms of bus time
   at 73 GB/s, plus the sums on the vector threads. What is left may be close to nothing.
+
+## Step 37: 8-bit products: where the error comes from, other models, speed on the phone (scheme not final)
+
+Weights s8 with one scale per output, inputs u8 with a scale and a zero point per token, exact sums, fp16 results (`res16_real.py`). fp32 is the reference; the official precision (bf16) is the bar.
+
+**Cause.** A few channels of the residual stream are 20 - 40 times the rms and set the scale of the token. `any8.py` measures every linear layer of a model on a real input (server CPU). Medians over the layers;
+own = share of the tokens whose range is set by one and the same channel; error of the product with 8-bit weights only / weights and inputs / the 32 widest inputs left in fp16:
+
+| model | layers that read the residual stream | own | error, 1e-3 | layers that read inner results: error, 1e-3 |
+|---|---|---|---|---|
+| Matrix-Game 2.0 | cross-attention q | 99 % (channel 1188) | 8.4 / 29 / 11 | self-attention o 7.4 / 11 / 11 |
+| | self-attention q | 20 % | 5.0 / 7.5 / 6.9 | |
+| LingBot-World 2.0 1.3B | cross-attention q | 100 % (channel 1188) | 8.8 / 33 / 12 | self-attention o 7.7 / 12 / 11 |
+| | self-attention q | 6 % | 5.2 / 7.4 / 7.0 | |
+| Cosmos 3 Edge | q | 44 % | 5.6 / 17 / 7.3 | o 9.2 / 16 / 14 |
+| | up | 63 % (1680) | 6.4 / 22 / 7.8 | down 10 / 16 / 13 |
+| Waypoint 1.5 | q | 28 % | 6.5 / 10 / 8.4 | o 21 / 29 / 24 |
+| V-JEPA 2 ViT-L | q | 100 % (407) | 5.6 / 13 / 5.3 | o 6.8 / 12 / 9.6 |
+| DINOv2 ViT-S | q, k, v | 32 % | 6.2 / 11 / 5.5 | o 7.3 / 12 / 8.3 |
+| Gemma 3 1B | q | 66 % (1038) | 6.8 / 26 / 6.4 | down 8.3 / 47 / 23 |
+| SmolLM2 135M | q | 97 % (247) | 6.3 / 19 / 4.5 | down 9.1 / 25 / 19 |
+| Llama 3.2 3B | q | 21 % | 4.0 / 11 / 6.8 | down 10 / 53 / 42 |
+
+- Same cause everywhere for the layers that read the residual stream: strong in six models, medium in DINOv2, weak in Waypoint and Llama. In the layers that read inner results (o, down) no channel is always the widest:
+  leaving 32 channels in fp16 helps little there.
+- Matrix-Game 2.0 and LingBot-World 2.0 share the channel because they share the parent: cosine of the weights of the same layer 0.86 - 0.93, of neighbouring layers 0.00 - 0.02.
+- Inputs: one real picture or text per model, one pass. The 32 channels were picked on half of the tokens and measured on the other half; for Matrix-Game they come from another scene. Language models: this repository's
+  README, 1024 tokens. V-JEPA 2: a still picture that moves sideways. Cosmos 3 Edge: 9 frames of 256 x 448.
+- Not new as an idea: outlier channels in 16 bit (LLM.int8()), outlier channels split into copies (OCS).
+
+**Sensitivity**, one pass (scene 0005, block 2, second denoising step), error of the model's output, 1e-3: fp16 now 1.7, bf16 11.4, weights only 9.2, all linear layers of the 30 blocks in 8 bit 18.1,
+the same with the 32 / 64 / 128 widest channels in fp16 13.9 / 13.5 / 13.9. One kind of layer alone (8 bit -> with 32 channels in fp16): down 9.6 -> 8.6, up 10.0 -> 8.1, cross-attention q 8.3 -> 2.2,
+self-attention o 7.2 -> 8.4, q 5.5 -> 6.5, v 4.8 -> 4.4, k 3.8 -> 3.7, cross-attention o 1.9 -> 1.8.
+Everything in 8 bit but self-attention o: 11.3, as bf16. **Wide channels in pieces** (n copies of the column, each with its share of the value; at most 32 more channels = one more tile, no fp16 part): 13.2, better
+than leaving them in fp16.
+
+**Free runs**, 3 blocks, 6 scenes planned, latents against fp32 in dB (mean of the 4 scenes finished, blocks 1 / 2 / 3): fp16 now 52.5 / 46.4 / 41.8, bf16 35.7 / 32.2 / 26.9, all 8 bit 27.9 / 24.3 / 19.7, with 32 channels in
+fp16 30.7 / 24.8 / 21.2, self-attention o in fp16 as well 32.1 / 26.2 / 22.7. So the one-pass figure above is too kind: over whole runs the best of these schemes is still 4 - 6 dB behind bf16.
+
+**Speed on the phone** (`htp/wm-probe8.h`, build with `-DHTP_PROBE_HMX8=ON`; the matrix unit alone, everything in fast memory, 2035 MHz, chains of 48 input tiles; the 2048 results of one output tile checked: all bits right):
+
+| product | rows per tile | cycles per input tile | against fp16 |
+|---|---|---|---|
+| fp16 x fp16, fp16 out | 32 | 4.98 | 1 |
+| u8 x s8, 16-bit out | 64 | 5.10 | 1.95 |
+| the same + one tile of zero points | 64 | 5.20 | 1.91 |
+| the same as 2 + 32 inputs in fp16 beside it | 64 | 6.15 | 1.62 |
+
+- A 16-bit result is two stores of the same sum: high byte saturating with offset 128, low byte wrapping, the table loaded again between them. Exact only if the scales are powers of two (with a mantissa the
+  carry between the two bytes is wrong in up to a third of the values; simulator).
+- Tile of u8 inputs: 16 vectors of 4 rows, byte 4 c + r. Weight tile, 1 KB: 8 vectors of 4 inputs, byte 4 n + k.

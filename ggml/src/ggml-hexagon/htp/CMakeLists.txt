@@ -53,6 +53,9 @@ target_compile_definitions(${HTP_LIB} PRIVATE
 if (HTP_PROBE_ADDR)  # probe only: the first 64 ops return the mapping of their first input in the profile counters
     target_compile_definitions(${HTP_LIB} PRIVATE HTP_PROBE_ADDR=1)
 endif()
+if (HTP_PROBE_HMX8)  # timing probe only: 8-bit against fp16 products on the matrix unit (wm-probe8.h)
+    target_compile_definitions(${HTP_LIB} PRIVATE HTP_PROBE_HMX8=1)
+endif()
 if (HTP_PROBE_NO_FLUSH)  # timing probe only: no cache flush around an op, results may be stale
     target_compile_definitions(${HTP_LIB} PRIVATE HTP_PROBE_NO_FLUSH=1)
 endif()

@@ -1567,7 +1567,14 @@ static int wm_handoff(struct htp_ops_context * octx) {
 #include "wm-conv.h"    // layout bit 2048
 #include "wm-stream.h"  // layout bit 16384
 
+#ifdef HTP_PROBE_HMX8
+#include "wm-probe8.h"
+#endif
+
 static int wm_op(struct htp_ops_context * octx) {
+#ifdef HTP_PROBE_HMX8
+    return p8_probe(octx);
+#endif
     const int lay = octx->op_params[8];
     if (lay == 1024) {
         return wm_handoff(octx);
