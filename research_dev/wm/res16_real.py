@@ -119,7 +119,12 @@ def patch(i, b):
         kw.setdefault("cache_start", None)
         if what == "free":
             if i == 0 and VAR[mode][0]: x = VAR[mode][0](x)
-            return step(b, x, mode, kw)
+            y = step(b, x, mode, kw)
+            if os.environ.get("CAP") and npass[0] == int(os.environ["CAP"]):  # everything layer i read and wrote in this pass, for model_check.py
+                c = lambda d: {n: t.clone() for n, t in d.items() if torch.is_tensor(t)}
+                torch.save(dict(x=x, y=y, e=kw["e"], start=kw["current_start"], kv=c(kw["kv_cache"]), cross=c(kw["crossattn_cache"]), mouse=c(kw["kv_cache_mouse"]),
+                                keyboard=c(kw["kv_cache_keyboard"])), "%s/cap%s_%02d.pt" % (HERE, TAG, i))
+            return y
         go = npass[0] in SHADOW
         if go:
             for v in vs:

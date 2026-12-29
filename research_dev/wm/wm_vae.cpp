@@ -3,35 +3,13 @@
 // usage: wm_vae DIR [PICTURES.f16]   PICTURES: all output pictures, fp16 [n, 3, 352, 640], clamped to [-1, 1]
 // env VAE_DUMP="LATENT:TENSOR ..." writes DIR/d_LATENT_TENSOR.f16 after that latent (tile order). VAE_REPS: whole streams.
 #include <arm_neon.h>
-#include <unistd.h>
 #include <atomic>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <ctime>
-#include <fstream>
-#include <map>
-#include <sstream>
-#include <string>
 #include <thread>
-#include <vector>
 
-#include "ggml-backend.h"
-#include "ggml.h"
+#include "wm_prog.h"
 
 static const int W = 640, H = 352, ZW = 80, ZH = 44, ZP = 96;  // picture; latent, and its padded width
-
-static double now_ms() {
-    timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
-}
-
-static void fail(const std::string & what) {
-    fprintf(stderr, "FAIL %s\n", what.c_str());
-    exit(4);
-}
 
 struct latent {
     ggml_cgraph *                                  gf;
@@ -69,98 +47,26 @@ int main(int argc, char ** argv) {
     }
     setvbuf(stdout, nullptr, _IOLBF, 0);
     const std::string dir = argv[1];
-    ggml_backend_load_all();
-    ggml_backend_t be = ggml_backend_dev_init(ggml_backend_dev_by_name("HTP0"), nullptr);
-    if (!be) {
-        fail("no HTP0 backend");
-    }
-    std::ifstream f(dir + "/vae.prog");
-    ggml_context * ctx = ggml_init({ 64u << 20, nullptr, true });
-    std::map<std::string, ggml_tensor *> t;
-    std::map<std::string, std::string>   parent;
-    std::map<std::string, size_t>        off;
-    std::vector<std::string>             order;
-    std::vector<latent>                  lats;
-    std::vector<ggml_tensor *>           ops;
-    std::vector<std::string>             ops_dst;
-    for (std::string line, k, name; std::getline(f, line);) {
-        std::istringstream is(line);
-        is >> k;
-        if (k == "T") {
-            int type; int64_t a, b; std::string par; size_t o;
-            if (!(is >> name >> type >> a >> b >> par >> o)) { fail(line); }
-            t[name] = ggml_new_tensor_2d(ctx, (ggml_type) type, a, b);
-            parent[name] = par, off[name] = o;
-            order.push_back(name);
-        } else if (k == "L") {
-            lats.push_back({});
-            lats.back().gf = ggml_new_graph_custom(ctx, 1024, false);
-        } else if (k == "I") {
-            is >> lats.back().in;
-        } else if (k == "P") {
-            is >> lats.back().out >> lats.back().pics;
-        } else if (k == "0") {
-            is >> name;
-            lats.back().zero.push_back(name);
-        } else if (k == "O") {
-            int op, ns; std::string dst, s; int32_t par[16];
-            is >> name >> op >> dst;
-            for (int32_t & p : par) { is >> p; }
-            is >> ns;
-            if (!is || !t.count(dst)) { fail(line); }
-            ggml_tensor * n = ggml_new_tensor_2d(ctx, t[dst]->type, t[dst]->ne[0], t[dst]->ne[1]);
-            n->op = (ggml_op) op;
-            n->flags |= GGML_TENSOR_FLAG_COMPUTE;
-            memcpy(n->op_params, par, sizeof(par));
-            ggml_set_name(n, name.c_str());
-            for (int i = 0; i < ns; i++) {
-                if (!(is >> s) || !t.count(s)) { fail(line); }
-                n->src[i] = t[s];
-            }
-            ggml_graph_add_node(lats.back().gf, n);
-            ops.push_back(n);
-            ops_dst.push_back(dst);
-        }
-    }
-    // memory: tensors side by side in buffers of up to 512 MB (a larger tensor gets its own)
-    const size_t big = 512u << 20;
-    std::vector<std::vector<std::string>> groups(1);
-    size_t at = 0, total = 0;
-    for (const std::string & n : order) {
-        if (parent[n] != "W" && parent[n] != "-") { continue; }
-        const size_t b = GGML_PAD(ggml_nbytes(t[n]), 4096);
-        if (at && at + b > big) { groups.push_back({}); at = 0; }
-        groups.back().push_back(n);
-        at += b, total += b;
-    }
-    FILE * w = fopen((dir + "/vae.bin").c_str(), "rb");
-    std::vector<char> tmp;
-    for (auto & g : groups) {
-        size_t size = 0;
-        for (auto & n : g) { size += GGML_PAD(ggml_nbytes(t[n]), 4096); }
-        ggml_backend_buffer_t b = ggml_backend_alloc_buffer(be, size);
-        if (!b) { fail("buffer"); }
-        ggml_backend_buffer_clear(b, 0);
-        size = 0;
-        for (auto & n : g) {
-            ggml_backend_tensor_alloc(b, t[n], (char *) ggml_backend_buffer_get_base(b) + size);
-            size += GGML_PAD(ggml_nbytes(t[n]), 4096);
-            if (parent[n] == "W") {
-                tmp.resize(ggml_nbytes(t[n]));
-                if (!w || fseek(w, (long) off[n], SEEK_SET) || fread(tmp.data(), 1, tmp.size(), w) != tmp.size()) { fail("weights of " + n); }
-                ggml_backend_tensor_set(t[n], tmp.data(), 0, tmp.size());
+    wm_prog m;
+    m.load(dir, "vae");
+    std::map<std::string, ggml_tensor *> & t = m.t;
+    std::vector<latent> lats;
+    for (wm_graph & g : m.graphs) {
+        lats.push_back({});
+        latent & l = lats.back();
+        l.gf = g.gf[0];
+        for (auto & h : g.host) {
+            std::istringstream is(h.second);
+            std::string        name;
+            if (h.first == "I") {
+                is >> l.in;
+            } else if (h.first == "P") {
+                is >> l.out >> l.pics;
+            } else if (h.first == "0") {
+                is >> name;
+                l.zero.push_back(name);
             }
         }
-    }
-    for (auto & n : order) {
-        if (parent[n] != "W" && parent[n] != "-") {
-            ggml_tensor * p = t[parent[n]];
-            if (!p || off[n] + ggml_nbytes(t[n]) > ggml_nbytes(p)) { fail("view " + n); }
-            ggml_backend_tensor_alloc(p->buffer, t[n], (char *) p->data + off[n]);
-        }
-    }
-    for (size_t i = 0; i < ops.size(); i++) {
-        ggml_backend_tensor_alloc(t[ops_dst[i]]->buffer, ops[i], t[ops_dst[i]]->data);
     }
     std::vector<float> z(lats.size() * 16 * ZW * ZH);
     std::ifstream zf(dir + "/z.bin", std::ios::binary);
@@ -170,7 +76,7 @@ int main(int argc, char ** argv) {
         std::istringstream is(e);
         for (std::string s; is >> s;) { dump[s] = ""; }
     }
-    printf("READY latents %zu ops %zu buffers %zu, %.0f MB\n", lats.size(), ops.size(), groups.size(), total / 1e6);
+    printf("READY latents %zu ops %zu buffers %zu, %.0f MB\n", lats.size(), m.n_ops, m.n_buf, m.total / 1e6);
 
     const float *        A = (const float *) t["in.a"]->data;
     std::vector<__fp16>  u((size_t) ZP * ZH * 32);
@@ -178,8 +84,8 @@ int main(int argc, char ** argv) {
     FILE *               fo = argc > 2 ? fopen(argv[2], "wb") : nullptr;
     const int            reps = getenv("VAE_REPS") ? atoi(getenv("VAE_REPS")) : 1;
     for (int rep = 0; rep < reps; rep++) {
-        for (auto & n : order) {  // a new stream: empty histories
-            if (rep && parent[n] == "-") { memset(t[n]->data, 0, ggml_nbytes(t[n])); }
+        for (auto & n : m.order) {  // a new stream: empty histories
+            if (rep && m.parent[n] == "-") { memset(t[n]->data, 0, ggml_nbytes(t[n])); }
         }
         for (size_t l = 0; l < lats.size(); l++) {
             const double t0 = now_ms();
@@ -198,7 +104,7 @@ int main(int argc, char ** argv) {
             }
             ggml_backend_tensor_set(t[lats[l].in], u.data(), 0, u.size() * 2);
             const double t1 = now_ms();
-            if (ggml_backend_graph_compute(be, lats[l].gf) != GGML_STATUS_SUCCESS) { fail("graph"); }
+            if (ggml_backend_graph_compute(m.be, lats[l].gf) != GGML_STATUS_SUCCESS) { fail("graph"); }
             const double t2 = now_ms();
             const __fp16 * o = (const __fp16 *) t[lats[l].out]->data;
             std::vector<std::thread> th;
@@ -212,9 +118,7 @@ int main(int argc, char ** argv) {
             for (auto & d : dump) {
                 const size_t c = d.first.find(':');
                 if (rep == 0 && (size_t) atoi(d.first.c_str()) == l) {
-                    ggml_tensor * x = t[d.first.substr(c + 1)];
-                    if (!x) { fail("dump " + d.first); }
-                    std::ofstream(dir + "/d_" + std::to_string(l) + "_" + d.first.substr(c + 1) + ".f16", std::ios::binary).write((const char *) x->data, (std::streamsize) ggml_nbytes(x));
+                    m.save(d.first.substr(c + 1), dir + "/d_" + std::to_string(l) + "_" + d.first.substr(c + 1) + ".f16");
                 }
             }
             if (fo && rep == 0) {

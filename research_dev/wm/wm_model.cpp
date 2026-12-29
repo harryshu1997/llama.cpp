@@ -1,0 +1,103 @@
+// wm_model: Matrix-Game 2.0's transformer with its real weights on the NPU, from the op list of model_export.py (model.prog, model.bin,
+// host.bin in DIR): BLOCKS blocks of 3 latent frames, each 3 denoising passes and the pass that writes the history. Writes the latents
+// [3 * BLOCKS, 16, 44, 80] f32 to OUT and prints the time of every pass.
+// usage: wm_model DIR OUT.f32 [BLOCKS]
+// env WM_SPLIT=1: every op its own graph, with its time; WM_DUMP="PASS:OP:TENSOR ..." (needs WM_SPLIT): after OP of that pass
+// (counted over all blocks) writes TENSOR to DIR/d_PASS_OP_TENSOR.f16, tile order. WM_COOL_MS: pause before every pass.
+#include "wm_prog.h"
+
+static const int C = 16, H = 44, W = 80, F = 3, IN = 160;
+static const size_t LAT = (size_t) F * C * H * W;  // one block of latents [F, C, H, W]
+
+static inline size_t tile_at(int row, int col, int cols) {
+    return ((size_t) (row / 32) * (cols / 32) + col / 32) * 1024 + row % 32 / 2 * 64 + col % 32 * 2 + (row & 1);
+}
+
+// channels [c0, c0 + n) of the patches (2 x 2) of a picture stack p [F, n, H, W]
+static void to_tokens(__fp16 * t, const float * p, int c0, int n) {
+    for (int f = 0; f < F; f++) {
+        for (int c = 0; c < n; c++, p += H * W) {
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    t[tile_at(f * 880 + y / 2 * 40 + x / 2, (c0 + c) * 4 + y % 2 * 2 + x % 2, IN)] = (__fp16) p[y * W + x];
+                }
+            }
+        }
+    }
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 3) {
+        fail("usage: wm_model DIR OUT.f32 [BLOCKS]");
+    }
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    const std::string dir = argv[1];
+    const bool        split = getenv("WM_SPLIT") != nullptr;
+    const int         cool = getenv("WM_COOL_MS") ? atoi(getenv("WM_COOL_MS")) : 0;
+    wm_prog           m;
+    m.load(dir, "model", split);
+    int    blocks = 0;
+    size_t dyn    = 0;
+    double sigma[4];
+    if (m.head.empty() || sscanf(m.head[0].c_str(), "S %d %zu %lf %lf %lf %lf", &blocks, &dyn, sigma, sigma + 1, sigma + 2, sigma + 3) != 6 || m.graphs.size() != 12) {
+        fail("model.prog");
+    }
+    if (argc > 3) { blocks = std::min(blocks, atoi(argv[3])); }
+    std::vector<float> h(3 * LAT + (size_t) F * 20 * H * W), x(LAT), out;  // three draws of noise, conditions
+    std::vector<char>  tab(dyn);
+    std::ifstream      hf(dir + "/host.bin", std::ios::binary);
+    std::map<std::string, std::vector<std::string>> dump;  // "PASS:OP" -> tensors
+    if (const char * e = getenv("WM_DUMP")) {
+        std::istringstream is(e);
+        for (std::string s; is >> s;) { dump[s.substr(0, s.rfind(':'))].push_back(s.substr(s.rfind(':') + 1)); }
+    }
+    printf("READY graphs %zu ops per pass %zu buffers %zu, %.0f MB\n", m.graphs.size(), m.graphs[0].ops.size(), m.n_buf, m.total / 1e6);
+    double sum_npu = 0, sum_all = 0;
+    for (int b = 0; b < blocks; b++) {
+        double tb = now_ms(), slept = 0, npu = 0;
+        if (!hf.read((char *) h.data(), (std::streamsize) (h.size() * 4)) || !hf.read(tab.data(), (std::streamsize) dyn)) { fail("host.bin"); }
+        for (auto & n : m.order) {
+            if (m.parent[n] == "D") { ggml_backend_tensor_set(m.t[n], tab.data() + m.off[n], 0, ggml_nbytes(m.t[n])); }
+        }
+        std::copy(h.begin(), h.begin() + LAT, x.begin());
+        __fp16 * in = (__fp16 *) m.t["in"]->data;
+        to_tokens(in, h.data() + 3 * LAT, 16, 20);
+        for (int t = 0; t < 4; t++) {
+            if (cool) { usleep(cool * 1000); slept += cool; }
+            const double t0 = now_ms();
+            to_tokens(in, x.data(), 0, 16);
+            wm_graph & g = m.graphs[t * 3 + (b == 0 ? 0 : 2 - b % 2)];
+            const double t1 = now_ms();
+            for (size_t i = 0; i < g.gf.size(); i++) {
+                const double o0 = now_ms();
+                if (ggml_backend_graph_compute(m.be, g.gf[i]) != GGML_STATUS_SUCCESS) { fail("graph " + g.id); }
+                if (split) {
+                    const std::string key = std::to_string(b * 4 + t) + ":" + g.ops[i]->name;
+                    printf("OP %s %.3f\n", key.c_str(), now_ms() - o0);
+                    for (auto & n : dump[key]) { m.save(n, dir + "/d_" + std::to_string(b * 4 + t) + "_" + g.ops[i]->name + "_" + n + ".f16"); }
+                }
+            }
+            const double t2 = now_ms();
+            if (t < 3) {  // x0 = x - sigma * flow, then the next step's noise on it
+                const __fp16 * o = (const __fp16 *) m.t["out"]->data;
+                const float    s = (float) sigma[t], s1 = (float) sigma[t + 1];
+                const float *  z = h.data() + (size_t) (t + 1) * LAT;
+                for (size_t i = 0; i < LAT; i++) {
+                    const int xx = i % W, y = i / W % H, c = i / (W * H) % C, f = i / (W * H * C);
+                    const float x0 = x[i] - s * (float) o[tile_at(f * 880 + y / 2 * 40 + xx / 2, (y % 2 * 2 + xx % 2) * C + c, 64)];
+                    x[i] = t < 2 ? (1 - s1) * x0 + s1 * z[i] : x0;
+                }
+                if (t == 2) { out.insert(out.end(), x.begin(), x.end()); }
+            }
+            npu += t2 - t1;
+            printf("PASS %d host_in %.2f npu %.2f host_out %.2f ms\n", b * 4 + t, t1 - t0, t2 - t1, now_ms() - t2);
+        }
+        const double all = now_ms() - tb - slept;
+        sum_npu += npu, sum_all += all;
+        printf("BLOCK %d npu %.1f all %.1f ms\n", b, npu, all);
+    }
+    std::ofstream(argv[2], std::ios::binary).write((const char *) out.data(), (std::streamsize) (out.size() * 4));
+    printf("DONE npu %.1f all %.1f ms per block\n", sum_npu / blocks, sum_all / blocks);
+    fflush(stdout);
+    _exit(0);  // the NPU session is released by the process end
+}

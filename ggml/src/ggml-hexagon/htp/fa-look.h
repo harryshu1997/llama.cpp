@@ -373,6 +373,11 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
         }
     }
     const uint32_t G = neq2 / n_kv_heads, n_threads = octx->n_threads;
+    // op param 3 = 2 (tile order, variant 37): the keys are two runs of nek1 rows, each padded to whole tiles (a cache of two halves)
+    const uint32_t n_seg = tio && octx->op_params[3] == 2 ? 2 : 1, seg_rt = hmx_ceil_div(nek1, 32);
+    if (n_seg > 1 && (octx->op_params[8] < 37 || octx->op_params[15] > 1 || k->ne[1] < 2 * hex_align_up(nek1, 32) || v->ne[1] < 2 * hex_align_up(nek1, 32))) {
+        return -1;
+    }
 
     size_t Br, Bc;
     const bool   fused   = octx->op_params[8] >= 11;  // variant 11: softmax and both packs in one worker dispatch
@@ -389,7 +394,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
         return -1;
     }
     const size_t   g_br  = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
-    const uint32_t n_blk = (nek1 + Bc - 1) / Bc;
+    const uint32_t seg_blk = (nek1 + Bc - 1) / Bc, n_blk = n_seg * seg_blk;
     const uint32_t mask_h = tio && octx->op_params[15] > 1 ? (uint32_t) octx->op_params[15] : 0;  // 1 = byte counts in the profile (main.c)
     // every row needs a visible key in the first key block: a block of hidden keys only would give P = 1 there
     if ((n_blk < 2 && !one_blk) || (tio && Br % 32) || (mask_h && (mask_h % 32 || neq1 % 64 || mask_h >= Bc))) {
@@ -519,7 +524,8 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
 #define PG_HEAD(u) ((u) / n_qb)
 #define PG_Q0(u)   (((u) % n_qb) * (uint32_t) Br)
 #define PG_QRT(u)  hmx_ceil_div(hex_smin(Br, neq1 - PG_Q0(u)), HMX_FP16_TILE_N_ROWS)
-#define PG_ROWS(b) hex_smin(Bc, nek1 - (b) * Bc)
+#define PG_ROWS(b) hex_smin(Bc, nek1 - (b) % seg_blk * Bc)
+#define PG_KRT(b)  ((size_t) ((b) / seg_blk) * seg_rt + (size_t) ((b) % seg_blk) * (Bc / 32))  // first row tile of key block b
 #define PG_Q_FETCH(u)                                                                                                             \
     do {                                                                                                                          \
         const size_t rt_ = PG_QRT(u);                                                                                             \
@@ -537,7 +543,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
 #define PG_K_FETCH(u, b, g)                                                                                                       \
     dma_queue_push(dma,                                                                                                           \
                    dma_make_ptr(k_tiles[(g) & 1],                                                                                 \
-                                kt_base + ((size_t) (b) * (Bc / 32) * kt_ct + PG_HEAD(u) * (DK / 32)) * HMX_FP16_TILE_SIZE),      \
+                                kt_base + (PG_KRT(b) * kt_ct + PG_HEAD(u) * (DK / 32)) * HMX_FP16_TILE_SIZE),                     \
                    (DK / 32) * HMX_FP16_TILE_SIZE, kt_ct * HMX_FP16_TILE_SIZE, (DK / 32) * HMX_FP16_TILE_SIZE, hmx_ceil_div(PG_ROWS(b), 32))
 #define PG_PUSH_QK(u, b, g)                                                                  \
     do {                                                                                     \
@@ -605,7 +611,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
             for (uint32_t c_ = 0; c_ < DV / 32; ++c_) {
                 dma_queue_push(dma,
                                dma_make_ptr(factx.vtcm_v_tiles[g & 1] + c_ * n_tiles_per_bc * HMX_FP16_TILE_N_ELMS,
-                                            vt_base + ((size_t) b * (Bc / 32) * vt_ct + kv_head * (DV / 32) + c_) * HMX_FP16_TILE_SIZE),
+                                            vt_base + (PG_KRT(b) * vt_ct + kv_head * (DV / 32) + c_) * HMX_FP16_TILE_SIZE),
                                HMX_FP16_TILE_SIZE, vt_ct * HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, hmx_ceil_div(kv_rows, 32));
             }
             if (has2 && b2 == 0) {
@@ -732,6 +738,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
 #undef PG_Q0
 #undef PG_QRT
 #undef PG_ROWS
+#undef PG_KRT
 #undef PG_Q_FETCH
 #undef PG_K_FETCH
 #undef PG_PUSH_QK

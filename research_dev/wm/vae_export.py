@@ -26,8 +26,8 @@ def fast_pair(w):  # [n, c, 3, 3, 3] -> [n, 6 * 4 * 3 * c], inputs ordered (poin
     return np.einsum('px,ut,nctyx->npuyc', G, U, w).reshape(w.shape[0], -1)
 
 class Out:
-    def __init__(s, d):
-        s.f = open(os.path.join(d, 'vae.bin'), 'wb'); s.at = 0; s.t = []; s.o = []; s.names = {}
+    def __init__(s, d, name='vae'):
+        s.f = open(os.path.join(d, name + '.bin'), 'wb'); s.at = 0; s.t = []; s.o = []; s.names = {}
     def weight(s, name, a, ne0, ne1, typ=1):
         a = np.asarray(a, np.float16 if typ else np.float32).ravel(); assert a.size == ne0 * ne1 and np.isfinite(a).all(), name
         s.f.write(a.tobytes()); s.t.append(f'T {name} {typ} {ne0} {ne1} W {s.at}'); s.names[name] = (ne0, ne1); s.at += a.nbytes
