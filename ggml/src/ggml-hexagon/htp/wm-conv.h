@@ -110,19 +110,20 @@ static void wc_shift_fn(unsigned int n, unsigned int i, void * data) {
 // src[2] = F16 [c + n]: gamma of the c inputs, bias of the n outputs (read with any of 1, 2, 4).
 #define WX_R 4
 
-static const uint16_t wx_silu[3][64] __attribute__((aligned(128))) = {  // a, b, c: research_dev/wm/silu_table.py
+static const uint16_t wx_silu[3][64] __attribute__((aligned(128))) = {  // a, -b, c: research_dev/wm/silu_table.py
     { 0x0000, 0x0000, 0xb20a, 0x0000, 0xb44e, 0x0000, 0xb461, 0x0000, 0xb3a1, 0x0000, 0xb212, 0x0000, 0xb08e, 0x0000, 0xae91, 0x0000,
       0xac9b, 0x0000, 0xaa54, 0x0000, 0xa849, 0x0000, 0xa5bb, 0x0000, 0xa399, 0x0000, 0xa0ff, 0x0000, 0x9e88, 0x0000, 0x9c3f, 0x0000 },
-    { 0xb400, 0x0000, 0xb030, 0x0000, 0xa8c8, 0x0000, 0x2507, 0x0000, 0x29bb, 0x0000, 0x2a53, 0x0000, 0x29a0, 0x0000, 0x2880, 0x0000,
-      0x26c1, 0x0000, 0x24de, 0x0000, 0x22d2, 0x0000, 0x20af, 0x0000, 0x1e57, 0x0000, 0x1c3e, 0x0000, 0x199f, 0x0000, 0x1765, 0x0000 },
-    { 0x2bf7, 0x0000, 0x2b08, 0x0000, 0x28d6, 0x0000, 0x2507, 0x0000, 0x1e8a, 0x0000, 0x93ed, 0x0000, 0x9c16, 0x0000, 0x9cb2, 0x0000,
-      0x9c31, 0x0000, 0x9aae, 0x0000, 0x98ff, 0x0000, 0x972f, 0x0000, 0x9507, 0x0000, 0x92e5, 0x0000, 0x90aa, 0x0000, 0x8e3c, 0x0000 },
+    { 0x3800, 0x0000, 0x3430, 0x0000, 0x2cc8, 0x0000, 0xa907, 0x0000, 0xadbb, 0x0000, 0xae53, 0x0000, 0xada0, 0x0000, 0xac80, 0x0000,
+      0xaac1, 0x0000, 0xa8de, 0x0000, 0xa6d2, 0x0000, 0xa4af, 0x0000, 0xa257, 0x0000, 0xa03e, 0x0000, 0x9d9f, 0x0000, 0x9b65, 0x0000 },
+    { 0x33f7, 0x0000, 0x3308, 0x0000, 0x30d6, 0x0000, 0x2d07, 0x0000, 0x268a, 0x0000, 0x9bed, 0x0000, 0xa416, 0x0000, 0xa4b2, 0x0000,
+      0xa431, 0x0000, 0xa2ae, 0x0000, 0xa0ff, 0x0000, 0x9f2f, 0x0000, 0x9d07, 0x0000, 0x9ae5, 0x0000, 0x98aa, 0x0000, 0x963c, 0x0000 },
 };
 
 #define WX_EACH(n) _Pragma("clang loop unroll(full)") for (int j = 0; j < (n); ++j)
 
 // Norm and SiLU of vectors 8 g .. 8 g + 7 (rows 16 g .. 16 g + 15) of one row tile, in place:
-//   t = x * gamma / rms(x over the channels);  SiLU(t) = max(t, 0) + a[i] + d (b[i] + d c[i]), i = round(2 |t|), d = 2 |t| - i
+//   t = x * gamma / rms(x over the channels);  SiLU(t) = max(t, 0) + a[i] + d (b[i] + d c[i]), i = round(2 |t|), d = |t| - i / 2
+//   |t| + 512 in fp16 has a last bit worth 0.5: i is its low byte, and minus 512 it is i / 2. The loop has -d, hence -b in the table
 static inline void wx_act_rows(HVX_Vector * t, uint32_t ct, uint32_t g, const HVX_Vector * gamma, HVX_Vector inv) {
     HVX_Vector s[16], k[8];
     WX_EACH(16) s[j] = Q6_V_vzero();
@@ -171,7 +172,7 @@ static inline void wx_act_rows(HVX_Vector * t, uint32_t ct, uint32_t g, const HV
 #undef WX_SPREAD
 
     const HVX_Vector ta = *(const HVX_Vector *) wx_silu[0], tb = *(const HVX_Vector *) wx_silu[1], tc = *(const HVX_Vector *) wx_silu[2];
-    const HVX_Vector mag = Q6_Vh_vsplat_R(0x7fff), top = Q6_Vh_vsplat_R(0x4780), two = Q6_Vh_vsplat_R(0x4000), half = Q6_Vh_vsplat_R(0x3800);
+    const HVX_Vector mag = Q6_Vh_vsplat_R(0x7fff), top = Q6_Vh_vsplat_R(0x4780), big = Q6_Vh_vsplat_R(0x6000);
     for (uint32_t v = 0; v < 2 * ct; ++v) {  // half a group of vectors at a time
         const uint32_t   c = v / 2, f = v % 2 * 4;
         const HVX_Vector g_ = gamma[c];
@@ -182,12 +183,10 @@ static inline void wx_act_rows(HVX_Vector * t, uint32_t ct, uint32_t g, const HV
         WX_EACH(4) x[j] = Q6_Vhf_equals_Vqf16(x[j]);
         WX_EACH(4) u[j] = Q6_V_vand_VV(x[j], mag);
         WX_EACH(4) u[j] = Q6_Vhf_vmin_VhfVhf(u[j], top);
-        WX_EACH(4) u[j] = Q6_Vqf16_vmpy_VhfVhf(u[j], two);
-        WX_EACH(4) i[j] = Q6_Vqf16_vadd_Vqf16Vhf(u[j], half);
+        WX_EACH(4) i[j] = Q6_Vqf16_vadd_VhfVhf(u[j], big);
         WX_EACH(4) i[j] = Q6_Vhf_equals_Vqf16(i[j]);
-        WX_EACH(4) i[j] = Q6_Vh_equals_Vhf(i[j]);
-        WX_EACH(4) e[j] = Q6_Vhf_equals_Vh(i[j]);
-        WX_EACH(4) u[j] = Q6_Vqf16_vsub_Vqf16Vhf(u[j], e[j]);
+        WX_EACH(4) e[j] = Q6_Vqf16_vsub_VhfVhf(i[j], big);
+        WX_EACH(4) u[j] = Q6_Vqf16_vsub_Vqf16Vhf(e[j], u[j]);
         WX_EACH(4) e[j] = Q6_Vqf16_vmpy_Vqf16Vhf(u[j], Q6_V_lo_W(Q6_Wh_vlut16_VbVhR(i[j], tc, 0)));
         WX_EACH(4) e[j] = Q6_Vqf16_vadd_Vqf16Vhf(e[j], Q6_V_lo_W(Q6_Wh_vlut16_VbVhR(i[j], tb, 0)));
         WX_EACH(4) e[j] = Q6_Vqf16_vmpy_Vqf16Vqf16(u[j], e[j]);

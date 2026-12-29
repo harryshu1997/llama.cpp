@@ -1,7 +1,7 @@
 # silu_table.py: SiLU for the decoder convolutions (htp/wm-conv.h): 16 segments of a quadratic, in fp16 steps.
 #   act(x) = max(x, 0) + e(u), u = min(|x|, 15 h), e(u) = -u / (1 + exp(u)); i = round(u / h), d = u - i h in [-h/2, h/2],
 #   e = a[i] + d (b[i] + d c[i]). i = low bits of u + M, M chosen so that fp16's step at M is h. a[0] = 0: act(x) = x / 2 near 0.
-# The decoder's inputs have an rms of 0.9 and a largest value of 13.7 (real latents). "emit" prints the C tables (d there in units of h).
+# The decoder's inputs have an rms of 0.9 and a largest value of 13.7 (real latents). "emit" prints the C tables (the loop there has -d).
 import numpy as np, sys
 f = np.float16; E = lambda u: -u / (1 + np.exp(u)); S = lambda x: x / (1 + np.exp(-x))
 def fit(h):
@@ -19,7 +19,7 @@ def ev(T, h, x):
 if __name__ == '__main__':
     H = (0.5, 1.0)
     if sys.argv[1:] == ['emit']:
-        T = fit(0.5) * f([1, .5, .25])  # for d in steps of h; one 32-bit word per segment, its low half: a, b, c
+        T = fit(0.5) * f([1, -1, 1])  # one 32-bit word per segment, its low half: a, -b, c
         for l in range(3):
             w = [v for t in T for v in (t[l], f(0))]
             print('    { ' + ', '.join('0x%04x' % v for v in np.array(w, f).view(np.uint16)) + ' },')

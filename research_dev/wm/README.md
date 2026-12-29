@@ -1367,3 +1367,50 @@ Other cuts tried there: cross-attention or control module for every 4th token an
 with a linear read-out (its x0 30 - 37 % off at layer 21), own keys of the quarter pass weighted by the places they stand for (no difference).
 
 Related: ScoutCache (arXiv 2611.21038) builds the cache from pooled tokens and fits a ridge regression for denoising updates; FlashForward (2609.32540) takes the cache from the denoising passes.
+
+## Step 33: decoder convolutions with many channels: split by time sums, all outputs in one pass (`htp/wm-conv.h`, op param 4 = 5, 6)
+
+Step 23's forms need the transformed input and the weights of an output block together in fast memory. With 384 channels that meant several passes over the outputs, each reading and transforming the
+input again. The split form puts one time sum after the other through the matrix unit with its own quarter of the weights and all 384 outputs, so every picture row is transformed once.
+5 = one new picture per call, 6 = two (then with F(2,3) in time). Same products, same arithmetic as before up to the order of rounding. Restrictions: 3 pictures deep, the ring keeps all pictures, with a residual n <= c.
+
+## Step 34: 2x upsampling and its convolution in one, 9 products for 4 pixels (op param 4 = 7)
+
+Nearest upsampling repeats every pixel, so the 3 x 3 convolution behind it is, along each axis, out[2i] = S s[i] + w- (s[i-1] - s[i]) and out[2i+1] = S s[i] + w+ (s[i+1] - s[i]) with S = w- + w0 + w+:
+three products for two pixels, nine for four in the plane, on the small picture. Exact in real arithmetic. Fast memory and bus carry the small picture only.
+
+## Step 35: host side, activation loop, and what the decoder is stuck on now
+
+- `wm_model.cpp`: the next block's noise and conditions are read while the NPU works; tokens are converted by rows. Host 48 -> 22 ms per block, same bits.
+- SiLU: |t| + 512 in fp16 rounds to halves, which gives the table index and the remainder in one step (two instructions and one constant less per vector). Same error against double, 0.5 % of the decoder.
+
+NPU ms per latent (4 pictures), profile runs, by level:
+
+| level | before | now | limited by |
+|---|---|---|---|
+| 384 channels, 44 x 80 | 13.7 | 11.7 | matrix unit, weights on the way in |
+| 384 channels, 88 x 160 | 50.3 | 31.4 | matrix unit (its clock drops to 1.8 GHz) |
+| 192 channels, 176 x 320 | 61.8 | 59.7 | matrix unit busy 4.1 of 4.9 ms per op, clock 1.8 - 1.9 GHz |
+| 96 channels, 352 x 640 | 71.9 | 70.1 | vector threads (5.3 - 5.5 of 5.6 - 6.1 ms) and the bus (62 / 71 GB/s of about 73) |
+| three upsamplings | 17.9 | 10.1 | |
+| head | 9.2 | 8.7 | vector threads |
+
+Whole model, 12 pictures of 640 x 352 per block, OnePlus 15, second block (with history):
+
+| | before (step 30) | now | |
+|---|---|---|---|
+| cold, ms per block (before 3 runs, now 3; 6 s pause before every pass, in turn) | 2741 (2725 - 2745) | 2623 (2616 - 2626) | -4.3 % |
+| pictures/s, cold | 4.38 | 4.58 | |
+| transformer / decoder on the NPU / host | 2020 / 676 / 51 | 2008 / 592 / 25 | |
+| first pictures of the block after | 1791 | 1727 | |
+| without pauses, one run | not measured in the same series | 3171 (3.78 pictures/s) | |
+
+One of the three "now" runs has the library before the SiLU change (2616 ms).
+
+Checks: `steps/check_convs.txt` 23/23 (before the SiLU change, not repeated yet: phone in use), `steps/check_convf.txt` 13/13 with it (`WM_CHECK=12`, error against double 1.0e-3 - 2.6e-3). 21 pictures against the fp32 decoder 64.9 -> 64.3 dB (61.9 - 68.3 per picture), 90.2 %
+of the 8-bit values equal, largest step 6; rounding to 8 bits alone is 58.9 dB. Latents of the transformer: same bits as before.
+
+Tried, no gain:
+- 192 channels in vertical strips of 128 pixels, so that all outputs fit in one pass and the input is transformed once: correct, 4.9 against 5.0 ms per op. The matrix unit is the limit there, not the second transform.
+- 7 or 6 vector threads in place of 8: 96 channels 10 / 24 % slower, i.e. they are needed.
+- Not built: a and b of a residual block in one stream at 96 channels. It saves a third of the traffic, but the vector threads are right behind the bus: at most about 6 ms per latent, 0.7 % of a block (derived).
