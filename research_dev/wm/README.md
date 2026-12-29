@@ -1286,3 +1286,50 @@ A library built with `CFLAGS=-DWM_EXT_BITS=22` (a dividing line every 4 MB in pl
 matrix unit's thread waited for one; such an op now takes the ordinary path. `mg2_fuse14`, `waypoint_fuse9` same bits as before. GPU timeouts 0.
 
 Not done: the host's 45 ms per block could overlap with the NPU's work (1.6 %).
+
+## Step 31: less computation: the first denoising pass over a quarter of the tokens (`WM_PASS1=quarter`, not the default)
+
+The first pass of a block gets pure noise, and the next pass takes only 1 - sigma = 9 % of its result (the third takes 29 % of the second's). So it may be rough:
+
+- Computed are 224 of the 880 tokens of each of the 3 frames (every 2nd line and column, and 4 more: 7 whole tiles a frame), 672 in place of 2640 rows in every op. They attend to the whole
+  history and to each other; the control module's attention over the frames sees the block's own frames only (else the history of the 224 positions would have to be collected from the caches).
+- Everywhere else: the last frame of the block before (first block: the given picture), plus what the computed tokens differ from it, spread by a gaussian (2 latent pixels).
+- `WM_PASS1=skip` leaves the pass out: the last frame alone stands in for its result.
+
+The kernels stay as they are, but for one: the attention takes two key runs of different length (op param 14), 2640 of the history and 672 of its own. `model_export.py` writes 3 more graphs.
+
+OnePlus 15, NPU, transformer + decoder, 12 pictures of 640 x 352, wall time. Cold: 6 s before every pass, 3 runs in turn with "full" of the same series:
+
+| first pass | cold, median | cold | without pauses (2 runs, 3 blocks) | the pass alone, cold |
+|---|---|---|---|---|
+| full | 2766 ms (series with skip: 2733) | 4.34 pictures/s | 3.41 - 3.59 | 513 ms |
+| quarter | 2396 ms (2380 - 2399), -13.4 % | **5.01 pictures/s** | 4.02 - 4.20 | 136 ms |
+| skip | 2221 ms (2220 - 2225), -18.7 % | 5.40 pictures/s | 4.32 - 4.49 | - |
+
+**The video is not the same one**, so this is a choice, not a free gain. How far it is from the full model, 10 pictures of the model's own set, 33 pictures each, all on the phone, against the
+distance of the full model with other noise:
+
+| first pass | PSNR by block, median | block 3, mean | nearer than other noise (block 3) | sharpness | motion | camera travel, error per 4 pictures |
+|---|---|---|---|---|---|---|
+| full, other noise | 25.7 / 21.7 / 20.2 dB | 19.3 dB | - | 1.02 | 1.01 | 0.5 pixels |
+| quarter | 34.8 / 25.2 / 22.4 dB | 23.0 dB | 8 of 10 | 1.00 | 1.00 | 0.2 |
+| skip | 29.8 / 20.8 / 17.7 dB | 18.0 dB | 4 of 10 | 0.98 | 0.94 | 0.9 |
+
+- Skipping makes the world move too little (motion 0.79 - 0.90 in 4 of 10 scenes): the last frame does not know the new action. The quarter pass does.
+- 93 pictures (8 blocks, 2 scenes, server CPU, fp32): the distance levels off like that of other noise and the pictures stay clean. PSNR in block 8: quarter 13.6 / 20.4, other noise 11.8 / 19.4,
+  skip 11.5 / 18.0 dB. In the forest scene the camera has got further forward than with the full model (enlargement 54 against 46 %; other noise 35, skip 58).
+- Nobody has compared the videos side by side by eye in a blind test. PSNR only says how near the full model is, not which video is better.
+
+Checks: `full` gives the bits of step 30 (latents, 2 blocks); the quarter pass on the phone against the same thing simulated in fp32: latents 0.003 - 0.03 off in the first two blocks, 0.12 in the
+third (the model amplifies rounding: step 30's program does the same). The simulation with all 880 tokens equals the official forward pass (error 0). `mg2_fuse14` 8/8, `waypoint_fuse9` 4/4 same bits.
+GPU timeouts 0.
+
+Does not work (server CPU, fp32, real weights):
+
+| left out | result |
+|---|---|
+| second pass over a quarter (first in full) | further off than the quarter in the first pass in 3 of 4 scenes |
+| first pass a quarter, second a half / a quarter | latents 0.29 - 0.62 / 0.40 - 0.60 off at the end, against 0.20 - 0.54 with the first pass only |
+| neurons of the feed-forward | 91 - 97 % of them carry 99 % of its energy |
+| key tiles with next to no attention | about 2 % of the time at most (derived) |
+| layers 10 - 19 in the first pass | further off than leaving out the whole pass |
