@@ -1104,4 +1104,22 @@ Two traps:
 What is left, 1.67 ms: 1.19 ms the matrix unit is busy but below its rate (self-attention 0.56, down 0.24, up 0.14, q k v 0.10; the first jobs' wait for their rows is
 in it), 0.48 ms idle (cross-attention 0.13: its softmax takes longer than its products; up 0.12: GELU and norm share the vector threads).
 Decoder, latents 2 - 4, 3 cold runs each, alternating: 695 (688 - 698) -> 690 ms (686 - 694), no more than the drift between runs.
+
+After that commit: the pieces of the next block's norm are started, not waited for, and the rows are handed over by the same flags (`wm_conv_piece`). up 2964 -> 2906 us
+in the trace, layer 13.27 (13.20 - 13.28) -> 13.19 ms (13.19 - 13.20) inside the NPU, 5 cold runs each, alternating, same bits. The host's time per pass
+(13.83 / 13.87 ms, one layer per submission) does not show it.
+
+**Why self-attention stays 0.6 ms above its floor: both units are nearly full.** Of 3.85 ms the products take 3.74 and the softmax on the vector threads 3.3 - 3.4.
+Probes (variants 38 - 43), time inside the products: no softmax 3.33 ms, scores copied only 3.56, plus the pass for the row maxima 3.69, real 3.77.
+Two ways to take the second read of the scores away, both slower, not in the branch:
+
+| | products | softmax | attention |
+|---|---|---|---|
+| now | 3.74 ms | 3.3 - 3.4 | 3.85 - 3.9 |
+| scores copied to cached memory in the maxima pass, second pass reads the copy | 3.52 | 3.90 | 4.31 |
+| no maxima pass from the second key block on (maxima kept in registers; ceiling, no repair of rows that exceed the old maximum) | 3.59 | 3.56 - 3.66 | 3.97 - 4.07 |
+
+Without any weight transfer (layout bit 8192) up is 30 us and down 72 us faster inside the products, q k v no faster: transfers are not what holds the linear layers.
+So with these algorithms in fp16 the practical limit is an estimated 13.0 - 13.2 ms, not 11.5. Below that only fewer products help (step 26: 7 instead of 8 in the
+feed-forward, at most 0.73 ms, derived).
 Not measured: long runs.

@@ -643,15 +643,17 @@ static void wm_tnorm_fn(unsigned int n, unsigned int i, void * data) {
 }
 
 // The share of the next block that belongs to column chunk i of cnt, in pieces that give every thread some rows (a pool
-// call costs a few us); returns the rows converted so far. Not inlined: it would cost the chunk loop its registers.
-static __attribute__((noinline)) uint32_t wm_conv_piece(wm_conv_job_t job, uint32_t i, uint32_t cnt, int n_threads) {
-    const uint32_t all = hex_align_up(job.n_rows, 32);
-    job.r1 = i + 1 < cnt ? hex_align_up(all * (i + 1) / cnt, job.a32 ? 2 : 32) : all;
-    if (job.r1 - job.r0 < 8 * (uint32_t) (n_threads - 1) && (i + 1 < cnt || job.r1 == job.r0)) {
-        return job.r0;
+// call costs a few us); returns the end of the rows handed out so far. The workers are started, not waited for: with
+// *open set, *j stays valid until worker_pool_finish. Not inlined: it would cost the chunk loop its registers.
+static __attribute__((noinline)) uint32_t wm_conv_piece(wm_conv_job_t * j, uint32_t i, uint32_t cnt, int n_threads, bool * open) {
+    const uint32_t all = hex_align_up(j->n_rows, 32);
+    j->r1 = i + 1 < cnt ? hex_align_up(all * (i + 1) / cnt, j->a32 ? 2 : 32) : all;
+    if (j->r1 - j->r0 < 8 * (uint32_t) (n_threads - 1) && (i + 1 < cnt || j->r1 == j->r0)) {
+        return j->r0;
     }
-    worker_pool_run_func(job.ctx->worker_pool, job.a32 ? wm_conv_fn : wm_tnorm_fn, &job, n_threads);
-    return job.r1;
+    worker_pool_start(j->ctx->worker_pool, j->a32 ? wm_conv_fn : wm_tnorm_fn, j, n_threads);
+    *open = true;
+    return j->r1;
 }
 
 // ---- one linear layer ----
@@ -861,6 +863,9 @@ static int wm_linear(struct htp_ops_context * octx) {
     }
     for (uint32_t t = 0; t < n_t; ++t) {
         const uint32_t n_rows = WM_ROWS(t), n_rt = hmx_ceil_div(n_rows, 32), s = t % ks;
+        if (!prog) {
+            WM_JOIN();  // the last rows of an f32 block; a tile-order block hands them over one by one
+        }
         WM_LAP(5);
         if (ahead) {
             if (!prog || t) {
@@ -897,8 +902,8 @@ static int wm_linear(struct htp_ops_context * octx) {
                 if (prog) {
                     WM_NORM_START(0);
                 } else if (norm_t) {
-                    const wm_conv_job_t cj = { ctx, a16[0], xd + (size_t) (WM_MR(t) / 32) * x_rt * WM_TILE, (size_t) x_rt * WM_TILE, 0, 0, n_rows, k, NULL, norm_eps };
-                    wm_conv_piece(cj, 0, 1, n_threads);
+                    wm_conv_job_t cj = { ctx, a16[0], xd + (size_t) (WM_MR(t) / 32) * x_rt * WM_TILE, (size_t) x_rt * WM_TILE, 0, hex_align_up(n_rows, 32), n_rows, k, NULL, norm_eps, NULL };
+                    worker_pool_run_func(ctx->worker_pool, wm_tnorm_fn, &cj, n_threads);
                 } else {
                     g_mm_norm_eps = norm_eps;
                     transfer_activation_chunk_threaded(ctx, a16[0], (const float *) xd + (size_t) WM_MR(t) * x_stride + (size_t) s * ksz, n_rows, ksz,
@@ -916,7 +921,6 @@ static int wm_linear(struct htp_ops_context * octx) {
         }
         for (uint32_t i = 0; i < cnt; ++i) {
             const uint32_t o_idx = ks > 1 ? i : g % n_out;
-            n_conv = i ? n_conv : 0;
             const bool pw = i < n_pre;  // fetched ahead: the job waits for it on its own thread's engine
             const bool res_job = res_mx && s == ks - 1;
             WM_LAP(5);
@@ -927,7 +931,7 @@ static int wm_linear(struct htp_ops_context * octx) {
             WM_LAP(2);
             // a slab's residual was queued before this job's weights: they are here together
             job[g % 2] = (wm_job_t) { WM_OUT(o_idx), a16[t % n_act], WM_WB(g, i), scales, eye, n_rt, WM_COLS(i) / 32, ks_tiles, WM_COLS(i) / 32,
-                                      ks_tiles, s == 0, !res_job ? NULL : ks > 1 ? WM_RBUF(i) : WM_OUT(o_idx), pq, pw, bg || (prog && t == 0) ? wm_ready[t % 2] : NULL };
+                                      ks_tiles, s == 0, !res_job ? NULL : ks > 1 ? WM_RBUF(i) : WM_OUT(o_idx), pq, pw, prog && (norm_t || t == 0) ? wm_ready[t % 2] : NULL };
             hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wm_job_fn, &job[g % 2]));
             if (have_prev) {
                 WM_LAP(5);
@@ -978,6 +982,12 @@ static int wm_linear(struct htp_ops_context * octx) {
                 WM_POST_PREV();
                 WM_LAP(4);
             }
+            if (i == 0) {
+                n_conv = 0;
+                if (prog && norm_t && !bg && t + 1 < n_t) {
+                    WM_NOT_READY(t + 1);  // the last job that read this buffer was waited for above
+                }
+            }
             // jobs tr_a .. tr_b - 1 store the transposed chunks (vector threads, longer than a job): no conversion next to them
             const uint32_t tr_a = tr0 / nc + 1, tr_b = tr1 / nc + 1, n_tr = tr_part && tr_b < cnt ? tr_b - tr_a : 0;
             if (bg) {
@@ -990,10 +1000,10 @@ static int wm_linear(struct htp_ops_context * octx) {
             } else if (conv2 && t + 1 < n_t && !(n_tr && i >= tr_a && i < tr_b) && !(prog && g == 0)) {  // job 1 first: job 0 ends with the first block's norm
                 // its buffer is free: the last job of block t - 1 was waited for above
                 const size_t        xs = norm_t ? (size_t) x_rt * WM_TILE : x->nb[1];
-                const wm_conv_job_t cj = { ctx, a16[(t + 1) % 2], xd + (size_t) (norm_t ? WM_MR(t + 1) / 32 : WM_MR(t + 1)) * xs, xs, n_conv, 0, WM_ROWS(t + 1), k, a32, norm_eps, NULL };
-                WM_LAP(5);
                 WM_JOIN();
-                n_conv = wm_conv_piece(cj, n_tr && i >= tr_b ? i - n_tr : i, cnt - n_tr, n_threads);
+                nj = (wm_conv_job_t) { ctx, a16[(t + 1) % 2], xd + (size_t) (norm_t ? WM_MR(t + 1) / 32 : WM_MR(t + 1)) * xs, xs, n_conv, 0, WM_ROWS(t + 1), k, a32, norm_eps, prog ? wm_ready[(t + 1) % 2] : NULL };
+                WM_LAP(5);
+                n_conv = wm_conv_piece(&nj, n_tr && i >= tr_b ? i - n_tr : i, cnt - n_tr, n_threads, &open);
                 WM_LAP(0);
             }
             have_prev = true;
