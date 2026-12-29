@@ -3,7 +3,7 @@
 //   convolution for one output picture and kt = 1 a plain 3 x 3 one
 // Pictures are F16 in tile order, one matrix row per pixel: x [c, kt * W * H], W a multiple of 32. The weights are the matrix
 // of the same product after an explicit unfold: F16 in tile order [kt * 9 * c, n], inputs ordered (picture, dy, dx, channel).
-// op params: [1] W, [2] H, [3] kt, [4] 1, 2 = the fast algorithms below, 3 = 1 x 1, 4 = packing, [5] steps fused with them, [11] output channels per pass over the picture.
+// op params: [1] W, [2] H, [3] kt, [4] 1, 2 = the fast algorithms below, 3 = 1 x 1, 4 = packing, 5, 6 = 1, 2 with other passes, [5] steps fused with them, [11] output channels per pass over the picture.
 //
 // Nothing is unfolded in memory. A row or a picture up or down is another tile address; only a step to the left or right
 // moves pixels inside a tile, so fast memory holds every input tile three times (shifted by -1, 0, +1 pixels). A ring of
@@ -213,6 +213,10 @@ typedef struct {
     void *             after_arg;
     bool               up;             // raw holds half as many pixels per row, every one is used twice
     uint32_t           cut;            // vectors of the last row tile that belong to the picture
+    const HVX_Vector * raw2;           // wm_conv_split: the sums are those of raw + raw2 (sub: raw - raw2), or NULL
+    bool               sub;
+    HVX_Vector *       out2;           // wm_conv_split: out = base + result, out2 = base - result, or NULL
+    const HVX_Vector * base;
 } wx_vec_t;
 
 static void wx_vec_fn(unsigned int n, unsigned int i, void * data) {
@@ -270,8 +274,8 @@ static void wx_vec_fn(unsigned int n, unsigned int i, void * data) {
         }                                                                                                                   \
     } while (0)
     // four pixel pairs times two blocks: the results of one tile from the six products C(M(point, j))
-#define PUT(y, old) (a->res ? HF(HA(y, old)) : (y))
-#define WX_RESULTS(M, C, o)                                                                                                 \
+#define PUT(o, k, y) (o)[k] = a->res ? HF(HA(y, (o)[k])) : (y)
+#define WX_RESULTS(M, C, o, PUT)                                                                                                 \
     do {                                                                                                                    \
         _Pragma("clang loop unroll(full)") for (int h = 0; h < 4; h += 2) {                                                 \
             HVX_Vector m0[2], m1[2], m2[2], m3[2], m4_[2], m5[2], p[2], q[2], r[2], t[2];                                   \
@@ -305,10 +309,10 @@ static void wx_vec_fn(unsigned int n, unsigned int i, void * data) {
             WX_EACH(2) m1[j] = HF(m1[j]);                                                                                   \
             WX_EACH(2) m2[j] = HF(m2[j]);                                                                                   \
             WX_EACH(2) m3[j] = HF(m3[j]);                                                                                   \
-            WX_EACH(2) (o)[4 * (h + j)]     = PUT(Q6_Vh_vshuffe_VhVh(m1[j], m0[j]), (o)[4 * (h + j)]);                      \
-            WX_EACH(2) (o)[4 * (h + j) + 1] = PUT(Q6_Vh_vshuffe_VhVh(m3[j], m2[j]), (o)[4 * (h + j) + 1]);                  \
-            WX_EACH(2) (o)[4 * (h + j) + 2] = PUT(Q6_Vh_vshuffo_VhVh(m1[j], m0[j]), (o)[4 * (h + j) + 2]);                  \
-            WX_EACH(2) (o)[4 * (h + j) + 3] = PUT(Q6_Vh_vshuffo_VhVh(m3[j], m2[j]), (o)[4 * (h + j) + 3]);                  \
+            WX_EACH(2) PUT(o, 4 * (h + j), Q6_Vh_vshuffe_VhVh(m1[j], m0[j]));                                               \
+            WX_EACH(2) PUT(o, 4 * (h + j) + 1, Q6_Vh_vshuffe_VhVh(m3[j], m2[j]));                                           \
+            WX_EACH(2) PUT(o, 4 * (h + j) + 2, Q6_Vh_vshuffo_VhVh(m1[j], m0[j]));                                           \
+            WX_EACH(2) PUT(o, 4 * (h + j) + 3, Q6_Vh_vshuffo_VhVh(m3[j], m2[j]));                                           \
         }                                                                                                                   \
     } while (0)
 #define ID(x) (x)
@@ -331,7 +335,23 @@ static void wx_vec_fn(unsigned int n, unsigned int i, void * data) {
             HVX_Vector *       o = a->out + (size_t) u * 16;
             const HVX_Vector   bias = a->bias[u % nt];
 #define M(p_, j) m[(p_) * ps + (j)]
-            WX_RESULTS(M, ID, o);
+            if (a->out2) {  // the products belong to both pictures: base + y and base - y, each on top of its residual
+                HVX_Vector *       o2 = a->out2 + (size_t) u * 16;
+                const HVX_Vector * b  = a->base + (size_t) u * 16;
+#define PUT2(o, k, y)                                                                             \
+    do {                                                                                          \
+        const HVX_Vector y_ = y, p_ = HA(b[k], y_), q_ = HS(b[k], y_);                            \
+        (o)[k] = HF(a->res ? Q6_Vqf16_vadd_Vqf16Vhf(p_, (o)[k]) : p_);                            \
+        o2[k]  = HF(a->res ? Q6_Vqf16_vadd_Vqf16Vhf(q_, o2[k]) : q_);                             \
+    } while (0)
+                WX_RESULTS(M, ID, o, PUT2);
+#undef PUT2
+                for (uint32_t j = x + 1 == wt ? a->cut : 16; j < 16; ++j) {
+                    o2[j] = zero;
+                }
+            } else {
+                WX_RESULTS(M, ID, o, PUT);
+            }
 #undef M
             for (uint32_t j = x + 1 == wt ? a->cut : 16; j < 16; ++j) {
                 o[j] = zero;
@@ -348,9 +368,9 @@ static void wx_vec_fn(unsigned int n, unsigned int i, void * data) {
 #define M(p_, j) Q6_Vqf16_vadd_Vqf16Vhf(HA(m[(p_) * ps + (j)], m[(p_) * ps + ts + (j)]), m[(p_) * ps + 2 * ts + (j)])
 #define D(p_, j) Q6_Vqf16_vadd_Vqf16Vhf(HS(m[(p_) * ps + ts + (j)], m[(p_) * ps + 2 * ts + (j)]), m[(p_) * ps + 3 * ts + (j)])
             if (k < wt * nt) {
-                WX_RESULTS(M, HF, o);
+                WX_RESULTS(M, HF, o, PUT);
             } else {
-                WX_RESULTS(D, HF, o);
+                WX_RESULTS(D, HF, o, PUT);
             }
 #undef M
 #undef D
@@ -386,9 +406,20 @@ static void wx_vec_fn(unsigned int n, unsigned int i, void * data) {
             const uint32_t     c = u % ct, x = u / ct % wt, t = u / ct / wt;
             const HVX_Vector * m = a->raw + (size_t) u * 16;
             HVX_Vector *       o = a->sums + ((size_t) (x / 4) * a->kt * ct + t * ct + c) * 16 + (x % 4) * 4;
+            const HVX_Vector * g = a->raw2 + (size_t) u * 16;
 #define M(v) m[v]
-            WX_SUMS(M, ID, x ? m[15 - nb] : zero, x + 1 < wt ? m[nb] : zero, o, ps);
+#define A(v) HA(m[v], g[v])
+#define D(v) HS(m[v], g[v])
+            if (!a->raw2) {
+                WX_SUMS(M, ID, x ? m[15 - nb] : zero, x + 1 < wt ? m[nb] : zero, o, ps);
+            } else if (a->sub) {
+                WX_SUMS(D, HF, x ? HF(D(15 - nb)) : zero, x + 1 < wt ? HF(D(nb)) : zero, o, ps);
+            } else {
+                WX_SUMS(A, HF, x ? HF(A(15 - nb)) : zero, x + 1 < wt ? HF(A(nb)) : zero, o, ps);
+            }
 #undef M
+#undef A
+#undef D
         }
     } else if (a->raw) {
         const uint32_t all = 4 * wt * ct;
@@ -629,6 +660,169 @@ static int wm_conv_x4(struct htp_ops_context * octx, uint32_t W, uint32_t H, uin
     return 0;
 }
 
+// The fast forms with the passes over the picture split by time instead of by output channels (op param [4] = 5: 1 with kt = 3, 6: 2). For many
+// channels on a small picture: with all their weights in fast memory only 64 of 384 outputs fit into one pass, so every pass read and
+// transformed the same pictures again. The products of one time sum (6) or one picture (5) need a quarter or a third of the weights: all outputs
+// fit, a pass reads two pictures or one, and the results add up in dst. Weights [18 c, passes * n], inputs ordered (point, dy, channel), the
+// outputs of a pass together, passes in the order below. With norm and residual, pass 0 of (6) leaves q1 where the first raw picture was.
+typedef struct {
+    int8_t f, g;    // the pass takes picture f, plus or minus picture g (-1: none)
+    bool   sub;
+    bool   fresh;   // f is new: raw in front of this pass, written back after norm and SiLU
+    int8_t to;      // output picture the results are added to; -1: first pass (nothing there yet), 2: both, q1 + results and q1 - results
+} ws_pass_t;
+
+static const ws_pass_t ws_pair[4] = { { 2, 1, false, true, -1 }, { 2, 1, true, false, 2 }, { 0, 2, true, false, 0 }, { 3, 1, true, true, 1 } };
+static const ws_pass_t ws_row[3]  = { { 0, -1, false, false, -1 }, { 1, -1, false, false, 0 }, { 2, -1, false, true, 0 } };
+
+static int wm_conv_split(struct htp_ops_context * octx, uint32_t W, uint32_t H, uint32_t c, uint32_t n, bool pair, uint32_t fuse) {
+    struct htp_context * const      ctx = octx->ctx;
+    const struct htp_tensor * const w = octx->src[0], * const x = octx->src[1], * const dst = octx->dst;
+    const uint32_t wt = W / 32, wbt = hmx_ceil_div(W, 128), ct = c / 32, nt = n / 32, np = 6, K = np * 3 * ct, passes = pair ? 4 : 3, planes = pair ? 3 : 1;
+    const size_t   row = (size_t) wt * ct * WM_TILE, pic = H * row, o_row = (size_t) wt * nt * WM_TILE, o_pic = H * o_row;
+    uint8_t * const rd = (fuse & 1) ? (uint8_t *) octx->src[3]->data : NULL, * const res = (fuse & 8) ? (uint8_t *) octx->src[(fuse & 1) ? 4 : 3]->data : NULL;
+    uint8_t * const xd = (uint8_t *) x->data, * const od = (uint8_t *) dst->data, * const q1 = res ? rd : od;
+    const uint32_t R = x->ne[1] / (W * H), first = (uint32_t) octx->op_params[6], valid = octx->op_params[7] ? (uint32_t) octx->op_params[7] : W;
+    const size_t   slot = (size_t) np * wbt * ct * WM_TILE, p_size = (size_t) np * wbt * nt * WM_TILE;
+    uint8_t *       p      = (uint8_t *) ctx->vtcm_base;
+    uint8_t * const ring   = vtcm_seq_alloc(&p, WX_R * slot);
+    uint8_t * const raw    = vtcm_seq_alloc(&p, 2 * (pair ? 2 : 1) * row);
+    __fp16 * const  wb_    = (__fp16 *) vtcm_seq_alloc(&p, (size_t) nt * K * WM_TILE);
+    uint8_t * const prod   = vtcm_seq_alloc(&p, 2 * p_size);
+    uint8_t * const out    = vtcm_seq_alloc(&p, 2 * planes * o_row);
+    __fp16 * const  scales = (__fp16 *) vtcm_seq_alloc(&p, 256);
+    HVX_Vector * const gb  = (HVX_Vector *) vtcm_seq_alloc(&p, (size_t) (ct + 2 * nt) * 128);  // gamma, bias, zeros
+    if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size) {
+        WM_FAIL("wm-conv: split: fast memory overflow: used %zu budget %zu", (size_t) (p - (uint8_t *) ctx->vtcm_base), (size_t) ctx->vtcm_size);
+    }
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+    for (uint32_t i = 0; i < (ct + 2 * nt) * 32; ++i) {
+        ((__fp16 *) gb)[2 * i] = ((__fp16 *) gb)[2 * i + 1] = (i < c ? (fuse & 1) : i < c + n ? (fuse & 4) : 0) ? ((const __fp16 *) octx->src[2]->data)[i] : (__fp16) 0;
+    }
+    wm_dma_t  d = { ctx->dma[0], 0, 0 };
+    wx_job_t  job[2];
+    uint32_t  in_seq[2] = { 0, 0 }, out_seq[2] = { 0, 0 }, act_seq = 0;
+    wx_back_t wb;
+    worker_pool_set_spin(ctx->worker_pool, 400);
+
+#define WS_SLOT(y) (ring + (size_t) ((y) % WX_R) * slot)
+#define WS_RAW(y)  (raw + (size_t) ((y) % 2) * (pair ? 2 : 1) * row)
+#define WS_OUT(y)  (out + (size_t) ((y) % 2) * planes * o_row)
+#define WS_ROW(y)  ((y) < H ? (const __fp16 *) WS_SLOT(y) : NULL)  /* y = -1 wraps to a large number */
+#define WS_GET(to_, from_) wm_push(&d, to_, from_, row, row, row, 1)
+#define WS_FETCH(y)                                                                                                          \
+    do {                                                                                                                     \
+        if (act && (y) >= 2) {                                                                                               \
+            wm_wait(&d, act_seq);  /* row y - 2 is still being written back from this place */                               \
+        }                                                                                                                    \
+        in_seq[(y) % 2] = WS_GET(WS_RAW(y), act ? rd + (s->f - 2) * pic + (y) * row : xd + (first + s->f) % R * pic + (y) * row); \
+        if (s->g >= 0) {                                                                                                     \
+            in_seq[(y) % 2] = WS_GET(WS_RAW(y) + row, xd + (first + s->g) % R * pic + (y) * row);                            \
+        }                                                                                                                    \
+    } while (0)
+// what the results of row y are added to goes where those of row y - 2 are on their way out
+#define WS_OLD(y)                                                                                                            \
+    do {                                                                                                                     \
+        const uint8_t * o0_ = s->to == 2 || (s->to < 0 && !pair) ? res : s->to >= 0 ? od + s->to * o_pic : NULL;             \
+        if (o0_) {                                                                                                           \
+            out_seq[(y) % 2] = wm_push_after(&d, WS_OUT(y), o0_ + (y) * o_row, o_row, o_row, o_row, 1);                      \
+        }                                                                                                                    \
+        if (s->to == 2) {                                                                                                    \
+            out_seq[(y) % 2] = (o0_ ? wm_push : wm_push_after)(&d, WS_OUT(y) + 2 * o_row, q1 + (y) * o_row, o_row, o_row, o_row, 1); \
+            if (res) {                                                                                                       \
+                out_seq[(y) % 2] = wm_push(&d, WS_OUT(y) + o_row, res + o_pic + (y) * o_row, o_row, o_row, o_row, 1);        \
+            }                                                                                                                \
+        }                                                                                                                    \
+    } while (0)
+#define WS_VEC(yi, yo)                                                                                                       \
+    do {                                                                                                                     \
+        WM_LAP(5);                                                                                                           \
+        if ((yi) < H) {                                                                                                      \
+            wm_wait(&d, in_seq[(yi) % 2]);                                                                                   \
+        }                                                                                                                    \
+        if ((yo) < H) {                                                                                                      \
+            wm_wait(&d, out_seq[(yo) % 2]);                                                                                  \
+        }                                                                                                                    \
+        WM_LAP(2);                                                                                                           \
+        wx_vec_t v_ = { .raw = (yi) < H ? (const HVX_Vector *) WS_RAW(yi) : NULL, .sums = (HVX_Vector *) WS_SLOT(yi),         \
+                        .prod = (yo) < H ? (const HVX_Vector *) (prod + (size_t) ((yo) % 2) * p_size) : NULL, .out = (HVX_Vector *) WS_OUT(yo), \
+                        .wt = wt, .wb = wbt, .kt = 1, .ct = ct, .nt = nt, .res = s->to == 2 || (s->to < 0 && !pair) ? res != NULL : s->to >= 0, \
+                        .n_act = 1, .gamma = gb, .bias = gb + ct + (s->to < 0 ? 0 : nt),                                      \
+                        .cut = hmx_ceil_div(valid % 32 ? valid % 32 : 32, 2), .raw2 = s->g >= 0 ? (const HVX_Vector *) (WS_RAW(yi) + row) : NULL, .sub = s->sub, \
+                        .out2 = s->to == 2 ? (HVX_Vector *) (WS_OUT(yo) + o_row) : NULL, .base = (const HVX_Vector *) (WS_OUT(yo) + 2 * o_row) }; \
+        if (act && (yi) < H) {                                                                                               \
+            v_.act = (HVX_Vector *) WS_RAW(yi);                                                                              \
+            wb = (wx_back_t) { &d, xd + (size_t) (yi) * row, v_.act, pic, row, first + s->f, R, 1, &act_seq };               \
+            v_.after_act = wx_back_fn, v_.after_arg = &wb;                                                                   \
+        }                                                                                                                    \
+        worker_pool_run_func(ctx->worker_pool, wx_vec_fn, &v_, octx->n_threads);                                             \
+        WM_LAP(0);                                                                                                           \
+    } while (0)
+
+    wm_lap_t = hex_get_cycles();
+    for (uint32_t i = 0; i < passes; ++i) {
+        const ws_pass_t * const s   = (pair ? ws_pair : ws_row) + i;
+        const bool              act = s->fresh && (fuse & 1);
+        for (uint32_t y = 0; y < hex_smin(H, 2); ++y) {
+            WS_FETCH(y);
+        }
+        const uint32_t w_seq = wm_fetch_w(&d, wb_, (const uint8_t *) w->data, K, i * nt, nt, 0, K);
+        for (uint32_t y = 0; y < hex_smin(H, 2); ++y) {
+            WS_VEC(y, H);
+            if (y + 2 < H) {
+                WS_FETCH(y + 2);
+            }
+        }
+        WS_OLD(0);
+        WM_LAP(5);
+        wm_wait(&d, w_seq);
+        WM_LAP(2);
+        for (uint32_t y = 0; y <= H; ++y) {  // job y goes in, job y - 1 comes out
+            if (y < H) {
+                job[y % 2] = (wx_job_t) { (__fp16 *) (prod + (size_t) (y % 2) * p_size), { WS_ROW(y - 1), WS_ROW(y), WS_ROW(y + 1) }, wb_, scales, np, wbt, nt, ct };
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wx_job_fn, &job[y % 2]));
+            }
+            if (y) {
+                WM_LAP(5);
+                hmx_queue_pop(ctx->hmx_queue);
+                WM_LAP(3);
+            }
+            if (y || y + 2 < H) {
+                WS_VEC(y + 2, y - 1);
+            }
+            if (y) {
+                uint8_t * const o = s->to < 0 ? (pair ? q1 : od) : s->to == 2 ? od : od + s->to * o_pic;
+                out_seq[(y - 1) % 2] = wm_push(&d, o + (size_t) (y - 1) * o_row, WS_OUT(y - 1), o_row, o_row, o_row, 1);
+                if (s->to == 2) {
+                    out_seq[(y - 1) % 2] = wm_push(&d, od + o_pic + (size_t) (y - 1) * o_row, WS_OUT(y - 1) + o_row, o_row, o_row, o_row, 1);
+                }
+            }
+            if (y + 1 < H) {
+                WS_OLD(y + 1);
+            }
+            if (y + 4 < H) {
+                WS_FETCH(y + 4);
+            }
+        }
+        wm_drain(&d);
+        WM_LAP(2);
+    }
+#undef WS_SLOT
+#undef WS_RAW
+#undef WS_OUT
+#undef WS_ROW
+#undef WS_GET
+#undef WS_FETCH
+#undef WS_OLD
+#undef WS_VEC
+    worker_pool_set_spin(ctx->worker_pool, 0);
+    if (!g_hmx_hold) {
+        hmx_queue_suspend(ctx->hmx_queue);
+    }
+    WM_LAP(5);
+    return 0;
+}
+
 // 1 x 1 convolution over kt pictures of a ring (op param [4] = 3), with bias: every output pixel = W . (its channels in the kt
 // pictures, 1). Weights [kt * c + 32, n], the last 32 inputs are the bias tile (its first input holds the bias). When n is a
 // multiple of the channels of dst, the outputs are that many pictures one after the other (a time convolution that doubles the
@@ -789,10 +983,11 @@ static int wm_conv(struct htp_ops_context * octx) {
     if (octx->op_params[4] == 4) {
         return wm_repack(octx, W, H);
     }
-    const uint32_t c = x->ne[0], n = dst->ne[0];
-    const uint32_t fast = (uint32_t) octx->op_params[4], pics = fast == 2 ? 4 : kt, opics = fast == 2 ? 2 : 1;
+    const uint32_t c = x->ne[0], n = dst->ne[0], split = octx->op_params[4] == 5 ? 3 : octx->op_params[4] == 6 ? 4 : 0;  // split: passes over the picture
+    const uint32_t fast = split ? split - 2 : (uint32_t) octx->op_params[4], pics = fast == 2 ? 4 : kt, opics = fast == 2 ? 2 : 1;
     if (!wm_tensor_ok(x, true, c) || !wm_tensor_ok(dst, true, n) || c % 32 || n % 32 || nc > n || fast > 2 || (fast == 2 && kt != 3) || (!fast && x->ne[1] != pics * W * H) ||
-        dst->ne[1] != opics * W * H || w->ne[0] != (fast == 2 ? 72 : kt * (fast ? 18 : 9)) * c || w->ne[1] != n) {
+        dst->ne[1] != opics * W * H || w->ne[0] != (split ? 18 : fast == 2 ? 72 : kt * (fast ? 18 : 9)) * c || w->ne[1] != (split ? split * n : n) ||
+        (split && (kt != 3 || octx->op_params[5] & (2 | 16) || (octx->op_params[5] & 9) == 8 || (split == 4 && octx->op_params[5] & 8 && n > c)))) {
         WM_FAIL("wm-conv: shapes do not fit: c %u n %u W %u H %u kt %u nc %u", c, n, W, H, kt, nc);
     }
     const uint32_t fuse = (uint32_t) octx->op_params[5];
@@ -805,12 +1000,15 @@ static int wm_conv(struct htp_ops_context * octx) {
     }
     if (fast) {
         const uint32_t pic = fuse & 16 ? hex_align_up(W / 2, 32) * (H / 2) : W * H, R = x->ne[1] / pic, valid = (uint32_t) octx->op_params[7];
-        if (x->ne[1] % pic || R < ((fuse & 1) && nc == n ? pics - opics : pics) || octx->op_params[6] < 0 || valid > W || valid % 2 || (valid && valid + 32 <= W)) {
+        if (x->ne[1] % pic || R < ((fuse & 1) && nc == n && !split ? pics - opics : pics) || octx->op_params[6] < 0 || valid > W || valid % 2 || (valid && valid + 32 <= W)) {
             WM_FAIL("wm-conv: a ring of %u pictures, %u needed, valid width %u of %u", R, pics, valid, W);
         }
     }
     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
         return 0;
+    }
+    if (split) {
+        return wm_conv_split(octx, W, H, c, n, split == 4, fuse);
     }
     if (fast) {
         return wm_conv_x4(octx, W, H, kt, c, n, nc, fast == 2, fuse);

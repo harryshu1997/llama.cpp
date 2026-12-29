@@ -25,6 +25,10 @@ def fast_row(w):  # [n, c, t, 3, 3] -> [n, 6 * 3 * t * c], inputs ordered (point
 def fast_pair(w):  # [n, c, 3, 3, 3] -> [n, 6 * 4 * 3 * c], inputs ordered (point, time sum, dy, channel)
     return np.einsum('px,ut,nctyx->npuyc', G, U, w).reshape(w.shape[0], -1)
 
+def fast_split(w, pair):  # [n, c, 3, 3, 3] -> [passes * n, 6 * 3 * c]: wm-conv.h, param 4 = 5 or 6, the passes in the order of ws_row / ws_pair
+    k = np.einsum('px,ut,nctyx->unpyc', G, U[[1, 2, 0, 3]] if pair else np.eye(3), w)
+    return k.reshape(k.shape[0] * k.shape[1], -1)
+
 class Out:
     def __init__(s, d, name='vae'):
         s.f = open(os.path.join(d, name + '.bin'), 'wb'); s.at = 0; s.t = []; s.o = []; s.names = {}
@@ -51,8 +55,8 @@ class Conv:  # a 3 x 3 (x 3) convolution with its bias, and with the norm in fro
         n, c = w.shape[:2]; n32 = -(-n // 32) * 32; c32 = -(-c // 32) * 32
         w = np.pad(w, [(0, n32 - n), (0, c32 - c)] + [(0, 0)] * (w.ndim - 2)); w = w if w.ndim == 5 else w[:, :, None]; s.kt = w.shape[2]
         s.o, s.name, s.W, s.H, s.valid, s.nc, s.form, s.norm, s.c, s.n = o, name, W, H, valid, nc, form, gamma is not None, c32, n32
-        s.make = 2 if form == 2 else 1
-        t = (fast_pair if form == 2 else fast_row)(w); o.weight(name + '.w', tiles(t), t.shape[1], n32)
+        s.make = 2 if form in (2, 6) else 1
+        t = fast_split(w, form == 6) if form > 4 else (fast_pair if form == 2 else fast_row)(w); o.weight(name + '.w', tiles(t), t.shape[1], t.shape[0])
         o.weight(name + '.gb', np.concatenate([gamma if s.norm else np.zeros(c32), np.pad(b, (0, n32 - n))]), c32 + n32, 1)
         if s.kt == 3:  # with one pass over the outputs the new pictures may overwrite the oldest ones
             s.R = R or (2 if s.norm and nc == n32 and form == 2 else s.kt + s.make - 1); s.pos = 0; o.mem(name + '.ring', c32, s.R * W * H)
@@ -85,10 +89,9 @@ def export(sd, z, out):
         g = lambda j: r(f'{j}.gamma').ravel()
         return Conv(o, name + 'a', r('2.weight'), r('2.bias'), *S[st], nc, form, g(0)), Conv(o, name + 'b', r('6.weight'), r('6.bias'), *S[st], nc2 or nc, form2 or form, g(3))
     conv1 = Conv(o, 'conv1', d('conv1.weight'), d('conv1.bias'), *S[0], 64, 1)
-    mid0, mid2 = block('mid0', 'middle.0', 0, 1, 64), block('mid2', 'middle.2', 0, 1, 64)
-    up = {i: block(f'up{i}', f'upsamples.{i}', 0, 1, 64) for i in (0, 1, 2)}
-    up[4] = block('up4', 'upsamples.4', 1, 2, 64, 64, 1)
-    for i in (5, 6): up[i] = block(f'up{i}', f'upsamples.{i}', 1, 1, 64)
+    mid0, mid2 = block('mid0', 'middle.0', 0, 5, 384), block('mid2', 'middle.2', 0, 5, 384)
+    up = {i: block(f'up{i}', f'upsamples.{i}', 0, 5, 384) for i in (0, 1, 2)}
+    for i in (4, 5, 6): up[i] = block(f'up{i}', f'upsamples.{i}', 1, 6, 384)
     for i in (8, 9, 10): up[i] = block(f'up{i}', f'upsamples.{i}', 2, 2, 96)
     for i in (12, 13, 14): up[i] = block(f'up{i}', f'upsamples.{i}', 3, 2, 96)
     one(o, 'up4.s', d('upsamples.4.shortcut.weight'), d('upsamples.4.shortcut.bias'))

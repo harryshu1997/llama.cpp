@@ -976,8 +976,9 @@ int main(int argc, char ** argv) {
             ggml_tensor *            o = outs[i], * x = o->src[1], * raw = o->op_params[5] & 1 ? o->src[3] : nullptr;
             const int32_t *          par = o->op_params;
             const int                fuse = par[5];
-            const bool               pair = par[4] == 2;
-            const int64_t            W = par[1], H = par[2], T = par[3], C = x->ne[0], N = o->ne[0], K = 9 * T * C, F = o->src[0]->ne[0], P = W * H;
+            const int                split = par[4] == 5 ? 3 : par[4] == 6 ? 4 : 0;
+            const bool               pair = par[4] == 2 || split == 4;
+            const int64_t            W = par[1], H = par[2], T = par[3], C = x->ne[0], N = o->ne[0], K = 9 * T * C, F = pair ? 72 * C : 18 * T * C, P = W * H;
             const int64_t            pics = pair ? 4 : T, opics = pair ? 2 : 1, first = fuse & 2 ? 0 : fuse & 1 ? pics - opics : pics;  // first picture that comes raw
             std::vector<ggml_fp16_t> w(K * N), gb(C + N), xs(P * pics * C), rs(raw ? P * opics * C : 0), h(fuse & 8 ? P * opics * N : 0), y(P * opics * N, 0x7e00), back(xs.size());
             std::vector<double>      act(xs.size());
@@ -1009,7 +1010,20 @@ int main(int argc, char ** argv) {
                     act[r * C + c] = is_raw ? v / (1 + exp(-v)) : v;
                 }
             }
-            const std::vector<ggml_fp16_t> g = conv_fast_weights(w, T, C, N, F, pair);
+            std::vector<ggml_fp16_t> g = conv_fast_weights(w, T, C, N, F, pair);
+            if (split) {  // the same weights by passes: inputs (point, dy, channel), outputs (pass, channel)
+                const int                      order[4] = { 1, 2, 0, 3 };
+                const int64_t                  S = 18 * C;
+                const std::vector<ggml_fp16_t> f = g;
+                for (int64_t u = 0; u < split; u++) {
+                    for (int64_t n = 0; n < N; n++) {
+                        for (int64_t k = 0; k < S; k++) {
+                            const int64_t c = k % C, dy = k / C % 3, p = k / C / 3;
+                            g[tile_at_w(u * N + n, k, S)] = f[tile_at_w(n, pair ? ((p * 4 + order[u]) * 3 + dy) * C + c : ((p * 3 + dy) * 3 + u) * C + c, F)];
+                        }
+                    }
+                }
+            }
             ggml_backend_tensor_set(o->src[0], g.data(), 0, g.size() * 2);
             ggml_backend_tensor_set(x, xs.data(), 0, xs.size() * 2);
             ggml_backend_tensor_set(o->src[2], gb.data(), 0, gb.size() * 2);
