@@ -1,0 +1,571 @@
+// wm-lin8.h: one linear layer with 8-bit products (layout bit 32768 alone, included by wm-linear.h). fp16 tile order in and out.
+//   input rows:  LayerNorm x scale (optional), minus the mean of every channel, mixed by Hadamard steps across whole tiles of 32 channels (adds and
+//                subtracts only; the weights are mixed the same way offline), then u8 with a range of its own for every row and slab, zero = 128
+//   products:    u8 tiles (2 KB, 64 rows x 32 inputs) x s8 tiles (1 KB, 32 outputs x 32 inputs), the sum leaves as 16 bits in two byte tiles
+//   output:      sum x column factor x row range + bias, summed over the slabs, + residual, GELU: vector threads
+// src[0] = weights [n / 32][k / 32] tiles of 1 KB (an F16 tensor of k / 2 columns), src[1] = input, src[2] = residual (read when [3] is set), src[3] = l8_ext_t.
+// op params: [0] LayerNorm epsilon (float bits), [1] vector threads, [2] output buffers, [3] 1 = add the residual, [6] 2 = GELU, [9] slabs of k, [10] row block (multiple of 64),
+// [11] column block. Tables and weights: research_dev/wm/lin8_export.py, which also computes the same result in numpy.
+// The threads take their work from two counters: rows to convert, output tiles to finish; the matrix unit counts what it has done (prog).
+#ifndef WM_LIN8_H
+#define WM_LIN8_H
+
+typedef struct {  // offsets in bytes from the start, multiples of 128, 0 = not there
+    int32_t k, n, mix;            // mix: tiles per Hadamard group, 16 or 32
+    int32_t off_s;                // fp16 [k][2]: LayerNorm and this scale (one slab only)
+    int32_t off_mu;               // fp16 [k][2] channel means
+    int32_t off_tab;              // u32 [slabs][n / 32][128]: output tables, high byte then low byte: 32 scales, 32 biases
+    int32_t off_col, off_bias;    // fp16 [n][2]; column factors are 64 times too large, the row ranges 64 times too small
+} l8_ext_t;
+#define L8_MAX_OUT 6
+#define L8_MAX_G   64
+#define L8_ROW(a, c) ((c) / (2 * (a)->G) / (a)->ks * 2 * (a)->G + (c) % (2 * (a)->G))  // row tile of the input
+#define L8_AT(e, f) ((const HVX_Vector *) ((const uint8_t *) (e) + (e)->f))
+
+struct l8;
+typedef struct {
+    struct l8 * a;
+    uint32_t    j;
+} l8_job_t;
+typedef struct l8 {
+    struct htp_context * ctx;
+    const l8_ext_t *     e;
+    uint32_t             G, K, ks, cnt, nct, n_rt, n_jobs, n_t, n_out, nwb;  // G groups of 64 rows per row block, K input tiles per slab, nct column tiles per chunk
+    int                  act;
+    float                eps;
+    const uint8_t *      x;
+    size_t               x_row;                    // bytes from row tile to row tile
+    uint8_t *            in[2], * w[4], * out[L8_MAX_OUT], * res[2], * tmp;
+    HVX_Vector *         rs[3], * acc;             // row ranges by stream: a stream's output tiles are finished before the third one after it starts
+    const uint32_t *     tab;
+    l8_job_t             job[8];
+    atomic_uint          next_in, next_out, prog, ready[2][2 * L8_MAX_G], done[8];
+} l8_t;
+
+// ---- input rows ----
+// Mean and 1 / standard deviation of the rows of one row tile, a vector per row pair (rows alternate in the lanes, all columns the same)
+static __attribute__((noinline)) void l8_stats(const HVX_Vector * t, uint32_t K, float eps, HVX_Vector * mean, HVX_Vector * rstd) {
+    const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00), inv = hvx_vec_inverse_f32(hvx_vec_splat_f32((float) (32 * K))), e = hvx_vec_splat_f32(eps), zero = Q6_V_vzero();
+    for (uint32_t j = 0; j < 16; j += 4) {
+        HVX_Vector s[8], m[8];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            s[i] = m[i] = zero;
+        }
+        for (uint32_t c = 0; c < K; c += 2) {
+            HVX_Vector x[4], y[4];
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                x[i] = t[c * 16 + j + i];
+            }
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                y[i] = t[c * 16 + 16 + j + i];
+            }
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {  // tile by tile: two tiles summed first to exactly 0 (they cancel, or zero rows), then added to an empty sum, gave inf on the chip, not in the simulator
+                const HVX_VectorPair q = Q6_Wqf32_vmpy_VhfVhf(x[i], x[i]), u = Q6_Wqf32_vmpy_VhfVhf(y[i], y[i]);
+                const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(x[i], one), z = Q6_Wqf32_vmpy_VhfVhf(y[i], one);
+                s[2 * i]     = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s[2 * i], Q6_V_lo_W(q)), Q6_V_lo_W(u));
+                s[2 * i + 1] = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s[2 * i + 1], Q6_V_hi_W(q)), Q6_V_hi_W(u));
+                m[2 * i]     = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(m[2 * i], Q6_V_lo_W(w)), Q6_V_lo_W(z));
+                m[2 * i + 1] = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(m[2 * i + 1], Q6_V_hi_W(w)), Q6_V_hi_W(z));
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            s[i] = Q6_Vsf_equals_Vqf32(s[i]), m[i] = Q6_Vsf_equals_Vqf32(m[i]);
+        }
+        const HVX_Vector mf  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(wm_sum8(m), inv));
+        const HVX_Vector var = Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(wm_sum8(s), inv), Q6_Vqf32_vmpy_VsfVsf(mf, mf));
+        wm_spread8(s, hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(var, e))));
+        wm_spread8(m, mf);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            mean[j + i] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(m[2 * i + 1], zero), Q6_Vqf32_vadd_VsfVsf(m[2 * i], zero)));
+            rstd[j + i] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(s[2 * i + 1], zero), Q6_Vqf32_vadd_VsfVsf(s[2 * i], zero)));
+        }
+    }
+}
+
+// Hadamard steps over tiles c, c + d, c + 2d, c + 3d of one row tile. sc: the rows are normalised (mean, rstd) and scaled first; mu: subtracted first;
+// mx: largest magnitude per row pair
+static __attribute__((always_inline)) inline void l8_mix4(HVX_Vector * x, uint32_t K, uint32_t d, const HVX_Vector * mean, const HVX_Vector * rstd, const HVX_Vector * sc,
+                                                          const HVX_Vector * mu, HVX_Vector * mx) {
+    for (uint32_t c = 0; c < K; ++c) {
+        if (c / d % 4) {
+            continue;
+        }
+        for (uint32_t j = 0; j < 16; j += 4) {
+            HVX_Vector * p[4] = { x + c * 16 + j, x + (c + d) * 16 + j, x + (c + 2 * d) * 16 + j, x + (c + 3 * d) * 16 + j };
+            HVX_Vector   v[4][4];
+#pragma clang loop unroll(full)
+            for (int q = 0; q < 4; ++q) {
+#pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    v[q][i] = p[q][i];
+                }
+            }
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                HVX_Vector s0, d0, s1, d1;
+                if (mu) {
+                    HVX_Vector u[4];
+#pragma clang loop unroll(full)
+                    for (int q = 0; q < 4; ++q) {
+                        u[q] = !sc ? Q6_Vqf16_vsub_VhfVhf(v[q][i], mu[c + q * d]) :
+                                     Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vsub_VhfVhf(v[q][i], mean[j + i]), rstd[j + i]), sc[c + q * d]), mu[c + q * d]);
+                    }
+                    s0 = Q6_Vqf16_vadd_Vqf16Vqf16(u[0], u[1]), d0 = Q6_Vqf16_vsub_Vqf16Vqf16(u[0], u[1]), s1 = Q6_Vqf16_vadd_Vqf16Vqf16(u[2], u[3]), d1 = Q6_Vqf16_vsub_Vqf16Vqf16(u[2], u[3]);
+                } else {
+                    s0 = Q6_Vqf16_vadd_VhfVhf(v[0][i], v[1][i]), d0 = Q6_Vqf16_vsub_VhfVhf(v[0][i], v[1][i]);
+                    s1 = Q6_Vqf16_vadd_VhfVhf(v[2][i], v[3][i]), d1 = Q6_Vqf16_vsub_VhfVhf(v[2][i], v[3][i]);
+                }
+                v[0][i] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vqf16(s0, s1)), v[1][i] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vqf16(d0, d1));
+                v[2][i] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vqf16(s0, s1)), v[3][i] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vqf16(d0, d1));
+                if (mx) {
+                    const HVX_Vector m = Q6_Vh_vmax_VhVh(Q6_Vhf_vabs_Vhf(v[0][i]), Q6_Vhf_vabs_Vhf(v[1][i]));
+                    mx[j + i] = Q6_Vh_vmax_VhVh(mx[j + i], Q6_Vh_vmax_VhVh(m, Q6_Vh_vmax_VhVh(Q6_Vhf_vabs_Vhf(v[2][i]), Q6_Vhf_vabs_Vhf(v[3][i]))));
+                }
+            }
+#pragma clang loop unroll(full)
+            for (int q = 0; q < 4; ++q) {
+#pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    p[q][i] = v[q][i];
+                }
+            }
+        }
+    }
+}
+static __attribute__((noinline)) void l8_mix_norm(HVX_Vector * x, uint32_t K, const HVX_Vector * mean, const HVX_Vector * rstd, const HVX_Vector * sc, const HVX_Vector * mu) {
+    l8_mix4(x, K, 1, mean, rstd, sc, mu, NULL);
+}
+static __attribute__((noinline)) void l8_mix_mu(HVX_Vector * x, uint32_t K, const HVX_Vector * mu) {
+    l8_mix4(x, K, 1, NULL, NULL, NULL, mu, NULL);
+}
+static __attribute__((noinline)) void l8_mix_max(HVX_Vector * x, uint32_t K, HVX_Vector * mx) {
+    l8_mix4(x, K, 4, NULL, NULL, NULL, NULL, mx);
+}
+static __attribute__((noinline)) void l8_mix_mid(HVX_Vector * x, uint32_t K) {
+    l8_mix4(x, K, 4, NULL, NULL, NULL, NULL, NULL);
+}
+
+// The fifth step of a group of 32 tiles, with the largest magnitudes
+static __attribute__((noinline)) void l8_mix2(HVX_Vector * x, uint32_t K, HVX_Vector * mx) {
+    for (uint32_t c = 0; c < K; ++c) {
+        if (c / 16 % 2) {
+            continue;
+        }
+        for (uint32_t j = 0; j < 16; j += 4) {
+            HVX_Vector * a = x + c * 16 + j, * b = a + 256;
+            HVX_Vector   u[4], v[4];
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                u[i] = a[i];
+            }
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                v[i] = b[i];
+            }
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                const HVX_Vector s = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(u[i], v[i])), d = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(u[i], v[i]));
+                mx[j + i] = Q6_Vh_vmax_VhVh(mx[j + i], Q6_Vh_vmax_VhVh(Q6_Vhf_vabs_Vhf(s), Q6_Vhf_vabs_Vhf(d)));
+                a[i] = s, b[i] = d;
+            }
+        }
+    }
+}
+
+// mx -> the row ranges (every lane of a row the same) and 127 / range
+static __attribute__((noinline)) void l8_range(HVX_Vector * mx, HVX_Vector * inv) {
+    const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00), c127 = hvx_vec_splat_f32(127.0f);
+    for (int j = 0; j < 16; ++j) {
+        HVX_Vector m = Q6_Vh_vmax_VhVh(mx[j], Q6_Vh_vsplat_R(0x1c00));  // not below 2^-8
+        for (int r = 64; r >= 4; r /= 2) {
+            m = Q6_Vh_vmax_VhVh(m, Q6_V_vror_VR(m, r));
+        }
+        const HVX_VectorPair p  = Q6_Wqf32_vmpy_VhfVhf(m, one);
+        const HVX_Vector     lo = hvx_vec_inverse_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p))), hi = hvx_vec_inverse_f32(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p)));
+        mx[j]  = Q6_Vh_vsub_VhVh(m, Q6_Vh_vsplat_R(6 << 10));  // / 64
+        inv[j] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vmpy_VsfVsf(hi, c127), Q6_Vqf32_vmpy_VsfVsf(lo, c127)));
+    }
+}
+
+// fp16 row tile h (0, 1) of a group -> its half of the u8 tiles; adding 1664 leaves the rounded value + 128 in the low byte.
+// Bytes 4c + 0 .. 3 of a tile vector are rows 0, 2, 1, 3 of its four, l8_tile takes them apart the same way.
+static __attribute__((noinline)) void l8_quant(const HVX_Vector * x, uint32_t K, const HVX_Vector * inv, uint8_t * out, uint32_t h) {
+    const HVX_Vector magic = Q6_Vh_vsplat_R(0x6680);
+    for (uint32_t c = 0; c < K; ++c) {
+        HVX_Vector * o = (HVX_Vector *) (out + (size_t) c * WM_TILE) + h * 8;
+        for (uint32_t j = 0; j < 16; j += 4) {
+            HVX_Vector q[4];
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                q[i] = x[c * 16 + j + i];
+            }
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                q[i] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(q[i], inv[j + i]), magic));
+            }
+            o[j / 2] = Q6_Vb_vshuffe_VbVb(q[1], q[0]), o[j / 2 + 1] = Q6_Vb_vshuffe_VbVb(q[3], q[2]);
+        }
+    }
+}
+
+// Row tile c of the op (streams one after the other, 2 G each), whose rows are in x, to its half of the u8 tiles
+static __attribute__((noinline)) void l8_in(l8_t * a, uint32_t c, HVX_Vector * y) {
+    const uint64_t     t0 = hex_get_cycles();
+    const uint32_t     t = c / (2 * a->G), h = c % (2 * a->G), s = t % a->ks;
+    HVX_Vector *       mx = a->rs[t % 3] + (size_t) h * 16;
+    const HVX_Vector * mu = L8_AT(a->e, off_mu) + s * a->K;
+    HVX_Vector         inv[16], rstd[16];
+    if (L8_ROW(a, c) < a->n_rt) {
+        for (int j = 0; j < 16; ++j) {
+            mx[j] = Q6_V_vzero();
+        }
+        if (a->e->off_s) {
+            l8_stats(y, a->K, a->eps, inv, rstd);
+            l8_mix_norm(y, a->K, inv, rstd, L8_AT(a->e, off_s), mu);
+        } else {
+            l8_mix_mu(y, a->K, mu);
+        }
+        if (a->e->mix == 32) {
+            l8_mix_mid(y, a->K);
+            l8_mix2(y, a->K, mx);
+        } else {
+            l8_mix_max(y, a->K, mx);
+        }
+        l8_range(mx, inv);
+        l8_quant(y, a->K, inv, a->in[t % 2] + (size_t) (h / 2) * a->K * WM_TILE, h % 2);
+    }
+    atomic_store(&a->ready[t % 2][h], t + 1);
+    g_wm_ph[0] += hex_get_cycles() - t0;
+}
+
+// ---- products ----
+// One row group times one column chunk; block counts from memory, or the compiler does not finish
+static __attribute__((noinline)) void l8_group(uint32_t in, uint32_t w, uint32_t hi, uint32_t lo_off, const uint32_t * tab, uint32_t nct, uint32_t K) {
+    __builtin_assume(nct > 0);
+    __builtin_assume(K > 0);
+    for (uint32_t c = 0; c < nct; ++c, hi += 2048, tab += 128) {
+        Q6_bias_mxmem2_A((void *) tab);
+        Q6_mxclracc();
+        uint32_t x = in;
+        for (uint32_t k = 0, n; k < K; k += n) {
+            n = hex_smin(K - k, 32);
+            Q6_activation_ub_mxmem_RR_deep(x, n * 2048 - 1);
+            Q6_weight_b_mxmem_RR(w, n * 1024 - 1);
+            x += n * 2048, w += n * 1024;
+        }
+        Q6_mxmem_AR_after_retain_sat_ub((void *) hi, 0);
+        Q6_bias_mxmem2_A((void *) (tab + 64));
+        Q6_mxmem_AR_after_ub((void *) (hi + lo_off), 0);
+    }
+}
+
+static void __attribute__((noinline)) l8_job(void * data) {
+    const l8_job_t * q  = (const l8_job_t *) data;
+    l8_t *           a  = q->a;
+    const uint32_t   j  = q->j, t = j / a->cnt, i = j % a->cnt, G = a->G, K = a->K, nct = a->nct;
+    const uint64_t   t0 = hex_get_cycles();
+    const uint32_t   w = (uint32_t) a->w[j % a->nwb], o = (uint32_t) a->out[j % a->n_out];
+    const uint32_t * tab = a->tab + (size_t) (t % a->ks * a->cnt + i) * nct * 128;
+    uint32_t prev = 0, last = o;
+    for (uint32_t g = 0; g < G; ++g) {
+        if (2 * (t / a->ks * G + g) < a->n_rt) {
+            const uint64_t t1 = hex_get_cycles();
+            while (atomic_load(&a->ready[t % 2][2 * g]) != t + 1 || atomic_load(&a->ready[t % 2][2 * g + 1]) != t + 1) {
+                hex_pause();
+            }
+            g_wm_ph[5] += hex_get_cycles() - t1;
+            const uint32_t hi = o + 2 * g * nct * 2048;
+            l8_group((uint32_t) a->in[t % 2] + g * K * 2048, w, hi, nct * 2048, tab, nct, K);
+            last = hi + (2 * nct - 1) * 2048;
+        }
+        // The vector threads hear of a group one group later: reading its last tile makes sure that the store is through, and right behind the
+        // store that read would stall the matrix unit
+        if (g + 1 == G) {
+            (void) *(volatile uint8_t *) last;
+            atomic_store(&a->prog, j * G + G);
+        } else if (prev) {
+            (void) *(volatile uint8_t *) prev;
+            atomic_store(&a->prog, j * G + g);
+        }
+        prev = last;
+    }
+    g_wm_ph[1] += hex_get_cycles() - t0;
+}
+
+// ---- output tiles ----
+// 32 rows of an output tile from the halves hi, lo (8 vectors each) of its two byte tiles; acc: sums of the slabs before or NULL; res or NULL
+static __attribute__((always_inline)) inline void l8_tile(HVX_Vector * d, const HVX_Vector * hi, const HVX_Vector * lo, const HVX_Vector * rs, HVX_Vector col, const HVX_Vector * bias,
+                                                          const HVX_Vector * acc, const HVX_Vector * res, const bool gelu) {
+    const HVX_Vector sign = Q6_Vh_vsplat_R(0x8000);
+    HVX_Vector       cv[7], mag = sign, cu = sign, cs = sign;
+    if (gelu) {
+        // degree 6, fitted to the inputs of nine layers: 7e-4 of the output, the 8-bit products leave 8e-3
+        static const wm_act_t gelu6 = { 0x4280, 0x38ec, { 0xad6a, 0x3260, 0xade3, 0xb215, 0x3397, 0xa140, 0xabdf } };
+        const wm_act_t *      c     = &gelu6;
+        mag = Q6_Vh_vsplat_R(0x7fff), cu = Q6_Vh_vsplat_R(c->u), cs = Q6_Vh_vsplat_R(c->scale);
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 7; ++k) {
+            cv[k] = Q6_Vh_vsplat_R(c->c[k]);
+        }
+    }
+    for (int j = 0; j < 16; j += 4) {
+        const HVX_Vector h0 = hi[j / 2], h1 = hi[j / 2 + 1], l0 = lo[j / 2], l1 = lo[j / 2 + 1];
+        HVX_Vector       y[4] = { Q6_Vb_vshuffe_VbVb(h0, l0), Q6_Vb_vshuffo_VbVb(h0, l0), Q6_Vb_vshuffe_VbVb(h1, l1), Q6_Vb_vshuffo_VbVb(h1, l1) };
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            HVX_Vector q = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_vxor_VV(y[i], sign)), rs[j + i]);
+            if (acc) {
+                q = Q6_Vqf16_vadd_Vqf16Vhf(q, acc[j + i]);
+            }
+            q = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(q, col), *bias);
+            if (res) {
+                q = Q6_Vqf16_vadd_Vqf16Vhf(q, res[j + i]);
+            }
+            y[i] = Q6_Vhf_equals_Vqf16(q);
+        }
+        if (gelu) {
+            wm_act_vec4(d + j, y, cv, 6, mag, cu, cs);
+        } else {
+            d[j] = y[0], d[j + 1] = y[1], d[j + 2] = y[2], d[j + 3] = y[3];
+        }
+    }
+}
+
+// The same for all nct column tiles of a slab that is not the last one, without column factor and bias: the four row ranges stay in registers
+static __attribute__((always_inline)) inline void l8_part(HVX_Vector * d, const HVX_Vector * hi, const HVX_Vector * lo, const HVX_Vector * rs, uint32_t nct, const bool add) {
+    const HVX_Vector sign = Q6_Vh_vsplat_R(0x8000);
+    for (int j = 0; j < 16; j += 4) {
+        const HVX_Vector r0 = rs[j], r1 = rs[j + 1], r2 = rs[j + 2], r3 = rs[j + 3];
+        for (uint32_t c = 0; c < nct; ++c) {
+            HVX_Vector *     o  = d + c * 16 + j;
+            const HVX_Vector h0 = hi[c * 16 + j / 2], h1 = hi[c * 16 + j / 2 + 1], l0 = lo[c * 16 + j / 2], l1 = lo[c * 16 + j / 2 + 1];
+            HVX_Vector       q0 = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_vxor_VV(Q6_Vb_vshuffe_VbVb(h0, l0), sign)), r0);
+            HVX_Vector       q1 = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_vxor_VV(Q6_Vb_vshuffo_VbVb(h0, l0), sign)), r1);
+            HVX_Vector       q2 = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_vxor_VV(Q6_Vb_vshuffe_VbVb(h1, l1), sign)), r2);
+            HVX_Vector       q3 = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_vxor_VV(Q6_Vb_vshuffo_VbVb(h1, l1), sign)), r3);
+            if (add) {
+                const HVX_Vector a0 = o[0], a1 = o[1], a2 = o[2], a3 = o[3];
+                q0 = Q6_Vqf16_vadd_Vqf16Vhf(q0, a0), q1 = Q6_Vqf16_vadd_Vqf16Vhf(q1, a1), q2 = Q6_Vqf16_vadd_Vqf16Vhf(q2, a2), q3 = Q6_Vqf16_vadd_Vqf16Vhf(q3, a3);
+            }
+            o[0] = Q6_Vhf_equals_Vqf16(q0), o[1] = Q6_Vhf_equals_Vqf16(q1), o[2] = Q6_Vhf_equals_Vqf16(q2), o[3] = Q6_Vhf_equals_Vqf16(q3);
+        }
+    }
+}
+
+static __attribute__((noinline)) void l8_out(l8_t * a, uint32_t p) {
+    const uint64_t t0 = hex_get_cycles();
+    const uint32_t j = p / a->G, g = p % a->G, t = j / a->cnt, i = j % a->cnt, s = t % a->ks, r0 = 2 * (t / a->ks * a->G + g), nct = a->nct;
+    if (r0 < a->n_rt) {
+        const HVX_Vector * col = L8_AT(a->e, off_col) + i * nct, * bias = L8_AT(a->e, off_bias) + i * nct, * rs = a->rs[t % 3] + (size_t) g * 32;
+        HVX_Vector *       o   = (HVX_Vector *) a->out[j % a->n_out] + (size_t) 2 * g * nct * 16;
+        for (uint32_t h = 0; s + 1 < a->ks && h < 2 && r0 + h < a->n_rt; ++h) {
+            HVX_Vector * d = a->acc + ((size_t) (2 * g + h) * nct + (size_t) i * nct * 2 * a->G) * 16;
+            if (s) {
+                l8_part(d, o + 8 * h, o + (size_t) nct * 16 + 8 * h, rs + 16 * h, nct, true);
+            } else {
+                l8_part(d, o + 8 * h, o + (size_t) nct * 16 + 8 * h, rs + 16 * h, nct, false);
+            }
+        }
+        for (uint32_t c = 0; s + 1 == a->ks && c < nct; ++c) {
+            HVX_Vector * X = o + c * 16, * Y = X + (size_t) nct * 16;
+            for (uint32_t h = 0; a->ks > 1 && h < 2 && r0 + h < a->n_rt; ++h) {
+                HVX_Vector *       d   = a->acc + ((size_t) (2 * g + h) * nct + (size_t) i * nct * 2 * a->G + c) * 16;
+                const HVX_Vector * res = a->res[0] ? (const HVX_Vector *) a->res[j % 2] + ((size_t) (2 * g + h) * nct + c) * 16 : NULL;
+                l8_tile(d, X + 8 * h, Y + 8 * h, rs + 16 * h, col[c], bias + c, d, res, false);
+            }
+            if (a->ks > 1) {
+                continue;
+            }
+            HVX_Vector hi[16];  // in place: X is overwritten first; the second half of Y is read before it is written
+            for (int v = 0; v < 16; v += 4) {
+                hi[v] = X[v], hi[v + 1] = X[v + 1], hi[v + 2] = X[v + 2], hi[v + 3] = X[v + 3];
+            }
+            for (uint32_t h = 0; h < 2 && r0 + h < a->n_rt; ++h) {
+                if (a->act == 2) {
+                    l8_tile(h ? Y : X, hi + 8 * h, Y + 8 * h, rs + 16 * h, col[c], bias + c, NULL, NULL, true);
+                } else {
+                    l8_tile(h ? Y : X, hi + 8 * h, Y + 8 * h, rs + 16 * h, col[c], bias + c, NULL, NULL, false);
+                }
+            }
+        }
+    }
+    atomic_fetch_add(&a->done[j % 8], 1);
+    g_wm_ph[6] += hex_get_cycles() - t0;
+}
+
+static __attribute__((noinline)) void l8_work(unsigned int n, unsigned int i, void * data) {
+    l8_t *         a   = (l8_t *) data;
+    const uint32_t P   = a->n_jobs * a->G, C = a->n_t * 2 * a->G;
+    const size_t   row = (size_t) a->K * WM_TILE;
+    dma_queue *    q   = a->ctx->dma[i];
+    HVX_Vector *   x[2] = { (HVX_Vector *) (a->tmp + (size_t) (i - 1) * 2 * row), (HVX_Vector *) (a->tmp + (size_t) (i - 1) * 2 * row + row) };
+    uint32_t       own[2];  // row tiles this thread has taken: own[k] is next, the other one is on its way
+    int            k = 0;
+#define L8_TAKE(slot)                                                                                                                                       \
+    do {                                                                                                                                                    \
+        own[slot] = atomic_fetch_add(&a->next_in, 1);                                                                                                       \
+        if (own[slot] < C && L8_ROW(a, own[slot]) < a->n_rt) {                                                                                               \
+            dma_queue_push(q, dma_make_ptr(x[slot], a->x + L8_ROW(a, own[slot]) * a->x_row + own[slot] / (2 * a->G) % a->ks * row), row, row, row, 1);         \
+        }                                                                                                                                                   \
+    } while (0)
+    L8_TAKE(0);
+    L8_TAKE(1);
+    for (;;) {
+        const uint32_t prog = atomic_load(&a->prog), t = own[k] / (2 * a->G);
+        unsigned int   p    = atomic_load(&a->next_out);
+        if (p < P && prog > p) {
+            if (atomic_compare_exchange_strong(&a->next_out, &p, p + 1)) {
+                l8_out(a, p);
+            }
+        } else if (own[k] < C && (t < 2 || prog >= (t - 1) * a->cnt * a->G)) {  // the matrix unit is through with the stream before the last one
+            if (L8_ROW(a, own[k]) < a->n_rt) {
+                dma_queue_pop(q);
+            }
+            l8_in(a, own[k], x[k]);
+            L8_TAKE(k);
+            k ^= 1;
+        } else if (p >= P) {
+            break;
+        } else {
+            hex_pause();
+        }
+    }
+#undef L8_TAKE
+    (void) n;
+}
+
+static int wm_lin8(struct htp_ops_context * octx) {
+    struct htp_context * const      ctx = octx->ctx;
+    const struct htp_tensor * const w = octx->src[0], * const x = octx->src[1], * const res = octx->op_params[3] ? octx->src[2] : NULL, * const dst = octx->dst;
+    const l8_ext_t * const          e = (const l8_ext_t *) octx->src[3]->data;
+    static l8_t                     a;  // one op at a time; too large for the stack
+    memset(&a, 0, sizeof(a));
+    a.ctx = ctx, a.e = e, a.act = octx->op_params[6], a.ks = hex_smax(octx->op_params[9], 1), a.G = octx->op_params[10] / 64, a.nct = octx->op_params[11] / 32;
+    memcpy(&a.eps, &octx->op_params[0], sizeof(float));
+    const uint32_t nw = octx->op_params[1], n_tiles = e->n / 32, k_tiles = e->k / 32, m = x->ne[1];
+    a.n_out = octx->op_params[2], a.K = k_tiles / a.ks, a.cnt = n_tiles / a.nct, a.n_rt = m / 32, a.nwb = 3;
+    if (nw < 1 || nw >= octx->n_threads || m % 32 || dst->ne[1] < m || x->ne[0] != (uint32_t) e->k || dst->ne[0] != (uint32_t) e->n || !a.G || a.G > L8_MAX_G || k_tiles % a.ks ||
+        a.K % e->mix || (e->mix != 16 && e->mix != 32) || n_tiles % a.nct || a.n_out < 2 || a.n_out > L8_MAX_OUT || (a.ks > 1 && (a.act || e->off_s || a.cnt <= a.n_out)) ||
+        (res && (a.ks == 1 || res->ne[0] != dst->ne[0]))) {
+        WM_FAIL("wm-lin8: bad shapes or blocks: m %u k %d n %d slabs %u groups %u column tiles %u", m, e->k, e->n, a.ks, a.G, a.nct);
+    }
+    if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+        return 0;
+    }
+    const uint32_t nb = hmx_ceil_div(a.n_rt, 2 * a.G);
+    a.n_t = nb * a.ks, a.n_jobs = a.n_t * a.cnt;
+    a.x = (const uint8_t *) x->data, a.x_row = (size_t) k_tiles * WM_TILE;
+    const size_t in_size = (size_t) a.G * a.K * WM_TILE, w_size = (size_t) a.nct * a.K * 1024, o_size = (size_t) 2 * a.G * a.nct * WM_TILE, t_size = (size_t) a.ks * n_tiles * 512;
+    uint8_t *    p = (uint8_t *) ctx->vtcm_base;
+    for (uint32_t i = 0; i < 2; ++i) {
+        a.in[i] = i && a.n_t == 1 ? a.in[0] : vtcm_seq_alloc(&p, in_size);
+    }
+    for (uint32_t i = 0; i < hex_smin(a.n_t, 3); ++i) {
+        a.rs[i] = (HVX_Vector *) vtcm_seq_alloc(&p, (size_t) a.G * 32 * 128);
+    }
+    for (uint32_t i = 0; i < a.nwb; ++i) {
+        a.w[i] = vtcm_seq_alloc(&p, w_size);
+    }
+    for (uint32_t i = 0; i < a.n_out; ++i) {
+        a.out[i] = vtcm_seq_alloc(&p, o_size);
+    }
+    for (uint32_t i = 0; res && i < 2; ++i) {
+        a.res[i] = vtcm_seq_alloc(&p, o_size);
+    }
+    a.acc = a.ks > 1 ? (HVX_Vector *) vtcm_seq_alloc(&p, o_size * a.cnt) : NULL;
+    a.tab = (const uint32_t *) vtcm_seq_alloc(&p, t_size);
+    a.tmp = vtcm_seq_alloc(&p, (size_t) nw * 2 * a.K * WM_TILE);
+    if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size) {
+        WM_FAIL("wm-lin8: fast memory overflow: %zu of %zu", (size_t) (p - (uint8_t *) ctx->vtcm_base), (size_t) ctx->vtcm_size);
+    }
+    wm_dma_t        d = { ctx->dma[0], 0, 0 };
+    const uint8_t * wd = (const uint8_t *) w->data, * rd = res ? (const uint8_t *) res->data : NULL;
+    uint32_t        w_seq[4], o_seq[8], r_seq[2] = { 0, 0 }, stored = 0;
+#define L8_W(j) (w_seq[(j) % a.nwb] = wm_push(&d, a.w[(j) % a.nwb], wd + ((size_t) ((j) % a.cnt) * a.nct * k_tiles + (size_t) ((j) / a.cnt % a.ks) * a.K) * 1024, (size_t) a.K * 1024, \
+                                                (size_t) k_tiles * 1024, (size_t) a.K * 1024, a.nct))
+#define L8_LAST(j)  ((j) / a.cnt % a.ks == a.ks - 1)
+#define L8_ROWS(j)  hex_smin(a.n_rt - (j) / a.cnt / a.ks * 2 * a.G, 2 * a.G)
+#define L8_R(j)     (((j) / a.cnt / a.ks * 2 * a.G * n_tiles + (j) % a.cnt * a.nct) * WM_TILE)  // byte offset of job j's output columns in the output
+// queues the stores of the jobs whose tiles are finished
+#define L8_POLL()                                                                                                                                    \
+    while (stored < a.n_jobs && atomic_load(&a.next_out) > stored * a.G && atomic_load(&a.done[stored % 8]) == a.G) {                                 \
+        if (L8_LAST(stored)) {                                                                                                                       \
+            const uint8_t * from = a.ks == 1 ? a.out[stored % a.n_out] : (const uint8_t *) a.acc + (stored % a.cnt) * o_size;                         \
+            o_seq[stored % 8] = wm_push(&d, (uint8_t *) dst->data + L8_R(stored), from, (size_t) n_tiles * WM_TILE, (size_t) a.nct * WM_TILE,         \
+                                        (size_t) a.nct * WM_TILE, L8_ROWS(stored));                                                                  \
+        } else {                                                                                                                                     \
+            o_seq[stored % 8] = d.pushed - 1;                                                                                                        \
+        }                                                                                                                                            \
+        atomic_store(&a.done[stored % 8], 0);                                                                                                        \
+        ++stored;                                                                                                                                    \
+    }
+    wm_lap_t = hex_get_cycles();
+    wm_push(&d, (void *) a.tab, L8_AT(e, off_tab), t_size, t_size, t_size, 1);
+    L8_W(0);
+    if (a.n_jobs > 1) {
+        L8_W(1);
+    }
+    worker_pool_start(ctx->worker_pool, l8_work, &a, nw + 1);
+    for (uint32_t j = 0; j < a.n_jobs; ++j) {
+        WM_LAP(4);
+        // its output buffer: the tiles of job j - n_out are finished and, with one slab, stored. With slabs the first one writes the sums again:
+        // the store of the same columns, cnt jobs ago, must be through
+        while (j >= a.n_out && stored <= j - a.n_out) {
+            L8_POLL();
+            hex_pause();
+        }
+        if (j >= a.n_out && a.ks == 1) {
+            wm_wait(&d, o_seq[(j - a.n_out) % 8]);
+        } else if (j >= a.cnt && j / a.cnt % a.ks == 0) {
+            wm_wait(&d, o_seq[(j - a.cnt) % 8]);
+        }
+        WM_LAP(4);
+        if (rd && L8_LAST(j)) {
+            wm_wait(&d, r_seq[j % 2]);
+        }
+        wm_wait(&d, w_seq[j % a.nwb]);
+        WM_LAP(2);
+        a.job[j % 8] = (l8_job_t) { &a, j };
+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(l8_job, &a.job[j % 8]));
+        L8_POLL();
+        if (rd && j + 1 < a.n_jobs && L8_LAST(j + 1)) {  // the residual of the next job, once the tiles of job j - 1, which used the buffer, are finished
+            while (j >= 1 && stored <= j - 1) {
+                L8_POLL();
+            }
+            r_seq[(j + 1) % 2] = wm_push(&d, a.res[(j + 1) % 2], rd + L8_R(j + 1), (size_t) a.nct * WM_TILE, (size_t) n_tiles * WM_TILE, (size_t) a.nct * WM_TILE, L8_ROWS(j + 1));
+        }
+        if (j + 2 < a.n_jobs) {
+            if (j) {  // job j - 1 is done: its weights make room for those of job j + 2
+                WM_LAP(4);
+                hmx_queue_pop(ctx->hmx_queue);
+                WM_LAP(3);
+            }
+            L8_W(j + 2);
+        }
+        L8_POLL();
+    }
+    WM_LAP(4);
+    while (stored < a.n_jobs) {
+        L8_POLL();
+        hex_pause();
+    }
+    worker_pool_finish(ctx->worker_pool);
+    while (!hmx_queue_empty(ctx->hmx_queue)) {
+        hmx_queue_pop(ctx->hmx_queue);
+    }
+    WM_LAP(3);
+    wm_drain(&d);
+    WM_LAP(2);
+    if (!g_hmx_hold) {
+        hmx_queue_suspend(ctx->hmx_queue);
+    }
+    g_op_direct = true;
+    return 0;
+}
+#endif
