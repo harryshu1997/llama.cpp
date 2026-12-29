@@ -29,6 +29,9 @@ def fast_split(w, pair):  # [n, c, 3, 3, 3] -> [passes * n, 6 * 3 * c]: wm-conv.
     k = np.einsum('px,ut,nctyx->unpyc', G, U[[1, 2, 0, 3]] if pair else np.eye(3), w)
     return k.reshape(k.shape[0] * k.shape[1], -1)
 
+def fast_up(w):  # [n, c, 1, 3, 3] -> [n, 9 * c]: wm-conv.h, param 4 = 7
+    A = np.array([[1, 1, 1], [1, 0, 0], [0, 0, 1]]); return np.einsum('ry,px,nctyx->nrpc', A, A, w).reshape(w.shape[0], -1)
+
 class Out:
     def __init__(s, d, name='vae'):
         s.f = open(os.path.join(d, name + '.bin'), 'wb'); s.at = 0; s.t = []; s.o = []; s.names = {}
@@ -56,7 +59,7 @@ class Conv:  # a 3 x 3 (x 3) convolution with its bias, and with the norm in fro
         w = np.pad(w, [(0, n32 - n), (0, c32 - c)] + [(0, 0)] * (w.ndim - 2)); w = w if w.ndim == 5 else w[:, :, None]; s.kt = w.shape[2]
         s.o, s.name, s.W, s.H, s.valid, s.nc, s.form, s.norm, s.c, s.n = o, name, W, H, valid, nc, form, gamma is not None, c32, n32
         s.make = 2 if form in (2, 6) else 1
-        t = fast_split(w, form == 6) if form > 4 else (fast_pair if form == 2 else fast_row)(w); o.weight(name + '.w', tiles(t), t.shape[1], t.shape[0])
+        t = fast_split(w, form == 6) if form in (5, 6) else (fast_pair if form == 2 else fast_up if form == 7 else fast_row)(w); o.weight(name + '.w', tiles(t), t.shape[1], t.shape[0])
         o.weight(name + '.gb', np.concatenate([gamma if s.norm else np.zeros(c32), np.pad(b, (0, n32 - n))]), c32 + n32, 1)
         if s.kt == 3:  # with one pass over the outputs the new pictures may overwrite the oldest ones
             s.R = R or (2 if s.norm and nc == n32 and form == 2 else s.kt + s.make - 1); s.pos = 0; o.mem(name + '.ring', c32, s.R * W * H)
@@ -96,7 +99,7 @@ def export(sd, z, out):
     for i in (12, 13, 14): up[i] = block(f'up{i}', f'upsamples.{i}', 3, 2, 96)
     one(o, 'up4.s', d('upsamples.4.shortcut.weight'), d('upsamples.4.shortcut.bias'))
     for i in (3, 7): one(o, f'up{i}.t', d(f'upsamples.{i}.time_conv.weight'), d(f'upsamples.{i}.time_conv.bias'))
-    ups = {i: Conv(o, f'up{i}', d(f'upsamples.{i}.resample.1.weight'), d(f'upsamples.{i}.resample.1.bias'), *S[st], nc, 1) for i, st, nc in ((3, 1, 192), (7, 2, 192), (11, 3, 96))}
+    ups = {i: Conv(o, f'up{i}', d(f'upsamples.{i}.resample.1.weight'), d(f'upsamples.{i}.resample.1.bias'), *S[st], nc, 7) for i, st, nc in ((3, 1, 192), (7, 2, 192), (11, 3, 96))}
     head = Conv(o, 'head', d('head.2.weight'), d('head.2.bias'), *S[3], 32, 2, d('head.0.gamma').ravel())
     # middle attention: one head. The bias of k only adds the same number to all scores of a query, so it changes nothing; the
     # bias of v passes through the output projection and joins its bias

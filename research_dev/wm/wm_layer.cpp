@@ -976,11 +976,11 @@ int main(int argc, char ** argv) {
             ggml_tensor *            o = outs[i], * x = o->src[1], * raw = o->op_params[5] & 1 ? o->src[3] : nullptr;
             const int32_t *          par = o->op_params;
             const int                fuse = par[5];
-            const int                split = par[4] == 5 ? 3 : par[4] == 6 ? 4 : 0;
+            const int                split = par[4] == 5 ? 3 : par[4] == 6 ? 4 : 0, up = par[4] == 7 ? 2 : 1;  // up: x is half as large
             const bool               pair = par[4] == 2 || split == 4;
-            const int64_t            W = par[1], H = par[2], T = par[3], C = x->ne[0], N = o->ne[0], K = 9 * T * C, F = pair ? 72 * C : 18 * T * C, P = W * H;
+            const int64_t            W = par[1], H = par[2], T = par[3], C = x->ne[0], N = o->ne[0], K = 9 * T * C, F = pair ? 72 * C : 18 * T * C, P = W * H, Wx = (W / up + 31) / 32 * 32, Px = Wx * (H / up);
             const int64_t            pics = pair ? 4 : T, opics = pair ? 2 : 1, first = fuse & 2 ? 0 : fuse & 1 ? pics - opics : pics;  // first picture that comes raw
-            std::vector<ggml_fp16_t> w(K * N), gb(C + N), xs(P * pics * C), rs(raw ? P * opics * C : 0), h(fuse & 8 ? P * opics * N : 0), y(P * opics * N, 0x7e00), back(xs.size());
+            std::vector<ggml_fp16_t> w(K * N), gb(C + N), xs(Px * pics * C), rs(raw ? P * opics * C : 0), h(fuse & 8 ? P * opics * N : 0), y(P * opics * N, 0x7e00), back(xs.size());
             std::vector<double>      act(xs.size());
             for (auto & v : w) {
                 v = ggml_fp32_to_fp16((float) (rnd(1) / sqrt((double) K)));
@@ -992,9 +992,9 @@ int main(int argc, char ** argv) {
                 v = ggml_fp32_to_fp16((float) rnd(1));
             }
             std::vector<double> px(C);
-            for (int64_t r = 0; r < P * pics; r++) {
+            for (int64_t r = 0; r < Px * pics; r++) {
                 const bool   is_raw = r / P >= first;
-                const double size = is_raw ? pow(10, rnd(1.5)) : 1;  // pixels of very different length
+                const double size = r % Wx >= W / up ? 0 : is_raw ? pow(10, rnd(1.5)) : 1;  // pixels of very different length
                 double       ss = 0;
                 for (int64_t c = 0; c < C; c++) {
                     const ggml_fp16_t v = ggml_fp32_to_fp16((float) rnd(size));
@@ -1024,6 +1024,19 @@ int main(int argc, char ** argv) {
                     }
                 }
             }
+            if (up == 2) {  // inputs (row S - +, column S - +, channel)
+                g.assign(9 * C * N, 0);
+                for (int64_t n = 0; n < N; n++) {
+                    for (int64_t k = 0; k < 9 * C; k++) {
+                        double v = 0;
+                        for (int q = 0; q < 9; q++) {
+                            const int64_t r = k / C / 3, p = k / C % 3;
+                            v += (!r || q / 3 == 2 * (r - 1)) && (!p || q % 3 == 2 * (p - 1)) ? ggml_fp16_to_fp32(w[tile_at_w(n, q * C + k % C, K)]) : 0;
+                        }
+                        g[tile_at_w(n, k, 9 * C)] = ggml_fp32_to_fp16((float) v);
+                    }
+                }
+            }
             ggml_backend_tensor_set(o->src[0], g.data(), 0, g.size() * 2);
             ggml_backend_tensor_set(x, xs.data(), 0, xs.size() * 2);
             ggml_backend_tensor_set(o->src[2], gb.data(), 0, gb.size() * 2);
@@ -1043,7 +1056,7 @@ int main(int argc, char ** argv) {
             for (const ggml_fp16_t v : y) {
                 nan += (v & 0x7c00) == 0x7c00;
             }
-            for (int64_t r = 0; r < P * pics; r++) {  // written back: the new pictures, all of them; everything else unchanged
+            for (int64_t r = 0; r < Px * pics; r++) {  // written back: the new pictures, all of them; everything else unchanged
                 for (int64_t c = 0; c < C; c++) {
                     const ggml_fp16_t v = back[tile_at(r, c, C)];
                     if (raw && r / P >= first) {
@@ -1061,7 +1074,7 @@ int main(int argc, char ** argv) {
                 for (int64_t k = 0; k < K; k++) {
                     const int64_t c = k % C, ax = qx + k / C % 3 - 1, ay = qy + k / C / 3 % 3 - 1, t = k / C / 9 + t0;
                     if (ax >= 0 && ax < W && ay >= 0 && ay < H) {
-                        v += act[((t * H + ay) * W + ax) * C + c] * ggml_fp16_to_fp32(w[tile_at_w(n, k, K)]);
+                        v += act[((t * H + ay / up) * Wx + ax / up) * C + c] * ggml_fp16_to_fp32(w[tile_at_w(n, k, K)]);
                     }
                 }
                 ref += v * v;  // error in units of the convolution alone

@@ -3,7 +3,7 @@
 //   convolution for one output picture and kt = 1 a plain 3 x 3 one
 // Pictures are F16 in tile order, one matrix row per pixel: x [c, kt * W * H], W a multiple of 32. The weights are the matrix
 // of the same product after an explicit unfold: F16 in tile order [kt * 9 * c, n], inputs ordered (picture, dy, dx, channel).
-// op params: [1] W, [2] H, [3] kt, [4] 1, 2 = the fast algorithms below, 3 = 1 x 1, 4 = packing, 5, 6 = 1, 2 with other passes, [5] steps fused with them, [11] output channels per pass over the picture.
+// op params: [1] W, [2] H, [3] kt, [4] 1, 2 = the fast algorithms below, 3 = 1 x 1, 4 = packing, 5, 6 = 1, 2 with other passes, 7 = behind 2x upsampling, [5] steps fused with them, [11] output channels per pass over the picture.
 //
 // Nothing is unfolded in memory. A row or a picture up or down is another tile address; only a step to the left or right
 // moves pixels inside a tile, so fast memory holds every input tile three times (shifted by -1, 0, +1 pixels). A ring of
@@ -458,23 +458,23 @@ typedef struct {
     const __fp16 * a[3];  // sums of rows y - 1, y, y + 1; NULL outside the picture
     const __fp16 * b;
     const __fp16 * scales;
-    uint32_t       np, wb, nt, run;  // np = products per output (6, pair: 24), run = input tiles per (point, dy)
+    uint32_t       np, wb, nt, run, ny;  // np = products per output (6, pair: 24), run = input tiles per (point, dy), ny = rows dy
 } wx_job_t;
 
 static void wx_job_fn(void * data) {
     const wx_job_t * job = (const wx_job_t *) data;
-    const uint32_t   np = job->np, wb = job->wb, nt = job->nt, run = job->run;
+    const uint32_t   np = job->np, wb = job->wb, nt = job->nt, run = job->run, ny = job->ny;
     const uint64_t   t0 = hex_get_cycles();
     hmx_job_begin(job->scales);
     for (uint32_t p = 0; p < np; ++p) {
         for (uint32_t x = 0; x < wb; ++x) {
             const size_t at = (size_t) (p * wb + x) * run * WM_ELMS;
             for (uint32_t j = 0; j < nt; ++j) {
-                for (uint32_t dy = 0; dy < 3; ++dy) {
+                for (uint32_t dy = 0; dy < ny; ++dy) {
                     if (!job->a[dy]) {
                         continue;
                     }
-                    const __fp16 * a = job->a[dy] + at, * w = job->b + (size_t) ((j * np + p) * 3 + dy) * run * WM_ELMS;
+                    const __fp16 * a = job->a[dy] + at, * w = job->b + (size_t) ((j * np + p) * ny + dy) * run * WM_ELMS;
                     for (uint32_t k = 0, kb; k < run; k += kb) {
                         kb                   = hex_smin(run - k, 32);
                         const uint32_t range = 2048u * kb - 1;
@@ -618,7 +618,7 @@ static int wm_conv_x4(struct htp_ops_context * octx, uint32_t W, uint32_t H, uin
         wm_wait(&d, w_seq);
         for (uint32_t y = 0; y <= H; ++y) {  // job y goes in, job y - 1 comes out
             if (y < H) {
-                job[y % 2] = (wx_job_t) { (__fp16 *) (prod + (size_t) (y % 2) * p_size), { WX_ROW(y - 1), WX_ROW(y), WX_ROW(y + 1) }, wb_, scales, np, wbt, cols, run };
+                job[y % 2] = (wx_job_t) { (__fp16 *) (prod + (size_t) (y % 2) * p_size), { WX_ROW(y - 1), WX_ROW(y), WX_ROW(y + 1) }, wb_, scales, np, wbt, cols, run, 3 };
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wx_job_fn, &job[y % 2]));
             }
             if (y) {
@@ -779,7 +779,7 @@ static int wm_conv_split(struct htp_ops_context * octx, uint32_t W, uint32_t H, 
         WM_LAP(2);
         for (uint32_t y = 0; y <= H; ++y) {  // job y goes in, job y - 1 comes out
             if (y < H) {
-                job[y % 2] = (wx_job_t) { (__fp16 *) (prod + (size_t) (y % 2) * p_size), { WS_ROW(y - 1), WS_ROW(y), WS_ROW(y + 1) }, wb_, scales, np, wbt, nt, ct };
+                job[y % 2] = (wx_job_t) { (__fp16 *) (prod + (size_t) (y % 2) * p_size), { WS_ROW(y - 1), WS_ROW(y), WS_ROW(y + 1) }, wb_, scales, np, wbt, nt, ct, 3 };
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wx_job_fn, &job[y % 2]));
             }
             if (y) {
@@ -815,6 +815,170 @@ static int wm_conv_split(struct htp_ops_context * octx, uint32_t W, uint32_t H, 
 #undef WS_FETCH
 #undef WS_OLD
 #undef WS_VEC
+    worker_pool_set_spin(ctx->worker_pool, 0);
+    if (!g_hmx_hold) {
+        hmx_queue_suspend(ctx->hmx_queue);
+    }
+    WM_LAP(5);
+    return 0;
+}
+
+// Nearest 2x upsampling and the 3 x 3 convolution behind it (op param [4] = 7), with bias. The pixels of a pair are equal, so for a small row s
+//   out[2 i] = S s[i] + w- (s[i - 1] - s[i])      out[2 i + 1] = S s[i] + w+ (s[i + 1] - s[i])      S = w- + w0 + w+
+// three products for two outputs, along the columns as well: 9 for 4 pixels, half of what F(4,3) along the row needs, with no factors but 1.
+// One matrix row = one pixel of the small picture. x [c, W' * H / 2], W' = W / 2 up to a multiple of 32, zeros in the padding. Weights
+// [9 c, n], inputs ordered (row S - +, column S - +, channel).
+typedef struct {
+    const HVX_Vector * m[3];  // rows y - 1, y, y + 1 of the small picture, [row tile][channel tile]; m[1] = NULL: no input row this time
+    HVX_Vector *       sums;  // [row S - +][column S - +][row tile][channel tile]
+    const HVX_Vector * prod;  // the same with output tiles, NULL = no output rows
+    HVX_Vector *       out;   // [2 rows][row tile][output tile]
+    uint32_t           wt, wo, ct, nt;  // row tiles: small, large picture
+    const HVX_Vector * bias;
+} wu_vec_t;
+
+static void wu_vec_fn(unsigned int n, unsigned int i, void * data) {
+    const wu_vec_t * a  = (const wu_vec_t *) data;
+    const uint32_t   wt = a->wt, ct = a->ct, nt = a->nt;
+    const HVX_Vector zero = Q6_V_vzero();
+#define HF(x) Q6_Vhf_equals_Vqf16(x)
+    if (a->prod) {
+        const size_t ps = (size_t) wt * nt * 16;
+        for (uint32_t u = wt * nt * i / n; u < wt * nt * (i + 1) / n; ++u) {
+            const uint32_t     x = u / nt, c = u % nt;
+            const HVX_Vector * m = a->prod + (size_t) u * 16, bias = a->bias[c];
+            HVX_Vector *       o = a->out + (size_t) (2 * x * nt + c) * 16;
+            const size_t       right = (size_t) nt * 16, below = (size_t) a->wo * nt * 16;
+            for (uint32_t t = 0; t < 16; t += 2) {  // two output vectors of each row side by side
+                HVX_Vector v[9][2], e[2][2][2];
+                _Pragma("clang loop unroll(full)") for (int k = 0; k < 9; ++k) WX_EACH(2) v[k][j] = m[k * ps + t + j];
+                WX_EACH(2) v[0][j] = Q6_Vqf16_vadd_VhfVhf(v[0][j], bias);
+                _Pragma("clang loop unroll(full)") for (int b = 0; b < 2; ++b) {
+                    WX_EACH(2) e[0][b][j] = Q6_Vqf16_vadd_Vqf16Vhf(v[0][j], v[1 + b][j]);
+                }
+                _Pragma("clang loop unroll(full)") for (int b = 1; b >= 0; --b) {
+                    HVX_Vector r[2][2];
+                    WX_EACH(2) r[0][j] = Q6_Vqf16_vadd_VhfVhf(v[3][j], v[4 + b][j]);
+                    WX_EACH(2) r[1][j] = Q6_Vqf16_vadd_VhfVhf(v[6][j], v[7 + b][j]);
+                    WX_EACH(2) e[1][b][j] = HF(Q6_Vqf16_vadd_Vqf16Vqf16(e[0][b][j], r[1][j]));
+                    WX_EACH(2) e[0][b][j] = HF(Q6_Vqf16_vadd_Vqf16Vqf16(e[0][b][j], r[0][j]));
+                }
+                HVX_Vector * q = t < 8 ? o + 2 * t : 2 * x + 1 < a->wo ? o + right + 2 * t - 16 : NULL;
+                if (q) {
+                    _Pragma("clang loop unroll(full)") for (int r = 0; r < 2; ++r) {
+                        WX_EACH(2) q[r * below + 2 * j]     = Q6_Vh_vshuffe_VhVh(e[r][1][j], e[r][0][j]);
+                        WX_EACH(2) q[r * below + 2 * j + 1] = Q6_Vh_vshuffo_VhVh(e[r][1][j], e[r][0][j]);
+                    }
+                }
+            }
+        }
+    }
+    if (a->m[1]) {
+        const size_t    ps = (size_t) wt * ct * 16;
+        const ptrdiff_t nb = (ptrdiff_t) ct * 16;
+        for (uint32_t u = wt * ct * i / n; u < wt * ct * (i + 1) / n; ++u) {
+            const uint32_t     x = u / ct;
+            const HVX_Vector * m = a->m[1] + (size_t) u * 16;
+            for (int r = 0; r < 3; ++r) {
+                const HVX_Vector * d = r ? a->m[r == 1 ? 0 : 2] + (size_t) u * 16 : NULL;
+                HVX_Vector *       o = a->sums + (size_t) (r * 3) * ps + (size_t) u * 16;
+#define M(v) (d ? HF(Q6_Vqf16_vsub_VhfVhf(d[v], m[v])) : m[v])
+                // the pixel in front of each of the two of a vector, which is also the one behind each of the vector before
+                HVX_Vector cur = M(0), front = Q6_Vh_vshuffe_VhVh(cur, x ? Q6_Vuw_vlsr_VuwR(M(15 - nb), 16) : zero);
+                for (int j = 0; j < 16; ++j) {
+                    const HVX_Vector next = j < 15 ? M(j + 1) : x + 1 < wt ? M(nb) : zero, back = Q6_Vh_vshuffe_VhVh(next, Q6_Vuw_vlsr_VuwR(cur, 16));
+                    o[j]          = cur;
+                    o[ps + j]     = HF(Q6_Vqf16_vsub_VhfVhf(front, cur));
+                    o[2 * ps + j] = HF(Q6_Vqf16_vsub_VhfVhf(back, cur));
+                    cur = next, front = back;
+                }
+#undef M
+            }
+        }
+    }
+#undef HF
+}
+
+#define WU_R 5
+static int wm_conv_up(struct htp_ops_context * octx, uint32_t W, uint32_t H, uint32_t c, uint32_t n) {
+    struct htp_context * const      ctx = octx->ctx;
+    const struct htp_tensor * const w = octx->src[0], * const x = octx->src[1], * const dst = octx->dst;
+    const uint32_t  wo = W / 32, wt = hmx_ceil_div(W, 64), ct = c / 32, nt = n / 32, h = H / 2, K = 9 * ct;
+    const size_t    row = (size_t) wt * ct * WM_TILE, p_size = (size_t) 9 * wt * nt * WM_TILE, o_row = (size_t) wo * nt * WM_TILE;
+    uint8_t *       p      = (uint8_t *) ctx->vtcm_base;
+    uint8_t * const raw    = vtcm_seq_alloc(&p, (WU_R + 1) * row);  // the last one: zeros
+    uint8_t * const sums   = vtcm_seq_alloc(&p, 2 * 9 * row);
+    __fp16 * const  wb     = (__fp16 *) vtcm_seq_alloc(&p, (size_t) nt * K * WM_TILE);
+    uint8_t * const prod   = vtcm_seq_alloc(&p, 2 * p_size);
+    uint8_t * const out    = vtcm_seq_alloc(&p, 2 * 2 * o_row);
+    __fp16 * const  scales = (__fp16 *) vtcm_seq_alloc(&p, 256);
+    HVX_Vector * const bias = (HVX_Vector *) vtcm_seq_alloc(&p, (size_t) nt * 128);
+    if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size) {
+        WM_FAIL("wm-conv: upsampling: fast memory overflow: used %zu budget %zu", (size_t) (p - (uint8_t *) ctx->vtcm_base), (size_t) ctx->vtcm_size);
+    }
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+    memset(raw + WU_R * row, 0, row);
+    for (uint32_t i = 0; i < n; ++i) {
+        ((__fp16 *) bias)[2 * i] = ((__fp16 *) bias)[2 * i + 1] = ((const __fp16 *) octx->src[2]->data)[c + i];
+    }
+    wm_dma_t d = { ctx->dma[0], 0, 0 };
+    wx_job_t job[2];
+    uint32_t in_seq[WU_R] = { 0 }, out_seq[2] = { 0, 0 };
+    worker_pool_set_spin(ctx->worker_pool, 400);
+#define WU_ROW(y)   ((const HVX_Vector *) (raw + (size_t) ((y) < h ? (y) % WU_R : WU_R) * row))  /* y = -1 wraps to a large number */
+#define WU_FETCH(y) in_seq[(y) % WU_R] = wm_push(&d, raw + (size_t) ((y) % WU_R) * row, (const uint8_t *) x->data + (size_t) (y) * row, row, row, row, 1)
+#define WU_VEC(yi, yo)                                                                                                                          \
+    do {                                                                                                                                        \
+        WM_LAP(5);                                                                                                                              \
+        if ((yi) < h) {                                                                                                                         \
+            wm_wait(&d, in_seq[hex_smin((yi) + 1, h - 1) % WU_R]);                                                                              \
+        }                                                                                                                                       \
+        if ((yo) < h) {                                                                                                                         \
+            wm_wait(&d, out_seq[(yo) % 2]);                                                                                                     \
+        }                                                                                                                                       \
+        WM_LAP(2);                                                                                                                              \
+        wu_vec_t v_ = { { WU_ROW((yi) - 1), (yi) < h ? WU_ROW(yi) : NULL, WU_ROW((yi) + 1) }, (HVX_Vector *) (sums + (size_t) ((yi) % 2) * 9 * row), \
+                        (yo) < h ? (const HVX_Vector *) (prod + (size_t) ((yo) % 2) * p_size) : NULL, (HVX_Vector *) (out + (size_t) ((yo) % 2) * 2 * o_row), \
+                        wt, wo, ct, nt, bias };                                                                                                 \
+        worker_pool_run_func(ctx->worker_pool, wu_vec_fn, &v_, octx->n_threads);                                                                \
+        WM_LAP(0);                                                                                                                              \
+    } while (0)
+    wm_lap_t = hex_get_cycles();
+    for (uint32_t y = 0; y < hex_smin(h, 2); ++y) {
+        WU_FETCH(y);
+    }
+    const uint32_t w_seq = wm_fetch_w(&d, wb, (const uint8_t *) w->data, K, 0, nt, 0, K);
+    for (uint32_t y = 2; y < hex_smin(h, 4); ++y) {
+        WU_FETCH(y);
+    }
+    WU_VEC(0, h);
+    wm_wait(&d, w_seq);
+    WM_LAP(2);
+    for (uint32_t y = 0; y <= h; ++y) {  // job y goes in, job y - 1 comes out
+        if (y < h) {
+            job[y % 2] = (wx_job_t) { (__fp16 *) (prod + (size_t) (y % 2) * p_size), { (const __fp16 *) (sums + (size_t) (y % 2) * 9 * row) }, wb, scales, 9, wt, nt, ct, 1 };
+            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(wx_job_fn, &job[y % 2]));
+        }
+        if (y) {
+            WM_LAP(5);
+            hmx_queue_pop(ctx->hmx_queue);
+            WM_LAP(3);
+        }
+        if (y || y + 1 < h) {
+            WU_VEC(y + 1, y - 1);
+        }
+        if (y) {
+            out_seq[(y - 1) % 2] = wm_push(&d, (uint8_t *) dst->data + (size_t) (2 * (y - 1)) * o_row, out + (size_t) ((y - 1) % 2) * 2 * o_row, o_row, o_row, o_row, 2);
+        }
+        if (y + 4 < h) {
+            WU_FETCH(y + 4);  // in the place of row y - 1
+        }
+    }
+    wm_drain(&d);
+    WM_LAP(2);
+#undef WU_ROW
+#undef WU_FETCH
+#undef WU_VEC
     worker_pool_set_spin(ctx->worker_pool, 0);
     if (!g_hmx_hold) {
         hmx_queue_suspend(ctx->hmx_queue);
@@ -982,6 +1146,14 @@ static int wm_conv(struct htp_ops_context * octx) {
     }
     if (octx->op_params[4] == 4) {
         return wm_repack(octx, W, H);
+    }
+    if (octx->op_params[4] == 7) {
+        const uint32_t c_ = x->ne[0], n_ = dst->ne[0];
+        if (!wm_tensor_ok(x, true, c_) || !wm_tensor_ok(dst, true, n_) || c_ % 32 || n_ % 32 || H % 2 || kt != 1 || x->ne[1] != hex_align_up(W / 2, 32) * (H / 2) || dst->ne[1] != W * H ||
+            w->ne[0] != 9 * c_ || w->ne[1] != n_ || !octx->src[2] || !octx->src[2]->data || octx->src[2]->type != HTP_TYPE_F16 || octx->src[2]->ne[0] != c_ + n_) {
+            WM_FAIL("wm-conv: upsampling: shapes do not fit: c %u n %u W %u H %u", c_, n_, W, H);
+        }
+        return octx->flags & HTP_OPFLAGS_SKIP_COMPUTE ? 0 : wm_conv_up(octx, W, H, c_, n_);
     }
     const uint32_t c = x->ne[0], n = dst->ne[0], split = octx->op_params[4] == 5 ? 3 : octx->op_params[4] == 6 ? 4 : 0;  // split: passes over the picture
     const uint32_t fast = split ? split - 2 : (uint32_t) octx->op_params[4], pics = fast == 2 ? 4 : kt, opics = fast == 2 ? 2 : 1;
