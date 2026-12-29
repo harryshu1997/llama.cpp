@@ -5,8 +5,9 @@
                                stream per variant through all 30 layers: error by layer and of the model's output
   real.py free V  BLOCKS       a run of its own in variant V: latents to lat_V.pt (errors feed into the next steps)
 Variants: residual / everything else.  ref f32/f32; r16 fp16/f32; rbf bf16/f32; p32 f32/fp16 (the phone now); p16 fp16/fp16; bfa bf16/bf16 (what the official code runs in, weights apart).
-w16 / s16: p16 with 7 block products instead of 8 in all linear layers (Winograd / Strassen form), wf / sf: in the feed-forward only (VS=p16,sf picks
-the variants of "forced"); real.py test = self-check of that product.
+w16 / s16: p16 with 7 block products instead of 8 in all linear layers (Winograd / Strassen form), wf / sf: in the feed-forward only, qf / tf: sf with every
+final sum rounded / with neighbouring tiles of rows as halves too (VS=p16,sf picks the variants of "forced"); real.py test = self-check of that product.
+OPS=1 with "forced": error of every feed-forward product alone, to ops.pt.
 "everything else fp16" = inputs and outputs of all linear layers of the block, weights fp16 in all variants.
 """
 import os, sys, types, time
@@ -54,7 +55,11 @@ H = lambda t: t.to(torch.float16).to(torch.float32)
 B = lambda t: t.to(torch.bfloat16).to(torch.float32)
 # one level of a 7-product matrix multiply, rounded as the phone would: the sums of the inputs and of the weights stored in fp16, each
 # product rounded once by the matrix unit, the final sums made in wider numbers and rounded once. form "w" Winograd, "s" Strassen
+# form "q": "s" with every one of the final sums rounded to fp16; "t": "q" with neighbouring tiles of 32 rows as the two halves (short last tile: zeros)
 def lin7(x, W, form, h, perm=None):
+    if form == "t":
+        L = x.shape[-2]; n = -(-L // 64) * 2; y = F.pad(x, (0, 0, 0, n * 32 - L)).unflatten(-2, (n // 2, 2, 32)).transpose(-4, -3).flatten(-4, -2)
+        return lin7(y, W, "q", h).unflatten(-2, (2, n // 2, 32)).transpose(-4, -3).flatten(-4, -2)[..., :L, :]
     if perm is not None: x, W = x[..., perm], W[:, perm]
     M, K, N = x.shape[-2] // 2, W.shape[1] // 2, W.shape[0] // 2; mul = lambda a, b: h(a @ b.T)
     A11, A12, A21, A22 = x[..., :M, :K], x[..., :M, K:], x[..., M:, :K], x[..., M:, K:]
@@ -66,14 +71,15 @@ def lin7(x, W, form, h, perm=None):
     else:
         M1, M2, M3, M4 = mul(h(A11 + A22), h(B11 + B22)), mul(h(A21 + A22), B11), mul(A11, h(B12 - B22)), mul(A22, h(B21 - B11))
         M5, M6, M7 = mul(h(A11 + A12), B22), mul(h(A21 - A11), h(B11 + B12)), mul(h(A12 - A22), h(B21 + B22))
-        C = (M1 + M4 - M5 + M7, M3 + M5, M2 + M4, M1 - M2 + M3 + M6)
+        r = h if form == "q" else lambda t: t
+        C = (r(r(r(M1 + M4) - M5) + M7), M3 + M5, M2 + M4, r(r(r(M1 - M2) + M3) + M6))
     return torch.cat([torch.cat([C[0], C[1]], -1), torch.cat([C[2], C[3]], -1)], -2)
 if what == "test":
     a, w = torch.randn(1, 64, 96, dtype=torch.float64), torch.randn(128, 96, dtype=torch.float64); y = a @ w.T
-    for f in "ws": print(f, "no rounding", float((lin7(a, w, f, lambda t: t) - y).norm() / y.norm()), " rounded", float((lin7(H(a.float()), H(w.float()), f, H) - y).norm() / y.norm()), " one product", float((H(H(a.float()) @ H(w.float()).T) - y).norm() / y.norm()))
+    for f in "wsqt": print(f, "no rounding", float((lin7(a, w, f, lambda t: t) - y).norm() / y.norm()), " rounded", float((lin7(H(a.float()), H(w.float()), f, H) - y).norm() / y.norm()), " one product", float((H(H(a.float()) @ H(w.float()).T) - y).norm() / y.norm()))
     sys.exit()
-VAR = dict(ref=(None, False), r16=(H, False), rbf=(B, False), p32=(None, True), p16=(H, True), bfa=(B, B), w16=(H, "w"), s16=(H, "s"), wf=(H, "wf"), sf=(H, "sf"))
-ops16 = [False]
+VAR = dict(ref=(None, False), r16=(H, False), rbf=(B, False), p32=(None, True), p16=(H, True), bfa=(B, B), w16=(H, "w"), s16=(H, "s"), wf=(H, "wf"), sf=(H, "sf"), qf=(H, "qf"), tf=(H, "tf"))
+ops16 = [False]; OPS = [] if os.environ.get('OPS') else None
 def step(b, x, v, kw):
     """one layer of variant v: the block's forward with the residual rounded after every add"""
     R, ops16[0] = VAR[v]; R = R or (lambda t: t)
@@ -104,9 +110,13 @@ for b in g.model.blocks:
                 l.weight.data = H(l.weight.data)
                 l.register_forward_pre_hook(lambda l, a: ((ops16[0] if callable(ops16[0]) else H)(a[0]),) if ops16[0] else None)
                 l.register_forward_hook(lambda l, a, o: (ops16[0] if callable(ops16[0]) else H)(o) if ops16[0] else None)
-                l.is_ffn = m is b.ffn
+                l.is_ffn = m is b.ffn; l.name = '%02d.%s' % (list(g.model.blocks).index(b), 'up' if l.weight.shape[0] > l.weight.shape[1] else 'down')
                 def f7(x, l=l, plain=l.forward):
                     f = ops16[0]
+                    if OPS is not None and not f and l.is_ffn and npass[0] in SHADOW:
+                        y, w = plain(x) - (0 if l.bias is None else l.bias), l.weight; X = H(x)
+                        OPS.append((npass[0], l.name, float(x.abs().max()), *[err(z, y) for z in (H(X @ w.T), *(H(lin7(X, w, k, H)) for k in "swqt"))]))
+                        return y if l.bias is None else y + l.bias
                     if not isinstance(f, str) or (f[1:] == "f" and not l.is_ffn) or x.shape[-2] % 2 or x.shape[-2] < 64: return plain(x)
                     y = lin7(x, l.weight, f[0], H); return y if l.bias is None else y + l.bias
                 l.forward = f7
@@ -146,8 +156,9 @@ def head(x, e):
 g.model.head.forward = head
 c = torch.load(HERE + "/cond%s.pt" % TAG); torch.manual_seed(0); noise = torch.randn(1, 16, 3 * nb, 44, 80)
 with torch.no_grad(): lat = pipe.inference(noise=noise, conditional_dict=c, return_latents=True, mode="universal")
-torch.save(lat, f"{HERE}/lat{TAG}_{mode or 'ref'}.pt")
+torch.save(lat, f"{HERE}/lat{TAG}_{mode or 'forced'}.pt")
+if OPS: torch.save(OPS, HERE + "/ops%s.pt" % TAG)
 if stats:
-    torch.save(stats, HERE + "/stats.pt"); print("largest |residual| over all passes", max(s[2] for s in stats))
+    torch.save(stats, HERE + "/stats%s.pt" % TAG); print("largest |residual| over all passes", max(s[2] for s in stats))
     print("layer | max | median rms | " + " | ".join(vs) + "   (last pass with t = 333 of the last block)")
     for s in [s for s in stats if s[0] == 4 * nb - 2]: print(s[1], "| %.1f | %.2f |" % (s[2], s[3]), " | ".join("%.2e" % q for q in s[5:]))

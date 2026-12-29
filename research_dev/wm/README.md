@@ -1403,14 +1403,30 @@ Whole model, 12 pictures of 640 x 352 per block, OnePlus 15, second block (with 
 | pictures/s, cold | 4.38 | 4.58 | |
 | transformer / decoder on the NPU / host | 2020 / 676 / 51 | 2008 / 592 / 25 | |
 | first pictures of the block after | 1791 | 1727 | |
-| without pauses, one run | not measured in the same series | 3171 (3.78 pictures/s) | |
+| without pauses (1 run / 2 runs) | 3294 (3.64 pictures/s) | 3131, 3171 (3.83, 3.78) | -4 % |
 
 One of the three "now" runs has the library before the SiLU change (2616 ms).
 
-Checks: `steps/check_convs.txt` 23/23 (before the SiLU change, not repeated yet: phone in use), `steps/check_convf.txt` 13/13 with it (`WM_CHECK=12`, error against double 1.0e-3 - 2.6e-3). 21 pictures against the fp32 decoder 64.9 -> 64.3 dB (61.9 - 68.3 per picture), 90.2 %
+Checks: `steps/check_convs.txt` 23/23, `steps/check_convf.txt` 13/13 (`WM_CHECK=12`, error against double 1.0e-3 - 2.6e-3). 21 pictures against the fp32 decoder 64.9 -> 64.3 dB (61.9 - 68.3 per picture), 90.2 %
 of the 8-bit values equal, largest step 6; rounding to 8 bits alone is 58.9 dB. Latents of the transformer: same bits as before.
 
 Tried, no gain:
 - 192 channels in vertical strips of 128 pixels, so that all outputs fit in one pass and the input is transformed once: correct, 4.9 against 5.0 ms per op. The matrix unit is the limit there, not the second transform.
 - 7 or 6 vector threads in place of 8: 96 channels 10 / 24 % slower, i.e. they are needed.
 - Not built: a and b of a residual block in one stream at 96 channels. It saves a third of the traffic, but the vector threads are right behind the bus: at most about 6 ms per latent, 0.7 % of a block (derived).
+
+## Step 36: 7 products instead of 8 in the feed-forward, error on six scenes (`res16_real.py`, server CPU; not built)
+
+Step 26 had two pictures. Now six scenes of 3 blocks with the real weights, the phone's fp16 arithmetic simulated, pictures (fp32 decoder) against the exact fp32 run, PSNR in dB:
+
+| feed-forward | block 1 | block 2 | block 3 | lower than now in block 3 |
+|---|---|---|---|---|
+| one product per output (now) | 56.2 | 49.2 | 44.9 | - |
+| 7 products, halves of the rows, final sums rounded once (`sf`) | 54.6 | 47.0 | 42.6 | 6 of 6 scenes, worst -4.2 |
+| 7 products, neighbouring tiles as halves, every sum rounded (`tf`, nearest to a kernel) | 55.8 | 47.6 | 42.4 | 4 of 6 scenes, worst -7.8 |
+
+- One product alone: error 2.5e-4 now, 5.2 - 5.8e-4 with 7 products (`sf`), 5.6 - 6.2e-4 (`tf`); Winograd's form 6.2 - 7.2e-4. At most 3.1 times the error of now in any of 600 products.
+- One whole pass on the exact run's inputs: 1.31 - 3.56e-3 now, 1.33 - 3.76e-3 (`tf`). The other roundings hide it within a pass; over the blocks the model amplifies the difference.
+- Scale: the official code's bf16 is at 33.1 / 25.6 / 16.3 and 44.1 / 35.8 / 36.2 dB (step 26), so 7 products would still be nearer to the exact model than the official precision.
+- Speed (derived, nothing built): at most 0.73 ms of a 13.2 ms layer = 3.3 % of a block. Against that: 7 weight blocks in place of 4 = +1.24 GB of memory and +41 MB of reads per layer, 0.56 ms of bus time
+  at 73 GB/s, plus the sums on the vector threads. What is left may be close to nothing.
