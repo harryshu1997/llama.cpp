@@ -10,6 +10,8 @@
 // of every frame, which correct that frame everywhere. Not the same video as "full", see README step 31.
 // WM_HIST: the pass that writes the history. "short" = it ends after 20 of the 30 layers (HN of model_export.py), "skip" = there is none: the other
 // layers' history is then what the third denoising pass left. Not the same video either, see README step 32.
+#include <future>
+
 #include "wm_decoder.h"
 
 static const int C = 16, H = 44, W = 80, F = 3, IN = 160;
@@ -21,13 +23,11 @@ static inline size_t tile_at(int row, int col, int cols) {
 
 // channels [c0, c0 + n) of the patches (2 x 2) of a picture stack p [F, n, H, W]
 static void to_tokens(__fp16 * t, const float * p, int c0, int n) {
-    for (int f = 0; f < F; f++) {
-        for (int c = 0; c < n; c++, p += H * W) {
-            for (int y = 0; y < H; y++) {
-                for (int x = 0; x < W; x++) {
-                    t[tile_at(f * 880 + y / 2 * 40 + x / 2, (c0 + c) * 4 + y % 2 * 2 + x % 2, IN)] = (__fp16) p[y * W + x];
-                }
-            }
+    for (int r = 0; r < F * 880; r++) {
+        for (int c = 0; c < n; c++) {
+            const float * q = p + (size_t) (r / 880 * n + c) * H * W + (size_t) (r % 880 / 40 * 2) * W + r % 40 * 2;
+            __fp16 *      o = t + tile_at(r, (c0 + c) * 4, IN);
+            o[0] = (__fp16) q[0], o[2] = (__fp16) q[1], o[4] = (__fp16) q[W], o[6] = (__fp16) q[W + 1];
         }
     }
 }
@@ -87,9 +87,11 @@ int main(int argc, char ** argv) {
     mask_b = mask;
     blur(mask_b.data(), 1, tmp.data());
     if (argc > 3) { blocks = std::min(blocks, atoi(argv[3])); }
-    std::vector<float> h(3 * LAT + (size_t) F * 20 * H * W), x(LAT), out;  // three draws of noise, conditions
-    std::vector<char>  tab(dyn);
+    std::vector<float> h(3 * LAT + (size_t) F * 20 * H * W), h2(h.size()), x(LAT), out;  // three draws of noise, conditions
+    std::vector<char>  tab(dyn), tab2(dyn);
     std::ifstream      hf(dir + "/host.bin", std::ios::binary);
+    const auto         read_next = [&] { return hf.read((char *) h2.data(), (std::streamsize) (h2.size() * 4)) && hf.read(tab2.data(), (std::streamsize) dyn); };
+    std::future<bool>  next      = std::async(std::launch::async, read_next);  // while the NPU works on the block before
     std::map<std::string, std::vector<std::string>> dump;  // "PASS:OP" -> tensors
     if (const char * e = getenv("WM_DUMP")) {
         std::istringstream is(e);
@@ -104,7 +106,9 @@ int main(int argc, char ** argv) {
     for (int b = 0; b < blocks; b++) {
         double tb = now_ms(), slept = 0, npu = 0, dec_in = 0, dec_npu = 0, dec_out = 0, first = 0;
         int    pics = 0;
-        if (!hf.read((char *) h.data(), (std::streamsize) (h.size() * 4)) || !hf.read(tab.data(), (std::streamsize) dyn)) { fail("host.bin"); }
+        if (!next.get()) { fail("host.bin"); }
+        h.swap(h2), tab.swap(tab2);
+        if (b + 1 < blocks) { next = std::async(std::launch::async, read_next); }
         for (auto & n : m.order) {
             if (m.parent[n] == "D") { ggml_backend_tensor_set(m.t[n], tab.data() + m.off[n], 0, ggml_nbytes(m.t[n])); }
         }
@@ -175,10 +179,15 @@ int main(int argc, char ** argv) {
                 const __fp16 * o = (const __fp16 *) m.t["out"]->data;
                 const float    s = (float) sigma[t], s1 = (float) sigma[t + 1];
                 const float *  z = h.data() + (size_t) (t + 1) * LAT;
-                for (size_t i = 0; i < LAT; i++) {
-                    const int xx = i % W, y = i / W % H, c = i / (W * H) % C, f = i / (W * H * C);
-                    const float x0 = x[i] - s * (float) o[tile_at(f * 880 + y / 2 * 40 + xx / 2, (y % 2 * 2 + xx % 2) * C + c, 64)];
-                    x[i] = t < 2 ? (1 - s1) * x0 + s1 * z[i] : x0;
+                for (int r = 0; r < F * 880; r++) {
+                    for (int j = 0; j < 4; j++) {
+                        const __fp16 * v = o + tile_at(r, j * C, 64);
+                        size_t         i = ((size_t) (r / 880 * C) * H + r % 880 / 40 * 2 + j / 2) * W + r % 40 * 2 + j % 2;
+                        for (int c = 0; c < C; c++, i += H * W) {
+                            const float x0 = x[i] - s * (float) v[2 * c];
+                            x[i]           = t < 2 ? (1 - s1) * x0 + s1 * z[i] : x0;
+                        }
+                    }
                 }
                 if (t == 2) { out.insert(out.end(), x.begin(), x.end()); }
             }
