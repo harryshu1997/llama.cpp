@@ -7,7 +7,7 @@ the stand-alone GPU kernels. Results: claude-scratch/wm-models/RESULTS_models_op
   `fa-look.h` / `fa-softmax-tile.h` = attention variants.
 - `wm_layer.cpp`: replays a step file on the NPU (or with WM_BACKEND=GPUOpenCL on the GPU), one STEP line per step.
 - `steps/`: one transformer layer of Matrix-Game 2.0 (`mg2_*`) and Waypoint-1.5 (`waypoint_*`).
-  Current version (start here): `mg2_fuse13.txt` (fp16 residual, step 21; decided by the user on 2026-12-28) and
+  Current version (start here): `mg2_fuse14.txt` (fp16 residual, step 21, decided by the user on 2026-12-28; block sizes of step 27) and
   `waypoint_layer1.txt` (fp32 residual). Matrix-Game with the fp32 residual: `mg2_fuse12.txt`. Before a new model gets the
   fp16 residual, measure its largest residual value (fp16 ends at 65,504; Matrix-Game: 1,072).
 - `gpu/clmm.c`: stand-alone tiled fp16 matmul on the GPU; `gpu/shmem.cpp`: NPU + GPU on one shared buffer.
@@ -820,7 +820,7 @@ of cooperative matrices are refused (-13).
 
 Back to back (heat) not measured for one copy; step 19 with two copies lost after 10 s and this GPU part is no faster.
 
-## Step 21: residual stream in fp16 (`mg2_fuse13.txt`, the default since 2026-12-28; changes the output)
+## Step 21: residual stream in fp16 (`mg2_fuse13.txt`, the default from 2026-12-28 until step 27; changes the output)
 
 Chosen by the user after this test. The fp32 form stays as `steps/mg2_fuse12.txt`. Why not bf16 (the official code's
 type): the same bytes, 5 - 8 times the error, and the matrix unit has fp16 instructions only. Kernel: layout bits 128 + 4 + 16 add an fp16 residual in tile order to
@@ -1062,3 +1062,46 @@ So only for up and down. One pass on the exact run's inputs: 1.7e-3 now, 1.7 - 2
 
 **8 bit.** The matrix unit needs the same 4.98 cycles per 2 KB of activations for ub x b and f8 x f8, twice the products per cycle (rate
 only: the 64 x 32 tile was assumed, values not checked). That changes the output; its error in the model was not measured.
+
+## Step 27: fp16 towards its floor: the matrix unit's idle time from 1.55 to 0.48 ms per layer (`mg2_fuse14.txt`, the default now)
+
+No change of the bit width. Accounting from the event trace (`GGML_HEXAGON_PROFILE=3 GGML_HEXAGON_OPTRACE=16000`, 8 cold passes, medians, us). Floor =
+4.93 cycles per pair of 2 KB tiles; idle = the matrix unit has no job.
+
+| op | step 26 | now | floor | busy now | idle now | what changed |
+|---|---|---|---|---|---|---|
+| q, k, v | 1629 | 1507 | 1389 | 1489 | 16 | transposed k tiles leave through the transfer engine, no norm next to them |
+| self-attention | 3908 | 3800 | 3184 | 3742 | 56 | block search, cache flush and unit hand-back gone |
+| o, xo | 668, 661 | 544, 544 | 463 | 495 | 48 | weights stay in fast memory, second input buffer, residual added in the matrix unit |
+| xq | 576 | 530 | 463 | 507 | 25 | weights stay, norm of the next block in the background |
+| cross-attention | 508 | 349 | 173 | 221 | 132 | all keys in one block |
+| up + GELU | 2985 | 2964 | 2702 | 2842 | 121 | first block handed over row tile by row tile |
+| down | 3221 | 2974 | 2702 | 2940 | 33 | residual in the matrix unit, input fetched in shares |
+| sum | 14158 | 13212 | 11539 | 12733 | 479 | |
+
+Cold, alternating, 4 runs each, one graph per layer: 14.13 (13.93 - 14.13) -> 13.29 ms (13.29 - 13.29), -6.0 %. Waypoint layer 1.64 -> 1.64 (bound by the bus).
+
+What is in the kernels:
+- `main.c`: an op whose tensors all went through the transfer engine leaves nothing in the cache, so its output is not flushed (`g_op_direct`; the first such op
+  after one that used the cache still flushes). Between ops of our kernels in one graph the matrix unit stays with its thread (`op_keeps_hmx`).
+- `wm-linear.h`: weights that fit whole beside the row buffers are read once (`w_keep`; o read its 4.7 MB two or three times and was at the limit of the bus);
+  a tile-order input has a second buffer, filled in shares with every job (`ahead`; in one piece it held up the weights queued behind it); an fp16 residual is a
+  second product with the unit matrix inside the job (`res_mx`); the first block's rows are handed over as they arrive (`wm_ready`); the output buffers wait for their
+  last store explicitly (`o_seq`).
+- `worker-pool`: `worker_pool_start` / `worker_pool_finish`, jobs on the vector threads while the caller goes on.
+- `fa-look.h`: one key block per group (Bc >= keys), used by the cross-attention.
+
+Accuracy. The residual is rounded once instead of twice. Against double, every 97th row (`WM_CHECK=9` prints it): o 2.95e-4 -> 2.08e-4 = the best fp16 can do,
+down 4.93e-4 -> 4.38e-4. Cross-attention in one block against exact arithmetic, 378 rows: 8.5e-4 -> 7.4e-4. The Matrix-Game decoder uses the new residual form too:
+65.0 dB against fp32 as before, worst picture 62.9 -> 63.0. Everything else has the same bits as step 26: with the new residual form switched off the 8 outputs of the
+layer (former block sizes) and the 21 decoded pictures are identical; Waypoint identical. `WM_CHECK=9` 8 of 8, `10` 6 of 6, `11` 10 of 10, `12` 13 of 13.
+
+Two traps:
+- A store nobody waited for (one key block, last group) left one transfer in the queue. Every later op then waited for the wrong transfer and computed on data that
+  had not arrived: faster and wrong. Step-by-step comparison did not show it. `WM_DUMP` with `WM_ONE=1` now runs all steps as one graph twice, every output in memory of its own.
+- Buffers the matrix unit reads must start on 2 KB: the low address bits are an offset inside the tile (the residual behind the 256 bytes of scales was read shifted).
+
+What is left, 1.67 ms: 1.19 ms the matrix unit is busy but below its rate (self-attention 0.56, down 0.24, up 0.14, q k v 0.10; the first jobs' wait for their rows is
+in it), 0.48 ms idle (cross-attention 0.13: its softmax takes longer than its products; up 0.12: GELU and norm share the vector threads).
+Decoder, latents 2 - 4, 3 cold runs each, alternating: 695 (688 - 698) -> 690 ms (686 - 694), no more than the drift between runs.
+Not measured: long runs.

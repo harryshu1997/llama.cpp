@@ -200,6 +200,34 @@ void worker_pool_release(worker_pool_context_t * context) {
 }
 
 // run jobs
+// hands jobs 1 .. n - 1 of me->job to the workers
+static void worker_pool_dispatch(worker_pool_t * me, unsigned int n) {
+    atomic_store(&me->next_job, 1);
+    atomic_store(&me->n_jobs, n);
+    atomic_store(&me->n_pending, n - 1);
+
+    // wake up workers, unless enough of them are awake (polling, or between a job and the wait)
+    atomic_fetch_add(&me->seqn, 1);
+    if (me->n_threads - atomic_load(&me->n_asleep) < n - 1) {
+        qurt_futex_wake(&me->seqn, n - 1);
+    }
+}
+
+void worker_pool_start(worker_pool_context_t context, worker_callback_t func, void * data, unsigned int n) {
+    worker_pool_t * me = (worker_pool_t *) context;
+    for (unsigned int i = 1; i < n; i++) {
+        me->job[i].func = func;
+        me->job[i].data = data;
+    }
+    worker_pool_dispatch(me, n);
+}
+
+void worker_pool_finish(worker_pool_context_t context) {
+    worker_pool_t * me = (worker_pool_t *) context;
+    while (atomic_load(&me->n_pending))
+        ;
+}
+
 AEEResult worker_pool_run_jobs(worker_pool_context_t context, worker_pool_job_t * job, unsigned int n) {
     worker_pool_t * me = (worker_pool_t *) context;
     if (NULL == me) {
@@ -215,15 +243,7 @@ AEEResult worker_pool_run_jobs(worker_pool_context_t context, worker_pool_job_t 
     memcpy(me->job, job, sizeof(worker_pool_job_t) * n);
 
     if (n > 1) {
-        atomic_store(&me->next_job, 1);
-        atomic_store(&me->n_jobs, n);
-        atomic_store(&me->n_pending, n - 1);
-
-        // wake up workers, unless enough of them are awake (polling, or between a job and the wait)
-        atomic_fetch_add(&me->seqn, 1);
-        if (me->n_threads - atomic_load(&me->n_asleep) < n - 1) {
-            qurt_futex_wake(&me->seqn, n - 1);
-        }
+        worker_pool_dispatch(me, n);
     }
 
     // main thread runs job #0

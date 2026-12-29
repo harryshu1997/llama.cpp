@@ -25,7 +25,7 @@
 // WM_LAYERS=N: the step file is run as N layers in a row; every layer has f16 inputs (weights, history keys and values)
 // of its own in a buffer of its own, the f32 inputs (activations) are shared: the memory and the weight stream of a whole
 // model pass. Prints MEM lines (buffer sizes, process memory).
-// WM_DUMP=PREFIX: run one pass and write the first WM_DUMP_N (default 4M) values of every step's output to PREFIX_<step>.bin, then exit
+// WM_DUMP=PREFIX: run one pass and write the first WM_DUMP_N (default 4M) values of every step's output to PREFIX_<step>.bin, then exit (with WM_ONE: after two passes as one graph)
 // (output comparison between backends: the inputs are the same numbers in every build of this driver).
 // WM_WFILE=PATH: every f16 input takes its values from that raw little-endian fp16 file (memory order): real weights.
 #include "ggml.h"
@@ -214,6 +214,9 @@ int main(int argc, char ** argv) {
         gbytes[grp[kv.first]] += GGML_PAD(ggml_nbytes(kv.second), pad);
     }
     const int check = getenv("WM_CHECK") ? atoi(getenv("WM_CHECK")) : 0;
+    if (getenv("WM_DUMP") && getenv("WM_ONE")) {
+        own.assign(outs.size(), true);  // read after the whole graph has run
+    }
     size_t shared_out = 0;  // check 2 and linked outputs: side by side; the other outputs share one region at the start
     for (size_t i = 0; i < outs.size(); i++) {
         if (check == 2 || own[i]) {
@@ -1103,6 +1106,38 @@ int main(int argc, char ** argv) {
                     err += e * e, ref += t * t, least += l * l, nd += h != g;
                 }
             }
+            if ((outs[i + 1]->op_params[8] & (2 | 128 | 256)) == (2 | 128)) {  // every 97th row of x W + residual in double: which form is closer
+                ggml_tensor *            tw = outs[i + 1]->src[0], * tx = outs[i + 1]->src[1], * tr = outs[i + 1]->src[2];
+                const int64_t            K = tw->ne[0];
+                std::vector<ggml_fp16_t> w(ggml_nelements(tw)), x(ggml_nelements(tx)), q(ggml_nelements(tr));
+                ggml_backend_tensor_get(tw, w.data(), 0, w.size() * 2);
+                ggml_backend_tensor_get(tx, x.data(), 0, x.size() * 2);
+                ggml_backend_tensor_get(tr, q.data(), 0, q.size() * 2);
+                std::vector<float> wf(w.size()), xf(K);
+                for (int64_t c = 0; c < n; c++) {
+                    for (int64_t k = 0; k < K; k++) {
+                        wf[c * K + k] = ggml_fp16_to_fp32(w[tile_at_w(c, k, K)]);
+                    }
+                }
+                double e1 = 0, e2 = 0, e3 = 0, sq = 0, sr = 0;
+                for (int64_t r = 0; r < m; r += 97) {
+                    for (int64_t k = 0; k < K; k++) {
+                        xf[k] = ggml_fp16_to_fp32(x[at(r, k, K)]);
+                    }
+                    for (int64_t c = 0; c < n; c++) {
+                        double t = 0;
+                        for (int64_t k = 0; k < K; k++) {
+                            t += (double) xf[k] * wf[c * K + k];
+                        }
+                        const double res = ggml_fp16_to_fp32(q[at(r, c, n)]), v = t + res;
+                        const double o1 = tiles ? ggml_fp16_to_fp32(((ggml_fp16_t *) y.data())[at(r, c, n)]) : ((float *) y.data())[r * n + c];
+                        const double o2 = ggml_fp16_to_fp32(z[at(r, c, n)]), o3 = ggml_fp16_to_fp32(ggml_fp32_to_fp16((float) v));
+                        e1 += (o1 - v) * (o1 - v), e2 += (o2 - v) * (o2 - v), e3 += (o3 - v) * (o3 - v), sq += v * v, sr += res * res;
+                    }
+                }
+                printf("EXACT %s: error f32 form %.3g, fp16 form %.3g, best possible in fp16 %.3g; residual %.3g of the rms\n", steps[i + 1].name.c_str(), sqrt(e1 / sq),
+                       sqrt(e2 / sq), sqrt(e3 / sq), sqrt(sr / sq));
+            }
             const bool ok = ref > 0 && err == err && sqrt(err / ref) < 1e-3;  // rms error, relative; one fp16 rounding is 2e-4
             bad += !ok;
             printf("CHECK %s vs %s: %lld values, error %.3g (one fp16 rounding: %.3g), %.2f %% of the values are not the nearest fp16 value: %s\n", steps[i + 1].name.c_str(),
@@ -1137,11 +1172,25 @@ int main(int argc, char ** argv) {
 
     if (const char * dump = getenv("WM_DUMP")) {  // one pass; the first WM_DUMP_N (default 4M) values of every step's output go to WM_DUMP_<step>.bin (raw, the output's type)
         const size_t cap = getenv("WM_DUMP_N") ? (size_t) atoll(getenv("WM_DUMP_N")) : ((size_t) 4 << 20);
+        const bool   one = getenv("WM_ONE");  // all steps as one graph, twice: what an op leaves behind for the next one shows here only
+        if (one) {
+            ggml_cgraph * all = ggml_new_graph_custom(ctx, steps.size() * 8, false);
+            for (ggml_tensor * o : outs) {
+                ggml_build_forward_expand(all, o);
+            }
+            for (int rep = 0; rep < 2; rep++) {
+                if (ggml_backend_graph_compute(be, all) != GGML_STATUS_SUCCESS) {
+                    fprintf(stderr, "the one-graph pass failed\n");
+                    return 6;
+                }
+                ggml_backend_synchronize(be);
+            }
+        }
         for (size_t i = 0, o = 0; i < steps.size(); i++) {
             if (!steps[i].gf) {
                 continue;
             }
-            if (ggml_backend_graph_compute(be, steps[i].gf) != GGML_STATUS_SUCCESS) {
+            if (!one && ggml_backend_graph_compute(be, steps[i].gf) != GGML_STATUS_SUCCESS) {
                 fprintf(stderr, "step %s failed\n", steps[i].name.c_str());
                 return 6;
             }

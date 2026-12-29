@@ -46,6 +46,11 @@ WORKERPOOL_API AEEResult worker_pool_run_func(worker_pool_context_t context,
                                               void *                data,
                                               unsigned int          n);
 
+// Jobs 1 .. n - 1 of func on the workers while the caller goes on (there is no job 0); data stays valid, and no other
+// worker_pool_run_* call is made, until worker_pool_finish has returned.
+WORKERPOOL_API void worker_pool_start(worker_pool_context_t context, worker_callback_t func, void * data, unsigned int n);
+WORKERPOOL_API void worker_pool_finish(worker_pool_context_t context);
+
 WORKERPOOL_API void worker_pool_set_spin(worker_pool_context_t context, unsigned int polls);
 WORKERPOOL_API AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio);
 WORKERPOOL_API AEEResult worker_pool_get_thread_priority(worker_pool_context_t context, unsigned int * prio);

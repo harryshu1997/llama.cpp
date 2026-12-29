@@ -375,22 +375,24 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     const uint32_t G = neq2 / n_kv_heads, n_threads = octx->n_threads;
 
     size_t Br, Bc;
-    // tile-order rows are padded to 32: without the rounding 2,640 rows became a block of 2,624 and one of 16
-    if (fa_look_find_chunk_size(&Br, &Bc, G, DK, DV, tio ? hex_align_up(neq1, 32) : neq1, nek1, ctx->vtcm_size) != 0) {
-        return -1;
-    }
     const bool   fused   = octx->op_params[8] >= 11;  // variant 11: softmax and both packs in one worker dispatch
+    // variant 37: one pipeline across heads and query blocks (below); needs the tile-order sources of one batch entry
+    const bool   pipe    = octx->op_params[8] >= 37 && octx->op_params[8] <= 45 && neq3 == 1;  // 38 - 45: timing probes
     const size_t br_want = (size_t) octx->op_params[12], bc_want = (size_t) octx->op_params[13];
-    if (br_want && bc_want && br_want % hmx_ceil_div(HMX_FP16_TILE_N_ROWS, G) == 0 && bc_want % 64 == 0 && bc_want < nek1 &&
+    const bool   one_blk = pipe && bc_want >= nek1 && br_want && hmx_ceil_div(neq1, br_want) * n_kv_heads > 1;  // all keys in one block
+    if (br_want && bc_want && br_want % hmx_ceil_div(HMX_FP16_TILE_N_ROWS, G) == 0 && bc_want % 64 == 0 && (bc_want < nek1 || one_blk) &&
         (octx->op_params[8] >= 37 ? fa_look_pipe_usage(G, DK, DV, br_want, bc_want) : fa_look_vtcm_usage(G, DK, DV, br_want, bc_want)) <= ctx->vtcm_size) {
         Br = br_want;
         Bc = bc_want;
+    // tile-order rows are padded to 32: without the rounding 2,640 rows became a block of 2,624 and one of 16
+    } else if (fa_look_find_chunk_size(&Br, &Bc, G, DK, DV, tio ? hex_align_up(neq1, 32) : neq1, nek1, ctx->vtcm_size) != 0) {
+        return -1;
     }
     const size_t   g_br  = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
     const uint32_t n_blk = (nek1 + Bc - 1) / Bc;
     const uint32_t mask_h = tio && octx->op_params[15] > 1 ? (uint32_t) octx->op_params[15] : 0;  // 1 = byte counts in the profile (main.c)
     // every row needs a visible key in the first key block: a block of hidden keys only would give P = 1 there
-    if (n_blk < 2 || (tio && Br % 32) || (mask_h && (mask_h % 32 || neq1 % 64 || mask_h >= Bc))) {
+    if ((n_blk < 2 && !one_blk) || (tio && Br % 32) || (mask_h && (mask_h % 32 || neq1 % 64 || mask_h >= Bc))) {
         return -1;
     }
 
@@ -430,8 +432,6 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     const size_t d_tile_bytes      = hex_align_up(g_br * HMX_FP16_TILE_N_COLS * sizeof(__fp16), 4096);
     const size_t col_vec_bytes     = hex_align_up(g_br * sizeof(__fp16), 256);
 
-    // variant 37: one pipeline across heads and query blocks (below); needs the tile-order sources of one batch entry
-    const bool pipe = octx->op_params[8] >= 37 && octx->op_params[8] <= 45 && neq3 == 1;  // 38 - 45: timing probes
     uint8_t * vtcm_cur = ctx->vtcm_base;
     __fp16 *  o_tiles[2], *k_tiles[2], *sp_tiles[2], *d_tiles[2], *q_buf[2];
     factx.vtcm_q_tiles = q_buf[0] = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, q_tile_bytes);
@@ -553,17 +553,22 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
         hmx_queue_push(hq, hmx_queue_make_desc(fa_look_qk_worker, j_));                      \
     } while (0)
 
+        const uint32_t u_1 = 1 / n_blk, b_1 = 1 % n_blk;  // block 1: of the first group, or the second group when all keys are one block
         PG_Q_FETCH(0);
-        for (uint32_t h = 0; h < G; ++h) {
+        PG_K_FETCH(0, 0, 0);
+        for (uint32_t h = 0; h < G + 1; ++h) {
             dma_queue_pop(dma);
         }
-        FA_LAP(0);
-        PG_K_FETCH(0, 0, 0);
-        PG_K_FETCH(0, 1, 1);
-        dma_queue_pop(dma);
-        dma_queue_pop(dma);
         PG_PUSH_QK(0, 0, 0);
-        PG_PUSH_QK(0, 1, 1);
+        FA_LAP(0);
+        if (u_1) {
+            PG_Q_FETCH(1);
+        }
+        PG_K_FETCH(u_1, b_1, 1);
+        for (uint32_t h = 0; h < (u_1 ? G : 0) + 1; ++h) {
+            dma_queue_pop(dma);
+        }
+        PG_PUSH_QK(u_1, b_1, 1);
         FA_LAP(2);
         uint32_t n_store = 0;  // stores of the group before that are still in flight (o_spare)
         for (uint32_t g = 0; g < n_g; ++g) {
@@ -682,7 +687,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                 // O = diag(1/l) @ O of this group, queued behind its last update: o_tiles[(g + 1) & 1] -> o_tiles[g & 1]
                 factx.vtcm_d_tiles = d_fin;
                 fa_build_d_diag_inv_l(&factx, n_row_tiles, 0);
-                on_job.o_prev           = o_tiles[(g + 1) & 1];
+                on_job.o_prev           = ou->o_curr;  // o_tiles[(g + 1) & 1], or the spare when the group is one block
                 on_job.o_curr           = o_tiles[g & 1];
                 on_job.d_tiles          = d_fin;
                 on_job.hmx_scales       = factx.vtcm_hmx_scales_id;
@@ -700,6 +705,9 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
                 hmx_queue_pop(hq);  // OU(g - 1)
             }
             FA_LAP(4);
+        }
+        for (; n_store; --n_store) {
+            dma_queue_pop(dma);  // one key block per group: the last block queued the stores of the group before
         }
         {
             const uint32_t       u_l = n_g / n_blk - 1;
@@ -1116,6 +1124,8 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     if (!g_hmx_hold) {
         hmx_queue_suspend(hq);
     }
+    extern int g_op_direct;
+    g_op_direct = pipe && tio;  // Q, K, V in and O out through the transfer engine
     g_fa_ph[1] = g_look_mx_busy;  // slot 1 in this path: cycles the matrix unit was busy (fetch waits are inside slots 2 and 3)
     g_fa_ph[7] = ((uint64_t) (((uint32_t) factx.variant << 28) | (factx.n_threads << 24) | ((uint32_t) Br << 12) | (uint32_t) (Bc / 32))) << 4;
     return HTP_STATUS_OK;

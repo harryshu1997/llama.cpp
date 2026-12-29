@@ -40,7 +40,8 @@ uint64_t        g_tb[3];  // byte counters, see hex-dma.h
 // level as in fa_power_knobs, [15] = run the op this many times on the NPU (heat runs longer than one graph allows).
 int g_mm_act;  // op_params[6]: 1 = the linear layer's output store also applies the squared ReLU; 2 = GELU, 3 = SiLU (wm-linear.h, tile-order output)
 float g_mm_norm_eps;  // > 0: the f32 -> fp16 input conversion applies RMS norm to every row with this epsilon (wm-linear.h, layout bit 256)
-int g_hmx_hold;  // wm_layer (wm-linear.h): between the stages of one op the matrix unit stays with its queue thread
+int g_hmx_hold;  // the matrix unit stays with its queue thread: between the stages of wm_layer and between ops of our kernels (htp_packet_callback)
+int g_op_direct;  // set by a kernel that moved all tensor data through the transfer engine, which bypasses the cache
 ptrdiff_t g_mm_res;  // bytes from an f32 output vector to the residual vector the store adds to it (wm-linear.h, layout bit 128), 0 = none
 int g_mm_og;  // op_params[7]: row pairs per pass of the linear layer's output store (hmx-mm-kernels-tiled.h), 0 or 1 = stock loop
 int g_mm_mc, g_mm_nc, g_mm_abl, g_mm_ks;  // g_mm_ks = op_params[9]: depth slabs of the linear layer (matmul-ops.c), 0 or 1 = stock kernel
@@ -1153,7 +1154,12 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, u
             dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3]);
     }
 
+    // Direct ops leave nothing in the cache, so their output needs no flush, unless an op before them went through the
+    // cache and may have left lines of the same memory there (a small output flushes only itself).
+    static bool cached = true;
+    g_op_direct = 0;
     int status = execute_op(octx);
+    cached |= !g_op_direct || status != HTP_STATUS_OK;
 
     octx->src0_spad.src = NULL;
     octx->src1_spad.src = NULL;
@@ -1165,7 +1171,10 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, u
     for (uint32_t i = 0; i < HTP_OP_MAX_OUTPUTS; i++) {
         if (octx->dsts[i]) {
             struct htp_tensor *dst = (struct htp_tensor *)octx->dsts[i];
-            hex_l2flush((void *) dst->data, dst->size);
+            if (cached) {
+                hex_l2flush((void *) dst->data, dst->size);
+                cached = dst->size <= HEX_L2_FLUSH_SIZE;  // above it the whole cache was invalidated
+            }
             dst->flags |= HTP_TENSOR_FLUSHED;
 
             FARF(HIGH, "post-dst[%u] #%u: data %p size %u : %u:%u:%u:%u", i, op->dst[i], (void*) dst->data, dst->size,
@@ -1174,6 +1183,12 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, u
     }
 
     return status;
+}
+
+// Ops of our tile-order kernels, which hand their matrix products to the queue thread and nothing else to the matrix unit
+static inline bool op_keeps_hmx(const struct htp_op_desc * op) {
+    return (op->opcode == HTP_OP_MUL_MAT && (op->params[8] & (1 | 2048))) ||
+           (op->opcode == HTP_OP_FLASH_ATTN_EXT && op->params[8] >= 37 && op->params[8] <= 45);
 }
 
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
@@ -1285,6 +1300,7 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
             const uint64_t gov_q0 = HAP_perf_get_qtimer_count(), gov_c0 = hex_get_cycles();
             g_tb[0] = g_tb[1] = g_tb[2] = 0;
             memset(g_wm_ph, 0, sizeof(g_wm_ph));
+            g_hmx_hold = i + 1 < n_ops && op_keeps_hmx(&ops[i]) && op_keeps_hmx(&ops[i + 1]);
             op_status = proc_op_req(octx, tens, i, &ops[i]);
             for (int rep = 1; ops[i].opcode != HTP_OP_FLASH_ATTN_EXT && rep < ops[i].params[15] && op_status == HTP_STATUS_OK; rep++) {
                 op_status = proc_op_req(octx, tens, i, &ops[i]);
@@ -1311,6 +1327,10 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
             }
 
             if (op_status != HTP_STATUS_OK) {
+                if (g_hmx_hold) {
+                    g_hmx_hold = 0;
+                    hmx_queue_suspend(ctx->hmx_queue);
+                }
                 break;
             }
 
