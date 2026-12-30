@@ -1606,6 +1606,9 @@ products because it is the same hardware. It has no shift of the running sum, so
   (PSNR of the pictures by block: 27.1 / 19.7 / 18.8 other noise, 31.1 / 23.8 / 21.8 all 4 bit; 29.0 / 26.5 / 22.2 against 31.4 / 26.8 / 23.8). Sideways motion of the camera: 0.1 - 0.2 pixels per 4 pictures off in three scenes;
   the painting (scene 0000) 11.3 off (total 129 pixels against 66), there bf16 is 5.3 off too (109).
 - 9 blocks (105 pictures), scene 0000: all 4 bit stays clean, block 9 against fp16: sharpness 19.8 / 20.5, contrast 73.6 / 74.4, mean 161.5 / 154.0, same way of the camera; what newly comes into view differs, as it does between fp16 and mixed 8 bit.
+- The same with scenes 0005 and 0009 and with all 8 bit: no wear in 105 pictures in any of the three scenes, same way of the camera, new content differs in every variant. Sharpness in block 9, scenes 0000 / 0005 / 0009:
+  fp16 20.5 / 14.1 / 9.2, mixed 19.8 / 14.3 / 9.5, all 8 bit 19.6 / 14.9 / 9.2, all 4 bit 19.8 / 14.5 / 9.6.
+- Transformer in these runs without pauses, block 9, ms: fp16 2788 / 3302 / 3109, mixed 2461 / 2839 / 2755, all 8 bit 2260 / 2071 / 2056 (one run each, battery 36 - 38 C at the start): warm, all 8 bit is 1.2 - 1.6x as fast as fp16, cold 1.3x.
 - So 4 bit in all linear layers passes for the eye and fails the bar "nearer to fp32 than bf16". Speed of a real 4-bit kernel: not measured; at most about 180 ms per block less than all 8 bit (vector threads become the limit),
   5.4 -> 5.9 pictures/s (derived).
 
