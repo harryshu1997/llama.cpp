@@ -1,0 +1,87 @@
+// convw.comp: causal 3 x 3 x 3 convolution with a third of the products, two output pictures at once: F(4,3) along the picture row, F(2,3) in time
+// (the transforms of htp/wm-conv.h, op param 4 = 2). Three stages over a stripe of R rows; everything between them stays in the GPU's on-chip memory:
+//   STAGE 0  4 input pictures -> 24 transformed ones  u[time point 4][row point 6][R + 2][W / 4 blocks][C]
+//   STAGE 1  a matrix product for each of the 24       m[4][6][R][W / 4][N]
+//   STAGE 2  back to 2 output pictures
+// Work inside one shader instead (transform, products and shared memory together) is 4 times slower than STAGE 0 - 2 are apart.
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+layout(push_constant) uniform P { uint W; uint H; uint C; uint N; uint R; uint y0; uint om; float sc; } p;   // om: where m starts on chip, in vec4; sc: undoes the scale of the weights
+#define F float16_t
+#define V f16vec4
+#if STAGE == 0
+layout(local_size_x = 8, local_size_y = 8) in;                    // 4 channels, block, row
+layout(set = 0, binding = 0) readonly buffer BA { V a[]; };       // [picture 4][H][W][C]
+layout(set = 0, binding = 3) writeonly buffer BU { V u[]; };
+void main() {
+    const uint C4 = p.C / 4, q = gl_GlobalInvocationID.x, k = gl_GlobalInvocationID.y, r = gl_GlobalInvocationID.z, y = p.y0 + r - 1;  // y wraps above the picture
+    const uint row = (min(y, p.H - 1) * p.W + 4 * k) * C4 + q, pic = p.H * p.W * C4;
+    const F in_y = y < p.H ? F(1) : F(0), in_l = k > 0 ? in_y : F(0), in_r = 4 * k + 4 < p.W ? in_y : F(0);
+    V x[4][6];
+    [[unroll]] for (uint t = 0; t < 4; t++) {
+        x[t][0] = a[t * pic + row - (k > 0 ? C4 : 0)] * in_l;
+        [[unroll]] for (uint i = 0; i < 4; i++) x[t][i + 1] = a[t * pic + row + i * C4] * in_y;
+        x[t][5] = a[t * pic + row + (4 * k + 4 < p.W ? 4 : 3) * C4] * in_r;
+    }
+    const uint pt = (p.R + 2) * (p.W / 4) * C4, to = (r * (p.W / 4) + k) * C4 + q;
+    [[unroll]] for (uint t = 0; t < 4; t++) {
+        V z[6];
+        [[unroll]] for (uint i = 0; i < 6; i++) z[i] = t == 0 ? x[0][i] - x[2][i] : t == 1 ? x[1][i] + x[2][i] : t == 2 ? x[2][i] - x[1][i] : x[1][i] - x[3][i];
+        const V e = z[4] - z[2] * F(4), o = z[3] - z[1] * F(4), g = z[4] - z[2], h = (z[3] - z[1]) * F(2);
+        const uint at = t * 6 * pt + to;
+        u[at] = z[0] * F(4) - z[2] * F(5) + z[4]; u[at + pt] = e + o; u[at + 2 * pt] = e - o; u[at + 3 * pt] = g + h; u[at + 4 * pt] = g - h; u[at + 5 * pt] = z[1] * F(4) - z[3] * F(5) + z[5];
+    }
+}
+#elif STAGE == 1
+#ifndef NT
+#define NT 64
+#endif
+layout(local_size_x = 64) in;                                      // 64 blocks x NT outputs (32 instead of 64: 1.9 times slower)
+layout(set = 0, binding = 1) readonly buffer BB { F b[]; };        // weights [24][dy 3][C][N] / sc: as they are many would lie below the normal range of fp16
+layout(set = 0, binding = 3) readonly buffer BU { F u[]; };
+layout(set = 0, binding = 4) writeonly buffer BM { F m[]; };       // the same memory; the driver wants a binding of its own for stores
+#define RM gl_CooperativeMatrixLayoutRowMajor
+#ifndef KS
+#define KS 32
+#endif
+#define MC coopmat<F, gl_ScopeSubgroup, 64, NT, gl_MatrixUseAccumulator>
+void main() {
+    const uint z = gl_WorkGroupID.x, n0 = min(gl_WorkGroupID.y * NT, p.N - NT), k = gl_WorkGroupID.z * 64;  // the last output tile may overlap
+    const uint line = p.W / 4 * p.C;
+    // Adreno 840 rounds every product and every sum to fp16, so pieces of KS inputs are summed apart
+    MC s = MC(F(0));
+    for (uint d = 0; d < 3; d++) for (uint q0 = 0; q0 < p.C; q0 += KS) {
+        MC t = MC(F(0));
+        for (uint q = q0; q < q0 + KS; q += 16) {
+            coopmat<F, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> x; coopmat<F, gl_ScopeSubgroup, 16, NT, gl_MatrixUseB> w;
+            coopMatLoad(x, u, (z * (p.R + 2) + d) * line + k * p.C + q, p.C, RM);
+            coopMatLoad(w, b, ((z * 3 + d) * p.C + q) * p.N + n0, p.N, RM);
+            t = coopMatMulAdd(x, w, t);
+        }
+        s = s + t;
+    }
+    coopMatStore(s, m, p.om * 4 + (z * p.R * (p.W / 4) + k) * p.N + n0, p.N, RM);
+}
+#else
+layout(local_size_x = 8, local_size_y = 8) in;                    // 4 channels, block, row
+layout(set = 0, binding = 2) writeonly buffer BC { V c[]; };      // [picture 2][H][W][N]
+layout(set = 0, binding = 3) readonly buffer BM { V m[]; };
+void main() {
+    const uint N4 = p.N / 4, q = gl_GlobalInvocationID.x, k = gl_GlobalInvocationID.y, r = gl_GlobalInvocationID.z, y = p.y0 + r;
+    const uint pt = p.R * (p.W / 4) * N4, at = p.om + (r * (p.W / 4) + k) * N4 + q, to = (y * p.W + 4 * k) * N4 + q, pic = p.H * p.W * N4;
+    if (y >= p.H) return;
+    V z[2][6];
+    [[unroll]] for (uint i = 0; i < 6; i++) {
+        const V q0 = m[at + i * pt], q1 = m[at + (6 + i) * pt], q2 = m[at + (12 + i) * pt], q3 = m[at + (18 + i) * pt];
+        z[0][i] = (q0 + q1 + q2) * F(p.sc); z[1][i] = (q1 - q2 - q3) * F(p.sc);
+    }
+    [[unroll]] for (uint t = 0; t < 2; t++) {
+        const V s1 = z[t][1] + z[t][2], d1 = z[t][1] - z[t][2], s2 = z[t][3] + z[t][4], d2 = z[t][3] - z[t][4];
+        c[t * pic + to] = z[t][0] + s1 + s2; c[t * pic + to + N4] = d1 + d2 * F(2); c[t * pic + to + 2 * N4] = s1 + s2 * F(4); c[t * pic + to + 3 * N4] = d1 + d2 * F(8) + z[t][5];
+    }
+}
+#endif

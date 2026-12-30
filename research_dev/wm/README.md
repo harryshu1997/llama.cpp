@@ -583,7 +583,7 @@ passes; error against double 5.6e-3 up, 1.4e-2 down, the same as the OpenCL kern
 One big dispatch of the up shape walks the output columns first and reads the activations again per tile; pieces of
 512 rows (`VK_ROWS=8`) or the other order (`-DSWAP`) fix it. Tiles 64 x 32 and 64 x 16 are slow (1.66 / 0.93). So a
 matrix product on this GPU reaches 6.2 - 6.4 TFLOP/s, 1.9x the best kernel before. Other paths the driver reports:
-`VK_ARM_tensors` without a graph extension and `VK_QCOM_tile_memory_heap` (render passes) are no compute paths; the
+`VK_ARM_tensors` without a graph extension is no compute path (`VK_QCOM_tile_memory_heap` is one, step 40); the
 int8 matrix tiles change results (not tried).
 
 Few rows (OpenCL kernel, kernel time):
@@ -1582,3 +1582,40 @@ Free runs, block 1, 6 scenes, dB minus bf16, 4 bit in pass 1 alone (8 bit with m
 
 **Self-attention products in 8 bit** (simulated, one pass, scenes 0001 / 0005, error of the model's output, 1e-3; fp16 1.8 / 1.6, all linear layers in 8 bit with means 7.7 / 5.5): scores 7.7 / 5.1, probabilities times values 19.3 / 29.9, with the
 mean of the values apart and a range per row and frame 10.5 / 8.4. As costly as all linear layers together, for at most about 54 ms per block (derived): the softmax fills the vector threads for 3.3 of the 3.85 ms. Not built.
+
+## Step 40: the decoder's convolution on the GPU, in its on-chip memory (`gpu/vk/convw.comp`, `vkconvw.c`; a kernel test, not in the model)
+
+Question of the user: pipeline, the GPU decodes a block while the NPU makes the next one. The decoder's last level (96 channels, 352 x 640) is 240 ms of about 2,700 per block on the NPU.
+
+**On-chip memory.** The Vulkan driver of the Adreno 840 gives 14.9 MB of the GPU's own memory to compute shaders (`VK_QCOM_tile_memory_heap`, `mkchip` in `vkutil.h`; contents live within one submit). The fast algorithm of the NPU
+(F(4,3) along the row, F(2,3) in time, a third of the products) runs over stripes of 8 rows in three stages, everything between them on chip. ms per picture and convolution, GPU alone:
+
+| | 96 channels, 352 x 640 | 192 channels, 176 x 320 |
+|---|---|---|
+| direct (`conv.comp`, best tile) | 20.6 | 18.8 |
+| fast, the three stages through DRAM | 29.0 | |
+| **fast, on chip** | **13.5** | **9.8** |
+| of this the products | 10.4 | 8.1 |
+
+- Tiles 64 x 64: a step costs the same for 32 and 64 outputs (192 channels 17.6 against 9.4 ms). 96 outputs are two overlapping tiles.
+- One shader for everything, with shared memory between: 72 - 92 ms.
+- Driver rules found: a cooperative matrix may go into one product or one store only, and a shader holds two running sums of 64 x 32; anything more is refused with -13.
+
+**Rounding.** The GPU rounds every product and every running sum to fp16 (nearest; a numpy model gives the same bits in all of 4 products of 16 - 288 inputs). Two changes, relative error on random data 1.5e-2 -> 5.2e-3 (NPU 2.3e-3, direct on the GPU 7e-3):
+sums in pieces of 32 inputs, and weights scaled to about 1 (transformed they fell below fp16's normal range). Server simulation, that error as noise in the last level of the real decoder, 13 pictures of a 192 x 256 crop:
+54.9 dB against the fp32 decoder, with the NPU's error everywhere 61.1, with 1.5e-2 46.5.
+
+**Next to the NPU** (fp16 transformer without decoder, scene 0000, the 96-channel convolution in a loop):
+
+| | transformer, ms per block (block 2; continuous: block 3) | GPU, ms per picture |
+|---|---|---|
+| cold, 4 s before every pass, NPU alone | 2062, 2094 | |
+| cold, GPU always busy during the passes | 2127, 2106 (+1.8 %) | 16.6 (+23 %) |
+| continuous, NPU alone | 2596, 2702, 2807 (later runs start warmer) | |
+| continuous, GPU busy 40 % | 2845, 2941 (+9 %; +7 % after the drift) | 15.4 |
+| continuous, GPU always busy | 3934 (+40 %) | 25.2 |
+
+- Cold, the two hardly disturb each other. Continuous, the GPU's heat costs the NPU its clock within 5 s, as in step 19.
+- The whole last level (6 convolutions, the one behind the upsampling, the head, norms) would keep the GPU busy 50 - 65 % of the time (derived), at 1,200 MHz even at 40 % load (read from the driver). It takes 240 ms cold, about 300 ms warm, off the NPU.
+  So about +8 % pictures/s cold and nothing worth having in a continuous run (derived).
+- Not done: norm, SiLU, residual, picture cache, upsampling, sharing the memory with the NPU.

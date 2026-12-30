@@ -1,5 +1,5 @@
 // vkconv.c: times conv.comp on the phone GPU on one decoder convolution and checks sampled outputs against the CPU in double.
-// usage: vkconv SPV NT C N W H T [REPS]    env ROWS: picture rows per dispatch (default all), COLS_FIRST: shader built with it
+// usage: vkconv SPV NT C N W H T [REPS]    env ROWS: picture rows per dispatch (default all), COLS_FIRST: shader built with it, SECS, STOP: run_timed
 #include "vkutil.h"
 int main(int argc, char ** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -48,9 +48,7 @@ int main(int argc, char ** argv) {
         A[((size_t) (t * (H + 2) + y) * (W + 2) + x) * C + c] = !x || !y || x > W || y > H ? 0 : f2hr((float) (rand() / (double) RAND_MAX * 2 - 1));
     for (size_t i = 0; i < (size_t) K * N; i++) B[i] = f2hr((float) ((rand() / (double) RAND_MAX * 2 - 1) / sqrt((double) K)));
     memset(O, 0xff, sz[2]);
-    double tm[64]; int nr = 0;
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
-    for (int r = 0; r < reps && r < 64; r++) { const double t0 = now(); CK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE)); CK(vkQueueWaitIdle(q)); tm[nr++] = now() - t0; }
+    static double tm[4096]; const int nr = run_timed(q, cb, reps, tm);
     double num = 0, den = 1e-30;
     for (int s = 0; s < 3000; s++) {   // a third of the samples on the border pixels
         const uint32_t e = s % 3 ? 4 : (uint32_t) s / 3 % 4, n = (uint32_t) rand() % N, x = e == 0 ? 0 : e == 1 ? W - 1 : (uint32_t) rand() % W, y = e == 2 ? 0 : e == 3 ? H - 1 : (uint32_t) rand() % H;
