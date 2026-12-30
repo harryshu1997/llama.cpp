@@ -1583,6 +1583,32 @@ Free runs, block 1, 6 scenes, dB minus bf16, 4 bit in pass 1 alone (8 bit with m
 **Self-attention products in 8 bit** (simulated, one pass, scenes 0001 / 0005, error of the model's output, 1e-3; fp16 1.8 / 1.6, all linear layers in 8 bit with means 7.7 / 5.5): scores 7.7 / 5.1, probabilities times values 19.3 / 29.9, with the
 mean of the values apart and a range per row and frame 10.5 / 8.4. As costly as all linear layers together, for at most about 54 ms per block (derived): the softmax fills the vector threads for 3.3 of the 3.85 ms. Not built.
 
+**One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
+products because it is the same hardware. It has no shift of the running sum, so both halves also leave as sums of their own and the vector threads add them.
+- Who is busy in the 8-bit layers alone (`g_wm_ph`): up projection matrix unit 86 %, vector threads 80 %; down 82 / 65 %; q k v 67 / 76 %. Products twice as fast would make a layer at most 1.2 - 1.4x faster (derived).
+- Low half only for the most important inputs (`lin8_split4.py`, weight error by the calibration statistics, GPTQ with the bits of each input): the inputs matter almost equally, a quarter of them holds 28 - 35 % of the energy (down projection without the mixing: 50 - 56 %).
+  Error against full 8 bit, layers 4, 16, 25, feed-forward and q, mixed or not: none 11 - 13x, a quarter 9 - 13x, half 8 - 12x, three quarters 5.5 - 9.5x. No use.
+- The split of the input instead (high 8 bits x s8 weights + low 8 bits x 4-bit weights) in passes 2 and 3, 8 bit in the others: +4.3 dB above bf16 in the simulation (block 1, 6 scenes) against +2.7 with row means there, for about the time
+  of 8 bit with means everywhere and more (derived), which has +3.1. Nothing new on the curve; not built.
+- 4-bit weights beside a small fp16 product (rank 32 - 256, the best one by the statistics; layers 4, 16, up projection and q): rank 64 costs 10 - 17 % of the 8-bit product and leaves 11 - 12x its error. No use.
+- **4 bit alone, on the phone** (the low half dropped, rounding by GPTQ, no 4-bit kernel: the 8-bit one with weights of 16 x (-7 .. 7), which gives the same sums), 10 scenes, 33 pictures, latents, dB minus bf16 in blocks 1 / 2 / 3:
+
+  | linear layers | blocks 1 / 2 / 3 |
+  |---|---|
+  | mixed 8 bit (s03n), 20 samples | +7.4 / +3.3 / +2.2 |
+  | s03n, pass 1 in 4 bit | -1.5 / -5.5 / -5.3 |
+  | all 8 bit, pass 1 in 4 bit | -3.8 / -6.2 / -6.5 |
+  | all 8 bit, feed-forward in 4 bit | -14.6 / -14.1 / -11.0 |
+  | all 4 bit | -15.7 / -15.7 / -12.1 |
+
+  The pictures themselves (4 scenes decoded, picture 33) stay sharp and clean with all layers in 4 bit: gradient 0.97 - 1.00 of the exact run's, no noise or blocks; what differs is the position of the camera and small content
+  (one scene of four visibly). The distance to the exact run says how far the video goes its own way, not how good it looks. The exact model with other noise is further away than all 4 bit in both scenes that have such a run
+  (PSNR of the pictures by block: 27.1 / 19.7 / 18.8 other noise, 31.1 / 23.8 / 21.8 all 4 bit; 29.0 / 26.5 / 22.2 against 31.4 / 26.8 / 23.8). Sideways motion of the camera: 0.1 - 0.2 pixels per 4 pictures off in three scenes;
+  the painting (scene 0000) 11.3 off (total 129 pixels against 66), there bf16 is 5.3 off too (109).
+- 9 blocks (105 pictures), scene 0000: all 4 bit stays clean, block 9 against fp16: sharpness 19.8 / 20.5, contrast 73.6 / 74.4, mean 161.5 / 154.0, same way of the camera; what newly comes into view differs, as it does between fp16 and mixed 8 bit.
+- So 4 bit in all linear layers passes for the eye and fails the bar "nearer to fp32 than bf16". Speed of a real 4-bit kernel: not measured; at most about 180 ms per block less than all 8 bit (vector threads become the limit),
+  5.4 -> 5.9 pictures/s (derived).
+
 ## Step 40: the decoder's convolution on the GPU, in its on-chip memory (`gpu/vk/convw.comp`, `vkconvw.c`; a kernel test, not in the model)
 
 Question of the user: pipeline, the GPU decodes a block while the NPU makes the next one. The decoder's last level (96 channels, 352 x 640) is 240 ms of about 2,700 per block on the NPU.
