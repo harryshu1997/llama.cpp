@@ -22,13 +22,16 @@ tiles8 = lambda w: w.reshape(w.shape[0] // 32, 32, w.shape[1] // 32, 8, 4).trans
 dup = lambda a: np.repeat(np.asarray(a, np.float16), 2)
 
 class Lin8:
-    """W [n, k] fp16 weights, Q their rounded mixed form, q the order of the inputs (ffn.2) or None, mu [k] the channel means of the inputs, X real inputs (they set the shifts)"""
-    def __init__(s, W, Q, q, mu, X, slabs, gate=None, bias=0):
+    """W [n, k] fp16 weights, Q their rounded mixed form, q the order of the inputs (ffn.2) or None, mu [k] the channel means of the inputs, X real inputs (they set the shifts: 16 times the largest sum of these rows fits in 16 bits; with 2 times some tokens of the real run did not, and 3 more bits of shift add 0.3 % to the error)"""
+    def __init__(s, W, Q, q, mu, X, slabs, gate=None, bias=0, like=None):  # like: another one with the same weights
         R = lambda a: rot(torch.from_numpy(np.ascontiguousarray(a)).float(), q).double().numpy(); s.mix = 32 if q is not None else 16; s.q, s.mu, s.slabs = q, mu, slabs
-        sc = np.abs(R(W)).max(1) / 127; s.w = np.rint(Q / sc[:, None]).astype(np.int64); assert np.abs(s.w).max() <= 127 and err(s.w * sc[:, None], Q) < 1e-4
-        s.K = s.w.shape[1] // slabs; s.R = lambda x: R(x - mu) * s.mix ** .5; u, r = s.quant(s.R(X)); S = s.sums(u); s.sh = np.maximum(np.ceil(np.log2(2 * np.abs(S).max((0, 1)) / 32767)), 0).astype(int); assert s.sh.max() <= 15
+        if like: s.w, sc = like.w, like.sc
+        else:
+            sc = np.maximum(np.abs(R(W)).max(1) / 127, 1e-30); s.w = np.rint(Q / sc[:, None]).astype(np.int64); assert np.abs(s.w).max() <= 127 and err(s.w * sc[:, None], Q) < 1e-4
+        s.sc = sc
+        s.K = s.w.shape[1] // slabs; s.R = lambda x: R(x - mu) * s.mix ** .5; u, r = s.quant(s.R(X)); S = s.sums(u); s.sh = np.maximum(np.ceil(np.log2(np.maximum(16 * np.abs(S).max((0, 1)) / 32767, 1e-9))), 0).astype(int); assert s.sh.max() <= 15
         s.off = np.stack([-128 * s.w[:, i * s.K:(i + 1) * s.K].sum(1) for i in range(slabs)]); g = 1 if gate is None else gate
-        s.col = f16(2.0 ** s.sh * sc * s.mix ** -.5 / 127 * 64 * g); s.bias = f16((W @ mu + bias) * g); print(f"shifts {s.sh.min()} .. {s.sh.max()}, column factors {np.abs(s.col).min():.1e} .. {np.abs(s.col).max():.1e}")
+        s.col = f16(2.0 ** s.sh * sc * s.mix ** -.5 / 127 * 64 * g); s.bias = f16((W @ mu + bias) * g)
     def quant(s, v):  # rows -> u - 128 [slab, row, K], ranges [slab, row]
         v = v.reshape(len(v), s.slabs, s.K).transpose(1, 0, 2); r = np.maximum(np.abs(v).max(-1), 2.0 ** -8); return np.rint(v * (127 / r)[..., None]).astype(np.int64), r
     def sums(s, u): return np.stack([(u[i].astype(np.float64) @ s.w[:, i * s.K:(i + 1) * s.K].T.astype(np.float64)) for i in range(s.slabs)])
@@ -51,8 +54,8 @@ if __name__ == "__main__":
     l = Layer(i); p = l.step(1); o = Out(out, "l8"); raw = lambda name, b: (o.f.write(b), o.t.append(f"T {name} 1 {len(b) // 2} 1 W {o.at}"), setattr(o, "at", o.at + len(b)), o.f.write(bytes(-o.at % 4096)), setattr(o, "at", o.at + -o.at % 4096))
     G = lambda n: me.g(f"blocks.{i}.{n}"); W = np.concatenate([G(n[3:] + ".weight") for n in (nm, L + "self_attn.k", L + "self_attn.v")]) if op == "qkv" else {"up": l.Wup, "dn": l.Wdn, "xo": l.Wxo, "xq": G("cross_attn.q.weight")}[op]
     k0 = X.shape[1]; rng = np.random.default_rng(0); idx = np.arange(M) % len(X); NC = int(os.environ.get("NC", "128")); nw = int(os.environ.get("NW", "7")); more = {}; res = None
-    if op == "up":  # x0: rows whose LayerNorm x scale + shift are the real inputs; in some rows the first two tiles cancel (as a qf16 sum that gave inf on the chip, not in every row)
-        S, T = p["S2"], None; e = l.mod + me.EMB[1][1]; x = (X - e[3]) / S; x = f16(x)[idx]; x[1::3, 32:64] = -x[1::3, :32]; n1 = (x - x.mean(-1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-6) * S
+    if op == "up":  # x0: rows whose LayerNorm x scale + shift are the real inputs; in some rows the first two tiles cancel or an input of the first tile is 0 (sums of such rows went wrong on the chip)
+        S, T = p["S2"], None; e = l.mod + me.EMB[1][1]; x = (X - e[3]) / S; x = f16(x)[idx]; x[1::3, 32:64] = -x[1::3, :32]; x[2::3, 5] = 0; n1 = (x - x.mean(-1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-6) * S
         r = Lin8(W, Q, None, mu - e[3], X - e[3], 1, bias=l.bup + W @ e[3]); y0 = gelu(n1 @ W.T + l.bup + W @ e[3]); y8 = gelu(r.run(n1)); xt = act(x, MP); w8, ex = r.files(S); n = FF
         o.weight("w16", tiles(W), D, FF); raw("e16", ext(S=S, bias=p["b2"])); par = {0: fbits(1e-6), 1: nw, 2: 3, 6: 2, 8: 32768, 9: 1, 10: 2688, 11: NC}; k8 = D; x16 = xt
     elif op == "dn":
@@ -66,7 +69,7 @@ if __name__ == "__main__":
         else:
             e = l.mod + me.EMB[1][1]; S, sh, W16, b16 = p["S1"], e[0], l.Wqkv, p["b1"]; gate = np.concatenate([G("self_attn.norm_q.weight"), G("self_attn.norm_k.weight"), np.ones(D)]); wb = np.concatenate([G(f"self_attn.{c}.bias") for c in "qkv"])
             parts = lambda k, v: [(0, D, 0, 3, D, l.uq ** .5), (D, 2 * D, k, 7, D, l.uk ** .5), (2 * D, 3 * D, v, 0, 0, None)]; rope = lambda n: dict(rope=n, dh=128); more = dict(k="key", v="act")
-        x = f16((X - sh) / S)[idx]; x[1::3, 32:64] = -x[1::3, :32]; n1 = (x - x.mean(-1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-6) * S; n = W.shape[0]
+        x = f16((X - sh) / S)[idx]; x[1::3, 32:64] = -x[1::3, :32]; x[2::3, 5] = 0; n1 = (x - x.mean(-1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-6) * S; n = W.shape[0]
         r = Lin8(W, Q, None, mu - sh, X - sh, 1, gate=gate, bias=wb + W @ sh); a0, a8 = (n1 @ W.T + wb + W @ sh) * gate, r.run(n1); w8, ex = r.files(S, parts=parts(2, 4), **rope(5)); c, s = me.rope(3)
         fin = lambda a: [me.rms(a, l.ux)] if op == "xq" else [me.rot(me.rms(b, u).reshape(M, 12, 128), c[:, None], s[:, None]).reshape(M, D) for b, u in ((a[:, :D], l.uq), (a[:, D:2 * D], l.uk))] + [a[:, 2 * D:]]
         print(f"before the norm {err(a8, a0):.2e}"); (y0, *m0), (y8, *m8) = fin(a0), fin(a8); xt = x16 = act(x, MP); k8 = D; par = {0: fbits(1e-6), 1: nw, 2: 6, 8: 32768, 9: 1, 10: 384, 11: 512 if op == "qkv" else 256}

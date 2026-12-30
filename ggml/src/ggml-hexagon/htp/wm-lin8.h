@@ -64,24 +64,15 @@ static __attribute__((noinline)) void l8_stats(const HVX_Vector * t, uint32_t K,
         for (int i = 0; i < 8; ++i) {
             s[i] = m[i] = zero;
         }
-        for (uint32_t c = 0; c < K; c += 2) {
-            HVX_Vector x[4], y[4];
+        for (uint32_t c = 0; c < K; ++c) {  // one tile at a time: with two the compiler kept some of the sums on the stack, and a qf32 number whose
+            const HVX_Vector * x = t + c * 16 + j;  // mantissa is 0 does not survive that on the chip (whole rows wrong or inf; the simulator is fine)
 #pragma clang loop unroll(full)
             for (int i = 0; i < 4; ++i) {
-                x[i] = t[c * 16 + j + i];
-            }
-#pragma clang loop unroll(full)
-            for (int i = 0; i < 4; ++i) {
-                y[i] = t[c * 16 + 16 + j + i];
-            }
-#pragma clang loop unroll(full)
-            for (int i = 0; i < 4; ++i) {  // tile by tile: two tiles summed first to exactly 0 (they cancel, or zero rows), then added to an empty sum, gave inf on the chip, not in the simulator
-                const HVX_VectorPair q = Q6_Wqf32_vmpy_VhfVhf(x[i], x[i]), u = Q6_Wqf32_vmpy_VhfVhf(y[i], y[i]);
-                const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(x[i], one), z = Q6_Wqf32_vmpy_VhfVhf(y[i], one);
-                s[2 * i]     = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s[2 * i], Q6_V_lo_W(q)), Q6_V_lo_W(u));
-                s[2 * i + 1] = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s[2 * i + 1], Q6_V_hi_W(q)), Q6_V_hi_W(u));
-                m[2 * i]     = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(m[2 * i], Q6_V_lo_W(w)), Q6_V_lo_W(z));
-                m[2 * i + 1] = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(m[2 * i + 1], Q6_V_hi_W(w)), Q6_V_hi_W(z));
+                const HVX_VectorPair q = Q6_Wqf32_vmpy_VhfVhf(x[i], x[i]), w = Q6_Wqf32_vmpy_VhfVhf(x[i], one);
+                s[2 * i]     = Q6_Vqf32_vadd_Vqf32Vqf32(s[2 * i], Q6_V_lo_W(q));
+                s[2 * i + 1] = Q6_Vqf32_vadd_Vqf32Vqf32(s[2 * i + 1], Q6_V_hi_W(q));
+                m[2 * i]     = Q6_Vqf32_vadd_Vqf32Vqf32(m[2 * i], Q6_V_lo_W(w));
+                m[2 * i + 1] = Q6_Vqf32_vadd_Vqf32Vqf32(m[2 * i + 1], Q6_V_hi_W(w));
             }
         }
 #pragma clang loop unroll(full)
