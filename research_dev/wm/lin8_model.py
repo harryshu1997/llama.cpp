@@ -1,7 +1,8 @@
 """Whole-model programs with 8-bit linear layers (wm-lin8.h) from the fp16 program of model_export.py.
   lin8_model.py build IN_DIR OUT_DIR             OUT_DIR/model.bin = the fp16 tensors, then every layer's 8-bit weights and tables; all.txt = the lines of the new tensors
-  lin8_model.py prog IN_DIR OUT_DIR NAME SPEC    OUT_DIR/NAME.prog. SPEC: "8~REGEX;h~REGEX;.." on "STEP.LL.op" (STEP 0 .. 2 = denoising pass, 3 = history pass; op qkv xq xo up dn),
-                                                 the first match counts, no match = fp16
+  lin8_model.py prog IN_DIR OUT_DIR NAME SPEC    OUT_DIR/NAME.prog. SPEC: "8~REGEX;m~REGEX;h~REGEX;.." on "STEP.LL.op" (STEP 0 .. 2 = denoising pass, 3 = history pass; op qkv xq xo up dn),
+                                                 the first match counts, no match = fp16;
+                                                 m = 8 bit with the mean of every 8 rows apart, for all but xo
 GQDIR = folder with gq_0.pt .. gq_2.pt (rounded weights, channel scales, means of every pass, order of the hidden units) and inp_0005.pt (real inputs, they set the shifts), all from lin8_calib.py.
 In a pass where dn is 8 bit, up (8 bit then) writes the hidden units in the order dn wants, 8 tiles of zeros included (upo)."""
 import os, re, sys, numpy as np
@@ -39,8 +40,8 @@ if __name__ == "__main__":
                 for name, b, x, y in res: new.append(f"T {name} 1 {x} {y} W {f.tell()}"); f.write(b); f.write(bytes(-len(b) % 4096))
                 print("layer", i, "%.0f MB" % (f.tell() / 1e6), flush=True)
         open(out + "/all.txt", "w").write("\n".join(new) + "\n"); sys.exit()
-    name, spec = sys.argv[4:6]; pick = lambda n: next((r.split("~")[0] for r in spec.split(";") if re.search(r.split("~")[1], n)), "h") == "8"; f1 = str(np.array([1e-6], np.float32).view(np.int32)[0])
-    use = {(o, t, i): pick(f"{t}.{i:02d}.{o}") for o in OPS for t in range(4) for i in range(30)}; wide = {k[1:] for k in use if k[0] == "dn" and use[k]}; assert all(use["up", t, i] for t, i in wide), "8-bit dn needs 8-bit up in the same pass"
+    name, spec = sys.argv[4:6]; pick = lambda n: next((r.split("~")[0] for r in spec.split(";") if re.search(r.split("~")[1], n)), "h"); f1 = str(np.array([1e-6], np.float32).view(np.int32)[0])
+    use = {(o, t, i): pick(f"{t}.{i:02d}.{o}").strip("h") for o in OPS for t in range(4) for i in range(30)}; wide = {k[1:] for k in use if k[0] == "dn" and use[k]}; assert not any(v == "m" and k[0] == "xo" for k, v in use.items()), "no row means for xo"; assert all(use["up", t, i] for t, i in wide), "8-bit dn needs 8-bit up in the same pass"
     PAR = dict(qkv={0: f1, 2: 6, 10: 384, 11: 512}, xq={0: f1, 2: 6, 10: 448, 11: 256}, xo={2: 4, 3: 1, 10: 896, 11: 192}, up={0: f1, 2: 3, 6: 2, 10: 896, 11: 128}, dn={2: 3, 3: 1, 9: 9, 10: 896, 11: 128})
     ops = []; n8 = 0; keep = True
     for l in lines:
@@ -53,7 +54,7 @@ if __name__ == "__main__":
             i, o = int(m[1]), m[2]; s = w[21:]; n = w[1]
             if (step, i) in wide: s = ["h9" if a == "h" else a for a in s]; w[3] = w[3].replace("h", "h9") if w[3] == "h" else w[3]
             if use[o, step, i]:
-                k = f"l{i:02d}." + ("upo" if o == "up" and (step, i) in wide else o); x = f"{k}.x{step}"; s = [k + ".w8", s[1], s[3] if o == "qkv" else s[2] if o in ("xo", "dn") else x, x] + (s[4:6] if o == "qkv" else []); p = {1: NW, 8: 32768, 9: 1, **PAR[o]}; n8 += 1
+                k = f"l{i:02d}." + ("upo" if o == "up" and (step, i) in wide else o); x = f"{k}.x{step}"; s = [k + ".w8", s[1], s[3] if o == "qkv" else s[2] if o in ("xo", "dn") else x, x] + (s[4:6] if o == "qkv" else []); p = {1: NW, 7: int(use[o, step, i] == "m"), 8: 32768, 9: 1, **PAR[o]}; p.update({2: 5} if o == "qkv" and p[7] else {}); n8 += 1
                 w = w[:4] + [str(p.get(j, 0)) for j in range(16)] + [str(len(s))]
             l = " ".join(w[:21] + s)
         ops.append(l)

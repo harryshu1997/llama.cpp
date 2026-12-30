@@ -1553,3 +1553,32 @@ s03    8~^[03]\.;h~.
 s03n   8~^[03]\.;8~^1\.2.\.(up|dn);h~.
 s03k   8~^[03]\.;8~^1\.2.\.;h~.
 ```
+
+## Step 39: 8 bit, a mean per 8 rows apart; 4 bit; attention in 8 bit (`wm-lin8.h` param 7 = 8, `lin8_*.py`, `wm-probe8.h`; not the default)
+
+**A mean per 8 rows.** Neighbouring tokens are alike. The mean of every 8 rows is coded as an extra u8 row and the rows keep only their difference to it, with a smaller range and step; the product of the mean's row is added on
+the way out. An eighth more matrix rows. `MEAN=1` in `lin8_export.py`, kind `m` in `lin8_model.py`. Squared error of the model's output in one pass: half of that without means.
+
+Fault found on the way: the difference to the mean came as an unnormalised qf16 value into a product, which keeps only a few bits of it: reconstruction 0.35 - 0.6 steps instead of 0.29, single rows wrapped. The Hexagon simulator
+showed it. Now the codes are taken from the bits of a hf value. Phone against numpy after that, relative error against exact: up 5.30 / 5.10e-3 (layer 4), 7.00 / 6.91e-3 (16), down 1.28 / 1.23e-3, 1.66 / 1.60e-3, xq 5.83 / 5.79e-3.
+
+OnePlus 15, 20 samples, 3 blocks, dB of the latents minus bf16; transformer ms per block (medians, cold; first four rows 3 rounds of one series, last three 2 rounds of another):
+
+| 8 bit | minus bf16, blocks 1 / 2 / 3 | ms per block | pictures/s |
+|---|---|---|---|
+| nothing (fp16, the default) | +9.9 / +7.3 / +6.3 | 2066 | 4.39 - 4.47 |
+| `s03n` | +7.4 / +3.3 / +2.2 | 1789 | 4.90 - 4.97 |
+| `s03n` with means | +8.5 / +3.8 / +2.7 | 1845 | 4.81 - 4.84 |
+| everything, means everywhere | +1.8 / -0.3 / -0.2 | 1671 | 5.17 - 5.24 |
+| everything, means in passes 2 and 3 | +0.7 / -1.1 / -1.1 | 1627 | 5.26 - 5.28 |
+| everything, means there for up, down only | 0.0 / -1.9 / -1.8 | 1614 | 5.30 - 5.35 |
+| everything, no means | -1.1 / -3.2 / -2.7 | 1584 | 5.38 - 5.42 |
+
+- Means bring everything-in-8-bit up to bf16's level for 5 % more time. Worth it only there: `s03n` is above bf16 without them.
+- 8 bit reaches 44 % of a block's time (feed-forward 30 %, q k v and cross q, o 15 %). The rest: decoder and host 24 %, self-attention 18 %, action modules and cross-attention 10 %.
+
+**4 bit.** The matrix unit takes 4, 2 and 1 bit weights at the rate of 8 bit (5.06 - 5.1 cycles per input tile); only the form with two output sets is faster (5.39 cycles for both, 1.9x per product). Error per layer 6 - 8 times that of 8 bit.
+Free runs, block 1, 6 scenes, dB minus bf16, 4 bit in pass 1 alone (8 bit with means: +14.6): cross-attention +10.0, feed-forward +4.2, all +1.5. Decoder with 8-bit weights 53.5 dB, 4 bit 25.2, now 64.3. No 4-bit kernel.
+
+**Self-attention products in 8 bit** (simulated, one pass, scenes 0001 / 0005, error of the model's output, 1e-3; fp16 1.8 / 1.6, all linear layers in 8 bit with means 7.7 / 5.5): scores 7.7 / 5.1, probabilities times values 19.3 / 29.9, with the
+mean of the values apart and a range per row and frame 10.5 / 8.4. As costly as all linear layers together, for at most about 54 ms per block (derived): the softmax fills the vector threads for 3.3 of the 3.85 ms. Not built.

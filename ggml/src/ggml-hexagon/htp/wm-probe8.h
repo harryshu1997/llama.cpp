@@ -1,6 +1,7 @@
 // wm-probe8.h: speed of 8-bit products on the matrix unit (timing probe, only with -DHTP_PROBE_HMX8: every op of wm-linear.h then runs this instead).
 // u8 activation tiles (2 KB: 64 rows x 32 inputs) times s8 weight tiles (1 KB: 32 x 32) against fp16 (2 KB each, 32 rows).
-// Even calls: slots 0 - 6 = cycles * 1000 per activation tile, see v; odd calls: wrong 16-bit results of 2048 in slot 0.
+// Call 0 of 3: slots 0 - 6 = cycles * 1000 per activation tile, see v; call 1: wrong 16-bit results of 2048 in slot 0; call 2: weights of fewer bits:
+// slots 0 - 6 = 8 bit, 4 bit, 4 bit :2x (two sets of 32 outputs), 2 bit, 1 bit, 8 bit and 2 bit on the same inputs, 8 bit and 4 bit.
 #define P8_K 48
 #define P8_R 8
 #define P8_N 32
@@ -20,6 +21,22 @@ static void __attribute__((noinline)) p8_hf(uint32_t a, uint32_t w, uint32_t n) 
 static void __attribute__((noinline)) p8_ub(uint32_t a, uint32_t w, uint32_t n) {
     Q6_activation_ub_mxmem_RR_deep(a, n * 2048 - 1);
     Q6_weight_b_mxmem_RR(w, n * 1024 - 1);
+}
+static void __attribute__((noinline)) p8_n(uint32_t a, uint32_t w, uint32_t n) {
+    Q6_activation_ub_mxmem_RR_deep(a, n * 2048 - 1);
+    Q6_weight_n_mxmem_RR(w, n * 512 - 1);
+}
+static void __attribute__((noinline)) p8_n2x(uint32_t a, uint32_t w, uint32_t n) {
+    Q6_activation_ub_mxmem_RR_deep(a, n * 2048 - 1);
+    Q6_weight_n_mxmem_RR_2x(w, n * 1024 - 1);
+}
+static void __attribute__((noinline)) p8_c(uint32_t a, uint32_t w, uint32_t n) {
+    Q6_activation_ub_mxmem_RR_deep(a, n * 2048 - 1);
+    Q6_weight_c_mxmem_RR(w, n * 256 - 1);
+}
+static void __attribute__((noinline)) p8_sbit(uint32_t a, uint32_t w, uint32_t n) {
+    Q6_activation_ub_mxmem_RR_deep(a, n * 2048 - 1);
+    Q6_weight_sbit_mxmem_RR(w, n * 128 - 1);
 }
 static void __attribute__((noinline)) p8_begin(const uint32_t * t) {
     Q6_bias_mxmem2_A((void *) t);
@@ -54,6 +71,28 @@ static void __attribute__((optnone, noinline)) p8_job(void * data) {
                     continue;
                 }
                 p8_begin(p->t);
+                if (v >= 10) {
+                    for (uint32_t k = 0; k < P8_K; k += 24) {
+                        const uint32_t ak = a + k * 2048, wk = w + (j * P8_K + k) * 128;  // same start for all formats
+                        if (v == 10 || v == 15 || v == 16) {
+                            p8_ub(ak, wk, 24);
+                        }
+                        if (v == 11 || v == 16) {
+                            p8_n(ak, wk, 24);
+                        }
+                        if (v == 12) {
+                            p8_n2x(ak, wk, 24);
+                        }
+                        if (v == 13 || v == 15) {
+                            p8_c(ak, wk, 24);
+                        }
+                        if (v == 14) {
+                            p8_sbit(ak, wk, 24);
+                        }
+                    }
+                    p8_out16(o, p->t);
+                    continue;
+                }
                 p8_ub(a, w + j * P8_K * 1024, 24);
                 p8_ub(a + 24 * 2048, w + (j * P8_K + 24) * 1024, 24);
                 if (v == 5) {  // one more tile: the zero points of the rows
@@ -92,9 +131,9 @@ static int __attribute__((optnone, noinline)) p8_probe(struct htp_ops_context * 
     }
     memset(g_wm_ph, 0, sizeof(g_wm_ph));
     g_wm_ph[7]      = 1;
-    const int check = calls++ & 1;
+    const int call = calls++ % 3, check = call == 1;
     for (int v = check ? 1 : 0; v < (check ? 2 : 7); ++v) {
-        p.v = v;
+        p.v = v + (call == 2 ? 10 : 0);
         hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(p8_job, &p));
         hmx_queue_pop(ctx->hmx_queue);
         g_wm_ph[v] = p.cyc * 1000 / (4 * P8_R * P8_N * P8_K) << 4;
