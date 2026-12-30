@@ -1,7 +1,7 @@
 """One 8-bit linear layer of Matrix-Game 2.0 for wm-lin8.h, next to its fp16 form, as a program for wm_one.cpp; and the check of what the phone wrote.
   lin8_export.py OUTDIR up|dn|xo|xq|qkv LAYER      l8.prog, l8.bin (graphs "8" and "16"), ref.npz: exact products and the integer arithmetic of the kernel in numpy
   lin8_export.py check OUTDIR            y8.out, y16.out against ref.npz
-Rounded weights: GQ = files of gq4.py (mixed by rot.py), real input rows: INP = file of inp.py (pass 1), repeated to fill 2,640 rows."""
+GQDIR = folder with the files of lin8_calib.py: rounded weights, and real input rows (pass 1), repeated to fill 2,640 rows."""
 import os, sys, numpy as np
 err = lambda a, r: float(np.linalg.norm(a - r) / np.linalg.norm(r))
 def untile(t, n): r = len(t) // n; return t.reshape(r // 32, n // 32, 16, 32, 2).transpose(0, 2, 4, 1, 3).reshape(r, n)  # tile order -> rows
@@ -17,7 +17,7 @@ import torch
 import model_export as me
 from model_export import Layer, act, ext, gelu, tiles, f16, fbits, D, FF, M, MP, MC
 from vae_export import Out
-sys.path.insert(0, os.environ["GQDIR"]); from rot import rot
+from lin8_calib import rot
 tiles8 = lambda w: w.reshape(w.shape[0] // 32, 32, w.shape[1] // 32, 8, 4).transpose(0, 2, 3, 1, 4)  # [outputs, inputs] s8 -> 1 KB tiles
 dup = lambda a: np.repeat(np.asarray(a, np.float16), 2)
 
@@ -50,13 +50,13 @@ class Lin8:
 
 if __name__ == "__main__":
     out, op, i = sys.argv[1], sys.argv[2], int(sys.argv[3]); os.makedirs(out, exist_ok=True); GQ = os.environ["GQDIR"]; L = "%02d." % i; nm = L + dict(up="ffn.0", dn="ffn.2", xo="cross_attn.o", xq="cross_attn.q", qkv="self_attn.q")[op]
-    z = torch.load(f"{GQ}/gq4_{i % 3}.pt", mmap=True); Q = np.concatenate([z[n].double().numpy() for n in ([nm, L + "self_attn.k", L + "self_attn.v"] if op == "qkv" else [nm])]); q = z.get(("pl", nm)); mu = z["mu", 1, nm].double().numpy(); X = torch.load(f"{GQ}/inp_0005.pt")[1, nm].double().numpy()
+    z = torch.load(f"{GQ}/gq_{i % 3}.pt", mmap=True); F = z["f", nm].double().numpy() if ("f", nm) in z else 1; Q = np.concatenate([z[n].double().numpy() for n in ([nm, L + "self_attn.k", L + "self_attn.v"] if op == "qkv" else [nm])]); q = z.get(("pl", nm)); mu = z["mu", 1, nm].double().numpy(); X = torch.load(f"{GQ}/inp_0005.pt")[1, nm].double().numpy()
     l = Layer(i); p = l.step(1); o = Out(out, "l8"); raw = lambda name, b: (o.f.write(b), o.t.append(f"T {name} 1 {len(b) // 2} 1 W {o.at}"), setattr(o, "at", o.at + len(b)), o.f.write(bytes(-o.at % 4096)), setattr(o, "at", o.at + -o.at % 4096))
     G = lambda n: me.g(f"blocks.{i}.{n}"); W = np.concatenate([G(n[3:] + ".weight") for n in (nm, L + "self_attn.k", L + "self_attn.v")]) if op == "qkv" else {"up": l.Wup, "dn": l.Wdn, "xo": l.Wxo, "xq": G("cross_attn.q.weight")}[op]
     k0 = X.shape[1]; rng = np.random.default_rng(0); idx = np.arange(M) % len(X); NC = int(os.environ.get("NC", "128")); nw = int(os.environ.get("NW", "7")); more = {}; res = None
     if op == "up":  # x0: rows whose LayerNorm x scale + shift are the real inputs; in some rows the first two tiles cancel or an input of the first tile is 0 (sums of such rows went wrong on the chip)
         S, T = p["S2"], None; e = l.mod + me.EMB[1][1]; x = (X - e[3]) / S; x = f16(x)[idx]; x[1::3, 32:64] = -x[1::3, :32]; x[2::3, 5] = 0; n1 = (x - x.mean(-1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-6) * S
-        r = Lin8(W, Q, None, mu - e[3], X - e[3], 1, bias=l.bup + W @ e[3]); y0 = gelu(n1 @ W.T + l.bup + W @ e[3]); y8 = gelu(r.run(n1)); xt = act(x, MP); w8, ex = r.files(S); n = FF
+        r = Lin8(W / F, Q, None, (mu - e[3]) * F, (X - e[3]) * F, 1, bias=l.bup + W @ e[3]); y0 = gelu(n1 @ W.T + l.bup + W @ e[3]); y8 = gelu(r.run(n1 * F)); xt = act(x, MP); w8, ex = r.files(S * F); n = FF
         o.weight("w16", tiles(W), D, FF); raw("e16", ext(S=S, bias=p["b2"])); par = {0: fbits(1e-6), 1: nw, 2: 3, 6: 2, 8: 32768, 9: 1, 10: 2688, 11: NC}; k8 = D; x16 = xt
     elif op == "dn":
         x = f16(X)[idx]; r = Lin8(W, Q, q, mu, x[:len(X)], 9, gate=p["g2"], bias=l.bdn); res = f16(rng.standard_normal((M, D))); y0 = res + p["g2"] * (x @ W.T + l.bdn); y8 = res + r.run(x); w8, ex = r.files(); n = D
@@ -70,7 +70,7 @@ if __name__ == "__main__":
             e = l.mod + me.EMB[1][1]; S, sh, W16, b16 = p["S1"], e[0], l.Wqkv, p["b1"]; gate = np.concatenate([G("self_attn.norm_q.weight"), G("self_attn.norm_k.weight"), np.ones(D)]); wb = np.concatenate([G(f"self_attn.{c}.bias") for c in "qkv"])
             parts = lambda k, v: [(0, D, 0, 3, D, l.uq ** .5), (D, 2 * D, k, 7, D, l.uk ** .5), (2 * D, 3 * D, v, 0, 0, None)]; rope = lambda n: dict(rope=n, dh=128); more = dict(k="key", v="act")
         x = f16((X - sh) / S)[idx]; x[1::3, 32:64] = -x[1::3, :32]; x[2::3, 5] = 0; n1 = (x - x.mean(-1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-6) * S; n = W.shape[0]
-        r = Lin8(W, Q, None, mu - sh, X - sh, 1, gate=gate, bias=wb + W @ sh); a0, a8 = (n1 @ W.T + wb + W @ sh) * gate, r.run(n1); w8, ex = r.files(S, parts=parts(2, 4), **rope(5)); c, s = me.rope(3)
+        r = Lin8(W / F, Q, None, (mu - sh) * F, (X - sh) * F, 1, gate=gate, bias=wb + W @ sh); a0, a8 = (n1 @ W.T + wb + W @ sh) * gate, r.run(n1 * F); w8, ex = r.files(S * F, parts=parts(2, 4), **rope(5)); c, s = me.rope(3)
         fin = lambda a: [me.rms(a, l.ux)] if op == "xq" else [me.rot(me.rms(b, u).reshape(M, 12, 128), c[:, None], s[:, None]).reshape(M, D) for b, u in ((a[:, :D], l.uq), (a[:, D:2 * D], l.uk))] + [a[:, 2 * D:]]
         print(f"before the norm {err(a8, a0):.2e}"); (y0, *m0), (y8, *m8) = fin(a0), fin(a8); xt = x16 = act(x, MP); k8 = D; par = {0: fbits(1e-6), 1: nw, 2: 6, 8: 32768, 9: 1, 10: 384, 11: 512 if op == "qkv" else 256}
         o.weight("w16", tiles(W16), D, n); raw("e16", ext(S=S, bias=b16, parts=parts(3, 4), **rope(5)))

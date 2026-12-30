@@ -1436,7 +1436,7 @@ Step 26 had two pictures. Now six scenes of 3 blocks with the real weights, the 
 - Speed (derived, nothing built): at most 0.73 ms of a 13.2 ms layer = 3.3 % of a block. Against that: 7 weight blocks in place of 4 = +1.24 GB of memory and +41 MB of reads per layer, 0.56 ms of bus time
   at 73 GB/s, plus the sums on the vector threads. What is left may be close to nothing.
 
-## Step 37: 8-bit products: where the error comes from, other models, speed on the phone (scheme not final)
+## Step 37: 8-bit products: where the error comes from, other models, speed on the phone (first schemes; the one that works: step 38)
 
 Weights s8 with one scale per output, inputs u8 with a scale and a zero point per token, exact sums, fp16 results (`res16_real.py`). fp32 is the reference; the official precision (bf16) is the bar.
 
@@ -1486,3 +1486,70 @@ fp16 30.7 / 24.8 / 21.2, self-attention o in fp16 as well 32.1 / 26.2 / 22.7. So
 - A 16-bit result is two stores of the same sum: high byte saturating with offset 128, low byte wrapping, the table loaded again between them. Exact only if the scales are powers of two (with a mantissa the
   carry between the two bytes is wrong in up to a third of the values; simulator).
 - Tile of u8 inputs: 16 vectors of 4 rows, byte 4 c + r. Weight tile, 1 KB: 8 vectors of 4 inputs, byte 4 n + k.
+
+## Step 38: 8-bit linear layers in the whole model: which rounding hurts, and a mix that stays above bf16 (`htp/wm-lin8.h`, `lin8_*.py`; not the default)
+
+**Operator** (`htp/wm-lin8.h`, layout bit 32768): inputs minus the mean of every channel (one set per kind of pass), mixed by Hadamard steps across tiles of 32 channels, then u8 with a range per row (down projection:
+9 slabs of the row); weights s8, one scale per output, rounded with GPTQ on six other pictures; exact 16-bit sums; norm, rotary embedding, GELU, residual as in fp16. The mixing replaces the "wide channels in fp16" of step 37.
+Channel scales between the LayerNorm and the mixing fold into the LayerNorm's scale: free. Self-attention o has no 8-bit form that is good enough, it stays fp16 everywhere.
+
+| one layer alone, ms, cold | fp16 | 8 bit |
+|---|---|---|
+| q, k, v | 2.05 | 1.44 |
+| cross-attention q / o | 0.88 / 0.84 | 0.77 / 0.71 |
+| up with GELU / down with residual | 3.2 - 3.4 / 3.3 - 3.4 | 2.0 / 2.2 |
+
+**Where the error comes from.** 60 - 90 % of the squared error of an operator is the rounding of its inputs, not of its weights (exception: cross-attention o). Squared error of the model's output, first pass, scenes 0000 / 0005:
+all 8 bit 38 - 66 / 21, only the weights in 8 bit 8.5 / 4, only the inputs 38 - 44 / 12 - 20. Up projections most, then down, then q k v; early layers more than late ones. On the exact run's inputs no pass is worse than bf16
+(27 against 36, scene 0000): the damage is how the error travels through the later passes and blocks.
+
+**Which pass** (only this pass in 8 bit, there the down projection still fp16; the other passes fp16; dB of the latents against all fp16, blocks 1 / 2 / 3, 7 scenes on the phone):
+
+| 8 bit | change |
+|---|---|
+| denoising pass 1 | -0.7 / -1.3 / -1.5 |
+| pass 2 | -4.3 / -5.0 / -3.3 |
+| pass 3 | -5.9 / -4.5 / -2.4 |
+| history pass | 0.0 / -1.2 / -1.3 |
+
+The result of pass 1 is mixed with new noise before pass 2 (weight 1 - 0.909), so its error enters with a factor of 0.09.
+
+**Mixes**, OnePlus 15, 20 samples (10 scenes x 2 noises, none of them used for the calibration), 3 blocks, dB of the latents minus those of the official bf16 (computed on the server; +- standard error, bf16 34.5 / 28.6 / 23.6 dB); time of the
+transformer per block of 12 pictures, scene 0000, whole pipeline with decoder, cold (battery 33 C, clock not cut):
+
+| 8 bit (self-attention o never) | minus bf16, blocks 1 / 2 / 3 | better than bf16, of 20 | ms per block | pictures/s |
+|---|---|---|---|---|
+| nothing: fp16, the default | +9.9 +-0.9 / +7.3 +-1.1 / +6.3 +-0.9 | 20 / 19 / 19 | 2023 - 2049 | 4.46 - 4.55 |
+| pass 1 and history pass (`s03`) | +7.8 +-1.1 / +3.8 +-1.0 / +2.4 +-1.0 | 17 / 18 / 15 | 1792 - 1817 | 4.91 - 4.96 |
+| **the same, and up, down of layers 20 - 29 in pass 2 (`s03n`)** | **+7.4 +-1.1 / +3.3 +-0.9 / +2.2 +-0.8** | 17 / 18 / 17 | **1764 - 1773** | **4.96 - 5.04** |
+| pass 1, history, all of layers 20 - 29 in pass 2 (`s03k`) | +7.6 +-1.1 / +2.9 +-1.0 / +1.6 +-0.7 | 18 / 17 / 15 | 1761 - 1772 | 4.95 - 5.01 |
+| pass 1, history, attention in pass 2 (`s03a1`) | +5.6 +-1.2 / +1.8 +-0.9 / +1.0 +-0.8 | 17 / 17 / 13 | 1769 - 1775 | 4.99 - 5.04 |
+| all but up, down of layers 0 - 9 (`f10`) | +1.4 +-1.3 / -1.2 +-1.2 / -1.4 +-0.9 | 17 / 7 / 6 | 1644 - 1657 | 5.29 - 5.33 |
+| everything (`all8`) | -1.1 +-1.2 / -3.2 +-1.0 / -2.7 +-0.9 | 13 / 4 / 6 | 1531 - 1559 | 5.51 - 5.61 |
+
+Pictures (official decoder, fp32, server CPU), PSNR in dB against the exact run, same 20 samples:
+
+| | blocks 1 / 2 / 3 | minus bf16 |
+|---|---|---|
+| bf16 | 42.1 / 36.3 / 31.3 | |
+| fp16 | 50.8 / 42.9 / 37.1 | +8.7 +-0.7 / +6.6 +-0.9 / +5.9 +-0.8 |
+| `s03` | 48.9 / 39.7 / 33.6 | +6.8 +-0.9 / +3.4 +-0.9 / +2.4 +-0.9 |
+| **`s03n`** | **48.5 / 39.3 / 33.3** | **+6.5 +-0.9 / +2.9 +-0.8 / +2.1 +-0.7**, better in 18 / 18 / 14 of 20 |
+
+- `s03n` is the choice: 13 % less time in the transformer than fp16, 10 % more pictures/s. Its latents are 2.5 / 4.0 / 4.1 dB below fp16, its pictures 2.3 / 3.7 / 3.8 dB, so it is not free: the default stays fp16.
+- Single samples can be worse than bf16 (`s03n`: at worst -4.4 / -8.9 / -7.3 dB); the model amplifies any rounding, differently for every scene and noise. Fewer than about 10 samples do not rank two mixes.
+- Memory: both forms of the weights are needed: 5.58 GB of weights in place of 4.29 GB (transformer).
+- More 8 bit in pass 2 or 3 costs more than it brings (7 scenes, against `s03`): up, down of layers 10 - 29 in pass 2 -3.1 / -1.7 / -2.0, of all layers -5.1 / -4.4 / -3.2; of layers 20 - 29 in pass 3 -1.5 / -1.4 / -1.7.
+- Did not help enough: 64 strongest input directions apart, 16-bit inputs for the 48 largest tokens (both better in one pass, not built), history pass nearly in fp16, fp16 for one of the three latent frames.
+
+**Two faults of the operator**, only visible in the whole model on the chip: (1) a qf32 sum that the compiler keeps on the stack comes back wrong if its mantissa is 0: whole rows wrong when an input is exactly 0 (24 of 608 probe
+rows, now 0; the simulator does not show it); (2) 16-bit sums need 16 times headroom over the calibration rows, not 2.
+
+Files: `lin8_calib.py` (statistics, channel scales, GPTQ; self-check without arguments), `lin8_export.py` (one layer against numpy), `lin8_model.py` (one weight file, a small program per mix),
+`scene_export.py` (other scenes for the same weights: 53 MB each instead of 5.5 GB, one run 9 s). The mixes as SPEC of `lin8_model.py prog`:
+
+```
+s03    8~^[03]\.;h~.
+s03n   8~^[03]\.;8~^1\.2.\.(up|dn);h~.
+s03k   8~^[03]\.;8~^1\.2.\.;h~.
+```
