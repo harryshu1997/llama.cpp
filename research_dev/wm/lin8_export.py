@@ -1,6 +1,7 @@
 """One 8-bit linear layer of Matrix-Game 2.0 for wm-lin8.h, next to its fp16 form, as a program for wm_one.cpp; and the check of what the phone wrote.
   lin8_export.py OUTDIR up|dn|xo|xq|qkv LAYER      l8.prog, l8.bin (graphs "8" and "16"), ref.npz: exact products and the integer arithmetic of the kernel in numpy
   lin8_export.py check OUTDIR            y8.out, y16.out against ref.npz
+BITS=4 (up and dn: mlp4_export.py): 4-bit weights from GQDIR/w4_*.pt and one range for all input rows, from the histograms GQDIR/rng_*.pt.
 MEAN=1: with the mean of every 8 rows apart (param 7).
 GQDIR = folder with the files of lin8_calib.py: rounded weights, and real input rows (pass 1), repeated to fill 2,640 rows; INP = another file with whole passes (neighbouring rows are alike there, which row means need)."""
 import os, sys, numpy as np
@@ -54,9 +55,30 @@ class Lin8:
         for i, (c0, c1, src, post, nd, iw) in enumerate(parts): h[11 + 6 * i:17 + 6 * i] = c0, c1, src, post, nd, 0 if iw is None else put(dup(iw))
         return tiles8(s.w.astype(np.int8)).tobytes(), h.tobytes() + b"".join(body)
 
+def steps4(Q):  # rounded 4-bit weights as floats: step per output x (-7 .. 7) -> whole numbers, steps
+    m = np.abs(Q).max(1, keepdims=True); st = np.ones_like(m); bad = np.ones(len(Q), bool)
+    for k in (7, 6, 5, 4): t = np.maximum(m / k, 1e-30); ok = (np.abs(Q / t - np.rint(Q / t)).max(1) < 2e-3) & bad; st[ok] = t[ok]; bad &= ~ok
+    assert not bad.any(), int(bad.sum()); return np.rint(Q / st), st[:, 0]
+
+def step_in(GQ, i, op, cut=1e-6):  # step of the mixed inputs: 127 of them cover all but the share cut of the values over six scenes
+    import torch; h = sum(torch.load(f"{GQ}/rng_{c}.pt", mmap=True)["in", p, f"{i:02d}.{op}"][1] for c in "ab" for p in range(4)); return float(((h.cumsum(0) / h.sum()) < 1 - cut).sum() + 1) / 64 / 127
+
+class Lin4(Lin8):
+    """4-bit weights, one range for all rows (step si of the mixed inputs); Q as Lin8 gets it"""
+    def __init__(s, W, Q, q, mu, X, slabs, si=None, like=None, **kw):
+        import types; assert q is None and slabs == 1; s.si = like.si if like else si
+        if like is None: w, sc = steps4(Q); like = types.SimpleNamespace(w=w.astype(np.int64), sc=sc)
+        super().__init__(W, Q, q, mu, X, slabs, like=like, **kw); assert s.sh.max() <= 12
+    def quant(s, v): return np.clip(np.rint(v / (4 * s.si)), -128, 127).astype(np.int64)[None], np.full((1, len(v)), 4 * s.si * 127)
+    def files(s, *a, **kw):
+        from mlp4_export import nib; _, x = super().files(*a, **kw); x = bytearray(x); h = np.frombuffer(x, np.int32, 32); sh = s.sh.reshape(-1, 32); t = np.frombuffer(x, np.uint32, 4 * s.w.shape[0], h[5]).reshape(-1, 4, 32)
+        t[:, 0] = (12 - sh) << 10 | 1 << 30; t[:, 2] = (20 - sh) << 10; t[:, 1] *= 16; t[:, 3] *= 16; h[29] = len(x); x = bytes(x) + np.array([1 / (4 * s.si)] * 64 + [4 * s.si * 127 / 64] * 64, np.float16).tobytes(); return nib(s.w).tobytes(), x  # f16() here rounds but stays float64
+
 if __name__ == "__main__":
     out, op, i = sys.argv[1], sys.argv[2], int(sys.argv[3]); os.makedirs(out, exist_ok=True); GQ = os.environ["GQDIR"]; L = "%02d." % i; nm = L + dict(up="ffn.0", dn="ffn.2", xo="cross_attn.o", xq="cross_attn.q", qkv="self_attn.q")[op]
     z = torch.load(f"{GQ}/gq_{i % 3}.pt", mmap=True); F = z["f", nm].double().numpy() if ("f", nm) in z else 1; Q = np.concatenate([z[n].double().numpy() for n in ([nm, L + "self_attn.k", L + "self_attn.v"] if op == "qkv" else [nm])]); q = z.get(("pl", nm)); mu = z["mu", 1, nm].double().numpy(); X = torch.load(os.environ.get("INP", f"{GQ}/inp_0005.pt"), mmap=True)[1, nm].double().numpy()
+    if B4 := os.environ.get("BITS") == "4":
+        import functools; Lin8 = functools.partial(Lin4, si=step_in(GQ, i, nm[3:])); z4 = torch.load(f"{GQ}/w4_{i % 3}.pt", mmap=True); Q = np.concatenate([z4[n].double().numpy() for n in ([nm, L + "self_attn.k", L + "self_attn.v"] if op == "qkv" else [nm])])
     l = Layer(i); p = l.step(1); o = Out(out, "l8"); raw = lambda name, b: (o.f.write(b), o.t.append(f"T {name} 1 {len(b) // 2} 1 W {o.at}"), setattr(o, "at", o.at + len(b)), o.f.write(bytes(-o.at % 4096)), setattr(o, "at", o.at + -o.at % 4096))
     G = lambda n: me.g(f"blocks.{i}.{n}"); W = np.concatenate([G(n[3:] + ".weight") for n in (nm, L + "self_attn.k", L + "self_attn.v")]) if op == "qkv" else {"up": l.Wup, "dn": l.Wdn, "xo": l.Wxo, "xq": G("cross_attn.q.weight")}[op]
     k0 = X.shape[1]; rng = np.random.default_rng(0); idx = np.arange(M) % len(X); hard = lambda x: len(X) < M and (x.__setitem__((slice(1, None, 3), slice(32, 64)), -x[1::3, :32]), x.__setitem__((slice(2, None, 3), 5), 0)); NC = int(os.environ.get("NC", "128")); nw = int(os.environ.get("NW", "7")); more = {}; res = None
@@ -84,7 +106,7 @@ if __name__ == "__main__":
     for t in ["y8", "y16"]: o.mem(t, no, MP); [o.mem(t + c, D, MP) for c in more]
     if more: o.weight("rope", me.rope_tab(c, s), 256, MP)
     if res is not None: o.weight("r", act(res, MP), n, MP)
-    par[7] = int("MEAN" in os.environ)
+    par[7] = int("MEAN" in os.environ); par[4] = 4 * B4
     o.o.append("L 8"); o.op("lin8", "y8", par, ["w8", "x8", "r" if res is not None else "y8k" if more else "e8", "e8"] + (["y8v", "rope"] if more else []))
     o.o.append("L 16"); o.op("lin16", "y16", *(({0: fbits(1e-6), 3: 2, 6: 2 * (op == "up"), 8: 279, 10: mc, 11: nc}, ["w16", "x16", "e16"] + (["y16k", "y16v", "rope"] if more else [])) if res is None else ({3: 3, 8: 151, 9: 8 * (op == "dn"), 10: mc, 11: nc}, ["w16", "x16", "r", "e16"])))
     o.f.close(); open(out + "/l8.prog", "w").write("\n".join(o.t + o.o) + "\n"); np.savez(out + "/ref.npz", y0=y0, y8=y8, **({"y0k": m0[0], "y8k": m8[0], "y0v": m0[1], "y8v": m8[1]} if more else {})); print(f"8-bit arithmetic against the exact product {err(y8, y0):.2e}" + (f", without the residual {err(y8 - res, y0 - res):.2e}" if res is not None else ""))

@@ -29,6 +29,7 @@
 // 4096, 8192  timing probes (g_wm_probe below)
 // 16384  (alone) an attention with few keys, the projection of its result and the residual add as one stream (wm-stream.h)
 // 32768  (alone) one linear layer with 8-bit products (wm-lin8.h)
+// 65536  (alone) the feed-forward part with 4-bit weights (wm-mlp4.h)
 // [3] = index among the sources of the extras a real model needs: LayerNorm, scales, biases, gates, q / k norm with the
 //       rotary embedding, several output tensors (wm_ext_t in wm-real.h; 1 slab or more, fp16 tile order in and out)
 // Other params as on the stock path: [6] 1 = squared ReLU on the output, 2 = GELU, 3 = SiLU on the output (2 and 3 with
@@ -1568,6 +1569,7 @@ static int wm_handoff(struct htp_ops_context * octx) {
 #include "wm-conv.h"    // layout bit 2048
 #include "wm-stream.h"  // layout bit 16384
 #include "wm-lin8.h"    // layout bit 32768
+#include "wm-mlp4.h"    // layout bit 65536
 
 #ifdef HTP_PROBE_HMX8
 #include "wm-probe8.h"
@@ -1586,6 +1588,9 @@ static int wm_op(struct htp_ops_context * octx) {
     const struct htp_tensor * w = octx->src[lay == 16384 ? 3 : 0];
     g_wm_w_hi     = w ? w->flags >> 24 : 0;
     g_wm_w_cut    = g_wm_w_hi && (w->data & ((1ull << WM_EXT_BITS) - 1)) + (uint64_t) w->size > (1ull << WM_EXT_BITS);
+    if (lay == 65536) {
+        return wm_mlp4(octx) == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
+    }
     if (lay == 32768) {
         return wm_lin8(octx) == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
     }

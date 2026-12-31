@@ -1,7 +1,8 @@
 // wm-probe8.h: speed of 8-bit products on the matrix unit (timing probe, only with -DHTP_PROBE_HMX8: every op of wm-linear.h then runs this instead).
 // u8 activation tiles (2 KB: 64 rows x 32 inputs) times s8 weight tiles (1 KB: 32 x 32) against fp16 (2 KB each, 32 rows).
 // Call 0 of 3: slots 0 - 6 = cycles * 1000 per activation tile, see v; call 1: wrong 16-bit results of 2048 in slot 0; call 2: weights of fewer bits:
-// slots 0 - 6 = 8 bit, 4 bit, 4 bit :2x (two sets of 32 outputs), 2 bit, 1 bit, 8 bit and 2 bit on the same inputs, 8 bit and 4 bit.
+// slots 0 - 6 = 8 bit, 4 bit, 4 bit :2x (two sets of 32 outputs), 2 bit, 1 bit, 8 bit and 2 bit on the same inputs, 8 bit and 4 bit;
+// call 3: 4 bit :2x with both sets stored: 48 input tiles to u8, 280 tiles to 16 bits, 280 tiles without the stores.
 #define P8_K 48
 #define P8_R 8
 #define P8_N 32
@@ -47,8 +48,45 @@ static void __attribute__((noinline)) p8_out16(uint32_t o, const uint32_t * t) {
     Q6_bias_mxmem2_A((void *) (t + 64));
     Q6_mxmem_AR_after_ub((void *) (o + 2048), 0);
 }
+// both sets of 32 outputs of :2x products; the bias sets 0 - 3 are already there
+static void __attribute__((noinline)) p8_two8(uint32_t o) {
+    Q6_cvt_ub_acc_R_sc0(3);
+    __builtin_HEXAGON_M8_mxmem_deep((void *) o, 0);
+    Q6_cvt_ub_acc_R_sc1(3);
+    __builtin_HEXAGON_M8_mxmem_deep((void *) (o + 2048), 0);
+}
+static void __attribute__((noinline)) p8_two16(uint32_t o) {
+    Q6_cvt_ub_acc_R_sc0(3);
+    __builtin_HEXAGON_M8_mxmem_deep((void *) o, 0);
+    Q6_cvt_ub_acc_R_sc0(3 | 1 << 12);
+    __builtin_HEXAGON_M8_mxmem_deep((void *) (o + 2048), 0);
+    Q6_cvt_ub_acc_R_sc1(3);
+    __builtin_HEXAGON_M8_mxmem_deep((void *) (o + 4096), 0);
+    Q6_cvt_ub_acc_R_sc1(3 | 1 << 12);
+    __builtin_HEXAGON_M8_mxmem_deep((void *) (o + 6144), 0);
+}
 static void __attribute__((noinline)) p8_out8(uint32_t o) {
     Q6_mxmem_AR_after_sat_ub((void *) o, 0);
+}
+
+static void __attribute__((optnone, noinline)) p8_job2(void * data) {
+    p8_t *         p  = (p8_t *) data;
+    const uint32_t K = p->v == 20 ? 48 : 280, a = (uint32_t) p->a, w = (uint32_t) p->w, n = 8 * 32 * 48 * 4 / K;
+    const uint64_t t0 = hex_get_cycles();
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t wi = w + i % 8 * K * 1024;
+        p8_begin(p->t);
+        Q6_bias_mxmem2_A((void *) ((uint32_t) (p->t + 64) | 1));
+        for (uint32_t k = 0; k < K; k += 32) {
+            p8_n2x(a + k * 2048, wi + k * 1024, hex_smin(K - k, 32));
+        }
+        if (p->v == 20) {
+            p8_two8((uint32_t) p->o + i % 64 * 4096);
+        } else if (p->v == 21) {
+            p8_two16((uint32_t) p->o + i % 64 * 8192);
+        }
+    }
+    p->cyc = (hex_get_cycles() - t0) * (8 * 32 * 48 * 4) / (n * K);
 }
 
 static void __attribute__((optnone, noinline)) p8_job(void * data) {
@@ -131,10 +169,10 @@ static int __attribute__((optnone, noinline)) p8_probe(struct htp_ops_context * 
     }
     memset(g_wm_ph, 0, sizeof(g_wm_ph));
     g_wm_ph[7]      = 1;
-    const int call = calls++ % 3, check = call == 1;
-    for (int v = check ? 1 : 0; v < (check ? 2 : 7); ++v) {
-        p.v = v + (call == 2 ? 10 : 0);
-        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(p8_job, &p));
+    const int call = calls++ % 4, check = call == 1;
+    for (int v = check ? 1 : 0; v < (check ? 2 : call == 3 ? 3 : 7); ++v) {
+        p.v = v + (call == 2 ? 10 : call == 3 ? 20 : 0);
+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(call == 3 ? p8_job2 : p8_job, &p));
         hmx_queue_pop(ctx->hmx_queue);
         g_wm_ph[v] = p.cyc * 1000 / (4 * P8_R * P8_N * P8_K) << 4;
     }

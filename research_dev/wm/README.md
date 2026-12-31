@@ -1584,7 +1584,7 @@ Free runs, block 1, 6 scenes, dB minus bf16, 4 bit in pass 1 alone (8 bit with m
 mean of the values apart and a range per row and frame 10.5 / 8.4. As costly as all linear layers together, for at most about 54 ms per block (derived): the softmax fills the vector threads for 3.3 of the 3.85 ms. Not built.
 
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
-products because it is the same hardware. It has no shift of the running sum, so both halves also leave as sums of their own and the vector threads add them.
+products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
 - Who is busy in the 8-bit layers alone (`g_wm_ph`): up projection matrix unit 86 %, vector threads 80 %; down 82 / 65 %; q k v 67 / 76 %. Products twice as fast would make a layer at most 1.2 - 1.4x faster (derived).
 - Low half only for the most important inputs (`lin8_split4.py`, weight error by the calibration statistics, GPTQ with the bits of each input): the inputs matter almost equally, a quarter of them holds 28 - 35 % of the energy (down projection without the mixing: 50 - 56 %).
   Error against full 8 bit, layers 4, 16, 25, feed-forward and q, mixed or not: none 11 - 13x, a quarter 9 - 13x, half 8 - 12x, three quarters 5.5 - 9.5x. No use.
@@ -1648,3 +1648,93 @@ sums in pieces of 32 inputs, and weights scaled to about 1 (transformed they fel
 - The whole last level (6 convolutions, the one behind the upsampling, the head, norms) would keep the GPU busy 50 - 65 % of the time (derived), at 1,200 MHz even at 40 % load (read from the driver). It takes 240 ms cold, about 300 ms warm, off the NPU.
   So about +8 % pictures/s cold and nothing worth having in a continuous run (derived).
 - Not done: norm, SiLU, residual, picture cache, upsampling, sharing the memory with the NPU.
+
+## Step 41: the feed-forward part as one kernel with 4-bit weights (`htp/wm-mlp4.h`, `mlp4_export.py`; 4-bit mode of `wm-lin8.h`; not the default)
+
+Request of the user: an int4 kernel at the hardware limit. A 4-bit product alone is no faster than an 8-bit one (step 39). What 4 bits give: two sets of 32 outputs from one pass over the inputs, and half the weight
+bytes to read. That only pays when nothing else is in the way, and with up and down as two ops the hidden values (2,656 x 8,960) go to memory and back as fp16 and the vector threads are as busy as the matrix unit.
+
+**The instruction** (simulator, every item bit for bit against C; `int8/hmx8/s10.c - s13.c` on the data disk):
+
+- `weight.n=mxmem():2x` with tiles laid out as for s8 (`byte[in / 4 * 128 + out * 4 + in % 4]`, 1 KB per 32 inputs x 64 outputs): low half of a byte = outputs 0 - 31, high half = outputs 32 - 63, signed.
+- Both sets leave with `cvt.ub=acc():sc0` / `:sc1`, each followed by the `:deep` store (`__builtin_HEXAGON_M8_mxmem_deep`; the plain store writes every other row pair only, and the header's macros for it are broken).
+  A plain convert gives low + 16 x high = the 8-bit product.
+- The operand of the convert: bit 0 keeps the sums, bit 1 = no clipping at 0 (low bytes), bits 13:12 = one of four bias sets (`bias=mxmem2(ptr | set)`).
+- The sums are 16 times too large inside: biases x 16, scale exponent 4 lower. Output = floor((sum + bias) x m >> (31 - e)), 12 bits of m: about 1 % of the results differ by 1 from rounding to nearest.
+  16 bits = a high byte and a low byte with different exponents: exact. The largest sums at 280 input tiles do not overflow.
+- A 256-byte table per tile by 8 `vlut32` on the two halves: exact.
+
+**The kernel** (layout bit 65536 alone): input rows -> LayerNorm, channel means, Hadamard mix, u8 with ONE fixed range; up: u8 x 4-bit tiles, the sums leave as u8 with a scale and bias per hidden unit;
+GELU: a 256-byte table per 32 hidden units, in place; down: all 280 hidden tiles at once, 16 bits out; vector threads: x column factor + bias + residual. The hidden values never leave the 8 MB of fast memory, so
+rows go in blocks of 576 and the weights (13.8 MB) are read once per block: 5 times. The matrix unit runs the whole op as one job of its queue and waits on counters; the main thread only moves data.
+
+**Fixed ranges** (all roundings are done by the matrix unit, so no range can depend on the row). Ranges from full fp32 runs of six scenes (`lin8_calib.py ranges`), tested on rows of a seventh, layers 4, 9, 16, 25, error of the
+feed-forward output: fixed ranges + table with exact weights 1.6 - 3.1 %; 4-bit weights alone 5.3 - 12.6 %; all together, with the hidden steps held in [0.02, 0.03]: 5.7 - 9.9 %. A free step per tile is worse (10 - 18 %):
+units with large steps then dominate the 4-bit down weights. Ranges from 64 rows only cut large values (8 %).
+
+**One layer on the phone** (layer 16, real rows, cold, 2,036 MHz; kernel against numpy 0.43 %, the simulator gave the same):
+
+| feed-forward part | ms |
+|---|---|
+| fp16 | about 6.8 |
+| 8 bit, two kernels (step 38), in the model | about 3.9 (from the whole-model difference below) |
+| 4 bit, this kernel, op time | 1.67 - 1.73 |
+
+Where the 1.7 ms go (`g_wm_ph`, medians of 12, two runs of the same setting):
+
+| | ms |
+|---|---|
+| matrix unit busy | 1.37 - 1.40 |
+| it waits for the first input rows | 0.06 |
+| it waits for up weights | 0.03 - 0.06 |
+| it waits for down weights | 0.18 - 0.23 |
+| vector threads, summed over 7: input rows 1.2, table and output 2.4 | (3 threads: op time +2 %) |
+
+- The memory bus carries 93 MB per call (weights 5 x 13.8, input, residual, output 8.2 each) = 1.27 ms at 73.5 GB/s (derived). In the down phase a job of 5.9 us needs 0.51 MB (weights, residual, store, and the
+  next block's input rows) = 6.9 us of bus: the down phase is bound by the bus, the up phase leaves a third of it idle. Floor of this structure: about 1.55 - 1.6 ms (derived); we are 4 - 12 % above it.
+- Buffers (9 settings, one run): more weight buffers for down, fewer or more input threads, 1 chunk per up job: 1.69 - 1.78 ms, inside the spread of the default (1.67, 1.73). Two output buffers only: 2.2 ms.
+- What would lower the floor is more fast memory: 4 blocks instead of 5 need 8.5 MB, we have 8.3. Not built: the next block's input rows converted during the up phase (needs 0.9 MB more).
+
+**Whole model** (OnePlus 15, scene 0000, 6 s before every pass, 3 runs interleaved, blocks 1 and 2, median of 6; phone awake, battery 33.1 - 34.5 C; `model/tm2.sh` on the data disk):
+
+| | transformer, ms per block | pictures/s |
+|---|---|---|
+| all 8 bit (step 38) | 1,618 (1,600 - 1,625) | 5.25 |
+| feed-forward in this kernel, rest 8 bit (`f4m`) | 1,345 (1,339 - 1,358) = -17 % | 5.92 = +13 % |
+| also q k v, cross-attention q and o in 4 bit (`f4b`) | 1,299 (1,281 - 1,304) = -20 % | 6.07 = +16 % |
+
+- A series 50 minutes earlier (same rule, the phone had just been in use): all 8 bit 1,595 ms, 5.31; `f4m` 1,337 ms, 5.98; the fused kernel with 8-bit weights (an option then, removed) 1,617 ms, 5.28.
+- A phone that is asleep caps its CPU at 2.0 of 3.6 GHz, and the NPU's memory traffic gets slower with it: transformer +2 - 3 %, decoder 690 instead of 610 - 650 ms, 0.2 pictures/s less in every variant.
+  Two series were lost to that; `tm2.sh` wakes the phone before every run and prints the cap.
+- The 4-bit q k v and cross-attention layers give 46 ms per block, less than the single-layer times say (0.55 ms x 120 passes = 66 ms).
+
+Latents, dB minus bf16, blocks 1 / 2 / 3 (scenes 0000, 0005, 0009; all 8 bit on these three: +2.6 .. -4.1 in block 1):
+
+| | blocks 1 / 2 / 3 |
+|---|---|
+| feed-forward 4 bit, old way (8-bit kernel, weights 16 x (-7 .. 7)) | -15.5 / -14.1 / -10.3 |
+| feed-forward in this kernel (`f4m`) | -16.5 / -16.0 / -11.1 |
+| the same, history pass with 8-bit weights | -16.5 / -16.1 / -11.1 (no help) |
+| this kernel with 8-bit weights everywhere | -11.2 / -12.6 / -9.9 |
+| q k v, cross-attention q and o in 4 bit, feed-forward 8 bit (`f4q`) | -11.0 / -12.0 / -9.4 |
+| all of them in 4 bit (`f4b`) | -16.9 / -16.4 / -11.6 |
+
+- The kernel costs about 1 dB over 4-bit weights done the old way: the weights are the error, not the fixed ranges. With 8-bit weights the fixed ranges are the error (10 dB below the 8-bit kernels) and the time is that of
+  the 8-bit kernels (4.0 ms a layer): no use, the option was taken out again.
+- Pictures (33 per scene, the model's own decoder on the server), PSNR in dB against the exact run, blocks 1 / 2 / 3:
+
+| scene | all 8 bit | `f4m` | `f4b` |
+|---|---|---|---|
+| 0000 | 36.6 / 26.6 / 17.1 | 17.1 / 15.7 / 14.8 | 17.1 / 15.6 / 13.6 |
+| 0005 | 39.7 / 26.5 / 25.9 | 29.7 / 21.8 / 20.7 | 28.7 / 21.1 / 20.5 |
+| 0009 | 45.1 / 40.2 / 35.5 | 32.4 / 26.1 / 23.3 | 31.6 / 25.8 / 23.0 |
+
+  Both 4-bit variants are sharp (0.97 - 1.02 of the exact run's gradient), mean colour within 2.8 of 255, same camera path. The content drifts earlier than with 8 bit; by eye no artefacts and no difference in quality
+  (3 scenes, pictures 16 and 32 looked at).
+
+**4-bit mode of the 8-bit kernel** (`wm-lin8.h` op param 4 = 4: q k v, cross-attention q and o; one range for all rows, two column tiles per product, no row means). Kernel against numpy on the phone: 0.03 - 0.45 %.
+Single layer, 8 bit -> 4 bit: q k v 1.43 -> 1.20 ms, cross q 0.78 -> 0.60, cross o 0.71 -> 0.57.
+A first run of the whole model gave NaN: the exporter wrote the range table as float64 (`f16()` of `model_export.py` rounds but keeps the type). The times measured with that table were wrong too (slower than 8 bit).
+
+Files: `htp/wm-mlp4.h` (kernel; profile slots in its header), `wm-lin8.h` (shared 4-bit products and stores, 4-bit mode), `wm-probe8.h` call 3 (rates), `mlp4_export.py` (no arguments: self-check; `round`, `layer`, `check`,
+`model`, `prog`), `lin8_calib.py ranges`, `lin8_export.py` / `lin8_model.py` (`BITS=4`, class `Lin4`).

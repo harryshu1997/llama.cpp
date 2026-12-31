@@ -2,6 +2,8 @@
   lin8_calib.py                       self-check
   lin8_calib.py stats OUT.pt SCENE..  second moments of the inputs of every linear layer over a fp32 run (2 blocks a scene) and their channel means in every kind of pass
   lin8_calib.py inputs SCENE          inp_SCENE.pt: 128 real input rows per layer of the passes 1 and 2 (they set the shifts)
+  lin8_calib.py ranges OUT.pt SCENE..  for fixed ranges (4-bit kernels), after round, over a fp32 run (2 blocks a scene), by kind of pass: ("hid", pass, "LL.ffn.0") the largest value of every hidden unit
+                                      before the activation; ("in", pass, name) largest and histogram (bins of 1/64) of the mixed inputs of q, cross q, cross o, ffn.0. mlp4_export.py wants rng_a.pt, rng_b.pt
   lin8_calib.py round PART/OF STATS.pt ..   gq_PART.pt for the layers with number % OF = PART: "LL.name" rounded weights (mixed basis), "f" channel scales, "mu" means, "pl" order of the
                                       hidden units. lin8_model.py wants OF = 3
 Weights are rounded with GPTQ (Frantar et al. 2022), one scale per output. The inputs are mixed by Hadamard steps before their rounding, so that no channel sets the range alone."""
@@ -69,6 +71,18 @@ def inputs(scene):
     for l in L: l.register_forward_pre_hook(f)
     exec(compile(rest, "res16_real.py", "exec"), G)
 
+def ranges(out, scenes):
+    out = os.path.abspath(out); GQ = {k: v for p in range(3) for k, v in torch.load(f"{os.path.dirname(out)}/gq_{p}.pt", mmap=True).items() if isinstance(k, tuple)}; G, L, _ = model(scenes[0], 2); n = G["npass"]; R = {}
+    def add(l, a, o):
+        x = a[0].reshape(-1, a[0].shape[-1]); p = n[0] % 4
+        if x.shape[0] < 880: return
+        if l.name.endswith("ffn.0"): m = R.setdefault(("hid", p, l.name), [torch.full((o.shape[-1],), -9.)]); m[0] = torch.maximum(m[0], o.reshape(-1, o.shape[-1]).amax(0))
+        v = rot((x - GQ["mu", p, l.name]) * GQ.get(("f", l.name), 1)).abs(); m = R.setdefault(("in", p, l.name), [0., torch.zeros(8192, dtype=torch.double)]); m[0] = max(m[0], float(v.max())); m[1] += torch.histc(v, 8192, 0, 128).double()
+    for l in L:
+        if l.name.split(".", 1)[1] in ("self_attn.q", "cross_attn.q", "cross_attn.o", "ffn.0"): l.register_forward_hook(add)
+    for sc in scenes: n[0] = 0; torch.manual_seed(int(sc)); G["pipe"].inference(noise=torch.randn(1, 16, 6, 44, 80), conditional_dict=torch.load(HERE + f"/cond_{sc}.pt"), return_latents=True, mode="universal"); print("scene", sc, flush=True)
+    torch.save(R, out)
+
 def rounded(part, files):
     from safetensors import safe_open
     torch.set_num_threads(int(os.environ.get("T", "32"))); A = [torch.load(f, mmap=True) for f in files]; w = safe_open(CK, "pt"); K = {k.split("blocks.")[1][:-7]: k for k in w.keys() if "blocks." in k and k.endswith(".weight")}; O = {}; t0 = time.time(); part, of = map(int, part.split("/"))
@@ -90,5 +104,6 @@ if __name__ == "__main__":
     if not a: check()
     elif a[0] == "stats": stats(a[1], a[2:])
     elif a[0] == "inputs": inputs(a[1])
+    elif a[0] == "ranges": ranges(a[1], a[2:])
     elif a[0] == "round": rounded(a[1], a[2:])
     else: sys.exit(__doc__)

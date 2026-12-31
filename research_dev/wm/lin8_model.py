@@ -8,21 +8,22 @@ In a pass where dn is 8 bit, up (8 bit then) writes the hidden units in the orde
 import os, re, sys, numpy as np
 D, FF, NW = 1536, 8960, 7; OPS = ("qkv", "xq", "xo", "up", "dn")
 
-def layer(i):  # [(name, bytes, ne0, ne1)] of layer i
-    import torch, model_export as me; from lin8_export import Lin8; from model_export import Layer, tiles
+def layer(i, bits=8):  # [(name, bytes, ne0, ne1)] of layer i; bits 4: qkv, xq, xo with 4-bit weights and one range for the inputs
+    import torch, functools, model_export as me; from lin8_export import Lin8, Lin4, step_in; from model_export import Layer, tiles
     GQ = os.environ["GQDIR"]; torch.set_num_threads(8); Z = torch.load(f"{GQ}/gq_{i % 3}.pt", mmap=True); INP = torch.load(GQ + "/inp_0005.pt", mmap=True); np64 = lambda t: t.double().numpy(); res = []
-    l = Layer(i); n = f"l{i:02d}."; nm = lambda o: "%02d.%s" % (i, o); G = lambda o: me.g(f"blocks.{i}.{o}"); e = [l.mod + me.EMB[t][1] for t in range(4)]
-    F = {o: np64(Z["f", nm(o)]) for o in ("self_attn.q", "cross_attn.q", "ffn.0")}; Q = lambda o: np64(Z[nm(o)])  # channel scales, folded into the scale after the LayerNorm; weights rounded for them
+    Z4 = torch.load(f"{GQ}/w4_{i % 3}.pt", mmap=True) if bits == 4 else None; l = Layer(i); n = f"l{i:02d}."; nm = lambda o: "%02d.%s" % (i, o); G = lambda o: me.g(f"blocks.{i}.{o}"); e = [l.mod + me.EMB[t][1] for t in range(4)]
+    F = {o: np64(Z["f", nm(o)]) for o in ("self_attn.q", "cross_attn.q", "ffn.0")}; Q = lambda o: np64((Z if bits == 8 else Z4)[nm(o)])  # channel scales, folded into the scale after the LayerNorm; weights rounded for them
     def put(o, W, Wr, q, inp, slabs, step):  # step(t): shift of the inputs, gate, bias, scale, more arguments of files()
-        X = np.concatenate([np64(INP[p, nm(inp)]) for p in (1, 2) if (p, nm(inp)) in INP]); r = None; f = F.get(inp, 1)
+        X = np.concatenate([np64(INP[p, nm(inp)]) for p in (1, 2) if (p, nm(inp)) in INP]); r = None; f = F.get(inp, 1); L8 = Lin8 if bits == 8 else functools.partial(Lin4, si=step_in(GQ, i, inp))
         for t in range(4):
-            sh, gate, bias, S, more = step(t); r = Lin8(W / f, Wr, q, (np64(Z["mu", t, nm(inp)]) - sh) * f, (X - sh) * f, slabs, gate=gate, bias=bias + W @ (sh * np.ones(W.shape[1])), like=r); b, x = r.files(None if S is None else S * f, **more)
-            res.append((f"{n}{o}.x{t}", x, len(x) // 2, 1)); t or res.append((f"{n}{o}.w8", b, r.w.shape[1] // 2, len(r.w)))
+            sh, gate, bias, S, more = step(t); r = L8(W / f, Wr, q, (np64(Z["mu", t, nm(inp)]) - sh) * f, (X - sh) * f, slabs, gate=gate, bias=bias + W @ (sh * np.ones(W.shape[1])), like=r); b, x = r.files(None if S is None else S * f, **more)
+            res.append((f"{n}{o}.x{t}", x, len(x) // 2, 1)); t or res.append((f"{n}{o}.w8", b, len(b) // 2 // len(r.w), len(r.w)))
     parts = [(0, D, 0, 3, D, l.uq ** .5), (D, 2 * D, 2, 7, D, l.uk ** .5), (2 * D, 3 * D, 4, 0, 0, None)]; three = lambda s: np.concatenate([G(f"self_attn.{c}.{s}") for c in "qkv"])
     gq = np.concatenate([G("self_attn.norm_q.weight"), G("self_attn.norm_k.weight"), np.ones(D)])
     put("qkv", three("weight"), np.concatenate([Q("self_attn." + c) for c in "qkv"]), None, "self_attn.q", 1, lambda t: (e[t][0], gq, three("bias"), 1 + e[t][1], dict(parts=parts, rope=5, dh=128)))
     put("xq", G("cross_attn.q.weight"), Q("cross_attn.q"), None, "cross_attn.q", 1, lambda t: (G("norm3.bias"), G("cross_attn.norm_q.weight"), G("cross_attn.q.bias"), l.Sx, dict(parts=[(0, D, 0, 1, D, l.ux ** .5)])))
     put("xo", l.Wxo, Q("cross_attn.o"), None, "cross_attn.o", 1, lambda t: (0, None, l.bxo, None, {}))
+    if bits == 4: return res
     pl = Z["pl", nm("ffn.2")]; wide = lambda a: np.concatenate([a, np.zeros((len(pl) - FF,) + a.shape[1:])])[pl.numpy()]
     put("up", l.Wup, Q("ffn.0"), None, "ffn.0", 1, lambda t: (e[t][3], None, l.bup, 1 + e[t][4], {}))
     put("upo", wide(l.Wup), wide(Q("ffn.0")), None, "ffn.0", 1, lambda t: (e[t][3], None, wide(l.bup), 1 + e[t][4], {}))
