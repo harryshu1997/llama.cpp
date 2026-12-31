@@ -1583,6 +1583,17 @@ Free runs, block 1, 6 scenes, dB minus bf16, 4 bit in pass 1 alone (8 bit with m
 **Self-attention products in 8 bit** (simulated, one pass, scenes 0001 / 0005, error of the model's output, 1e-3; fp16 1.8 / 1.6, all linear layers in 8 bit with means 7.7 / 5.5): scores 7.7 / 5.1, probabilities times values 19.3 / 29.9, with the
 mean of the values apart and a range per row and frame 10.5 / 8.4. As costly as all linear layers together, for at most about 54 ms per block (derived): the softmax fills the vector threads for 3.3 of the 3.85 ms. Not built.
 
+**Why, by step** (`int8/a3d/cap.py`: scene 0005, block 2, second denoising pass, all 30 layers, 2640 queries x 5280 keys x 12 heads; error of the step's own output as a ratio of norms, median over the layers):
+
+| step | 8 bit | what the kernel's form does |
+|---|---|---|
+| probabilities times values | 2.6 % (fp16 0.02 %) | one range per row: the largest probability (median 0.09) fills the 255 steps; 83 % of the probabilities round to 0 (3.8 % of the row's sum), another 10.5 % sit at 1 - 3 steps (11 % of the sum). Values in 8 bit alone: 0.5 % |
+| the same, mean of the values apart / and a range per frame | 1.4 % / 0.9 % | what rounds to 0 then gives the mean; still 56 times fp16 |
+| scores | 0.7 % of the attention's output | score error 0.029 against 0.0014 in fp16 (standard deviation); the softmax turns it into a factor on every probability, 1.5 % on average (weighted by probability) |
+| output projection | 1.1 % (weights 0.7 %, inputs 0.9 %); q: 0.7 % | not large by itself. The largest input of a token sits in 254 different channels over a layer (10 % of the tokens in the most common one; cross-attention q: 99 % in channel 1188, 2.9 %), so no column can be taken out |
+
+Page with 3D figures of one real row and of two operand tiles: artifact f639b1a8 (`int8/a3d/fig.py`, `page.html`, `make.py`; looked at once with the headless Chromium of the Playwright cache).
+
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
 - Who is busy in the 8-bit layers alone (`g_wm_ph`): up projection matrix unit 86 %, vector threads 80 %; down 82 / 65 %; q k v 67 / 76 %. Products twice as fast would make a layer at most 1.2 - 1.4x faster (derived).
