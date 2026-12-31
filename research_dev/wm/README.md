@@ -1859,4 +1859,20 @@ No gain: the first has larger steps for some columns of the 4-bit down weights (
 Neither is kept (the exporter is as in step 41). A single layer's error had rated the cut at a thirtieth to a hundredth of the weights' error (`clipstat.py`), the first pass alone at half of everything, the whole run at nothing: only the whole run counts.
 Replacing single hidden units by exact ones makes the result worse (6.1 - 6.8e-3 for 32 - 128 units): the rounded down weights compensate each other.
 
-Why the dB hardly move: by the latents the feed-forward in 4 bit is about as far from the exact run (18.7 dB in block 1, 10 scenes) as the exact model with another noise seed (15.7 dB). In that range halving an error source moves little.
+**The third pass alone** (`sim5.py`: passes 1 and 2 exact, 4 bit in pass 3 only, error of its output on the exact model's input, scene 0009, relative and squared, 1e-3):
+
+| | error | |
+|---|---|---|
+| 4-bit kernel | 2.25 | |
+| exact up weights / exact down weights | 1.49 / 1.71 | -34 % / -24 % |
+| exact weights, only the kernel's own roundings | 0.86 | 38 % of the error |
+| of these: the cut at the ranges alone / u8 steps of the hidden values without the cut | 0.62 / 0.27 | |
+| 4 bit with the cut-off part added back | 1.97 | -12 % |
+| 4 bit in layers 0 - 9 / 10 - 19 / 20 - 29 only | 0.61 / 0.94 / 0.76 | they add up |
+| whole feed-forward error removed in the 64 / 256 most amplified directions | 1.83 / 1.44 | -18 % / -36 % |
+
+In the pass that decides most of the result the weights are 60 % of the error, spread evenly over the layers and over up and down; no single source to treat.
+
+Why the dB hardly move: by the latents the feed-forward in 4 bit is about as far from the exact run (18.7 dB in block 1, 10 scenes) as the exact model with another noise seed (15.7 dB). The errors of a pass add up
+(table above), the result does not follow: 4 bit in half of the layers is 0.6 dB better in block 1 than in all of them. The rounding has moved the run to another sample of the same scene, and a part of the error
+taken away does not bring it back; that takes an error about 30 times smaller (8 bit).
