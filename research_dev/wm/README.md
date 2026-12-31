@@ -1743,3 +1743,120 @@ A first run of the whole model gave NaN: the exporter wrote the range table as f
 
 Files: `htp/wm-mlp4.h` (kernel; profile slots in its header), `wm-lin8.h` (shared 4-bit products and stores, 4-bit mode), `wm-probe8.h` call 3 (rates), `mlp4_export.py` (no arguments: self-check; `round`, `layer`, `check`,
 `model`, `prog`), `lin8_calib.py ranges`, `lin8_export.py` / `lin8_model.py` (`BITS=4`, class `Lin4`).
+
+## Step 42: how far the three precisions are from the limit of the chip (`model/budget2.py`, `model/lim.sh` on the data disk)
+
+Question of the user: how far is the version we have from the hardware limit of the NPU. OnePlus 15, scene 0000, whole pipeline with decoder, 6 s before every pass, phone awake, 2,035 MHz, battery
+30.2 - 32.9 C at the start, `GGML_HEXAGON_PROFILE=2` (costs nothing: fp16 2,122 - 2,125 ms per block with it, 2,118 - 2,125 without), 2 runs each in opposite order, second block (passes with history).
+
+**Floor** = the matrix multiplies of a pass at the unit's top rate and nothing else: 4.93 cycles per multiply at 2,036 MHz (step 26). One multiply: fp16 32 rows x 32 inputs x 32 outputs, u8 x s8
+64 x 32 x 32, 4 bit 64 x 32 x 64. The fused 4-bit kernel runs at that rate (564,480 multiplies = 1.37 ms; its unit is busy 1.37 - 1.40 ms, step 41).
+
+| ms per pass | fp16 (the default) | all 8 bit | all 4 bit (`f4b`) |
+|---|---|---|---|
+| on the clock, two runs | 543, 530 | 419, 412 | 331, 331 |
+| floor | 382 = 71 % | 264 = 64 % | 206 = 62 % |
+| core clock below its top | 21 | 0.5 | 0 |
+| matrix unit busy above the floor | 45 | 42 | 39 |
+| matrix unit idle inside the ops | 83 | 104 | 83 |
+| between ops | 5 | 6 | 4 |
+
+Self-attention, its output projection and the action modules are fp16 in all three. By op, `f4b`, ms per pass (mean of the two runs):
+
+| op | n | time | floor | busy above the floor | idle |
+|---|---|---|---|---|---|
+| self-attention (fp16) | 30 | 116.2 | 95.9 | 14.8 | 5.5 |
+| feed-forward, one 4-bit kernel | 30 | 57.8 | 40.7 | 16.7 | 0.4 |
+| q, k, v (4 bit) | 30 | 41.8 | 10.5 | 1.6 | 29.6 |
+| action modules, linear (fp16) | 60 | 31.0 | 22.2 | 1.9 | 6.9 |
+| self-attention o (fp16) | 30 | 19.3 | 14.6 | 1.0 | 3.8 |
+| cross q (4 bit) | 30 | 14.8 | 3.5 | 1.6 | 9.8 |
+| cross o (4 bit) | 30 | 14.0 | 3.5 | 0.5 | 10.0 |
+| frame attention + projection | 15 | 13.6 | 4.8 | 0.1 | 8.7 |
+| cross-attention | 30 | 10.7 | 5.7 | 0.0 | 5.0 |
+| keyboard attention + projection | 15 | 7.9 | 4.8 | 0.5 | 2.6 |
+
+- Self-attention is the largest item now: 35 % of the pass and 47 % of the floor, and 83 % of its own time is floor.
+- The feed-forward kernel's unit counts as busy while it waits for weights (it polls), so its 16.7 are the waits of step 41 plus 0.2 ms per op that the kernel loses inside the model
+  (1.93 ms against 1.67 - 1.73 alone).
+- q, k, v and the two cross projections in 4 bit: the products are a quarter of the op. The rest is vector work: LayerNorm and u8 rows in, 12 M results per op to fp16 and the rotary embedding
+  out. Reading their bytes takes 13.4 + 6.2 + 8.0 ms at 73.5 GB/s (derived), so at most 43 of the 71 ms could go, and only if q, k, v stayed in tiles for the attention.
+
+Decoder, ms per block of 12 pictures (the same ops in all three; 6 runs): on the clock 634 - 697, of which the matrix unit is busy 389 - 390 (58 %).
+
+| level | ops | time | matrix unit busy |
+|---|---|---|---|
+| 96 channels, 352 x 640 | 48 | 255 - 282 | 140 |
+| 192 channels, 176 x 320 | 54 | 214 - 229 | 136 |
+| 384 channels, 88 x 160 | 24 | 88 - 92 | 75 |
+| 384 channels, 44 x 80, attention | 69 | 51 - 53 | 30 |
+| head | 6 | 29 - 30 | 8 |
+
+The two upper levels move by 40 ms between runs at the same busy time: they wait for the bus and the vector threads (step 35).
+
+Whole block of 12 pictures (mean of blocks 1 and 2 of both runs):
+
+| | fp16 | all 8 bit | `f4b` |
+|---|---|---|---|
+| ms per block, pictures/s | 2,850, 4.21 | 2,348, 5.12 | 2,013, 5.96 |
+| floor: 4 passes + the decoder's busy time | 1,919, 6.25 | 1,447, 8.29 | 1,214, 9.89 |
+| floor / now | 67 % | 62 % | 60 % |
+
+With these products the chip gives at most 1.5x (fp16) to 1.65x (`f4b`) more, and only if nothing but products were left. The 800 ms of `f4b` above its floor, ms per block:
+
+| | ms | whose |
+|---|---|---|
+| transformer: unit busy above the floor | 155 | chip: the softmax's vector threads share the fast memory (59); weights arrive at the bus's rate (67); rest 29 |
+| transformer: unit idle inside ops | 330 | q k v, cross q, o 198 (vector work; at most 172 could go, derived); attentions on the vector threads 45; starts and ends of ops 86 |
+| transformer: between ops | 14 | driver |
+| decoder: unit not busy | 266 - 277 | vector threads and the bus at the two upper levels (200 - 235), head 21 |
+| host | 20 - 26 | |
+
+Reachable with what we know how to build (derived, not built): q k v and the cross projections at their bus time (-43 ms per pass at most), the feed-forward kernel at its stand-alone time (-6):
+331 -> about 282 ms per pass, 1.17x in the transformer, 1.11x in pictures/s (6.6). The decoder's last level on the GPU: +8 % cold, nothing in a continuous run (step 40). Below the floor only
+fewer products help: self-attention scores in 8 bit would take 24 ms per pass off it (their error: step 39).
+
+**The phone is 4 - 6 % slower today than on 12-30** (fp16 2,023 - 2,049 ms per block then, 2,101 - 2,125 now; all 8 bit 1,531 - 1,559 then, 1,618 - 1,650 now). Not the code: the library of 12-29 (L128)
+and today's (L145) in turn, fp16, two rounds: 2,101 - 2,113 (mean 2,107) against 2,118 - 2,131 (mean 2,125) (`model/tml.sh`). So 0.9 % is the code and the rest the phone; why it is slower was not found.
+
+## Step 43: can the 4-bit error be repaired? Mixes, corrections and ranges: no (phone and server CPU; nothing built into the kernel)
+
+Request of the user: repair the accuracy of int4, among others by extra work in part of the model. Latents on the phone, 3 blocks, dB against fp32; paired differences on the same scenes (`model/cmpb.py`).
+
+**8 bit in part of the model** (5 - 6 scenes, minus all 8 bit, blocks 1 / 2 / 3, +-2; all 4 bit: -15.8 / -12.3 / -8.9 on 10 scenes):
+
+| 4 bit in | blocks 1 / 2 / 3 |
+|---|---|
+| even layers / odd layers | -15.2 / -9.4 / -6.4, -14.1 / -9.7 / -6.8 |
+| layers and passes as a checkerboard | -14.8 / -9.3 / -7.1 |
+| 1 of 3 layers / 2 of 3 | -13.4 / -7.9 / -5.6, -15.0 / -10.0 / -7.8 |
+| layers 0 - 9 / 10 - 19 / 20 - 29 only (block 1) | -12.5 / -15.0 / -10.1 |
+| pass 1 / pass 2 / pass 3 / history pass only | -7.2 / -4.6 / -3.5, -12.3 / -7.6 / -5.7, -13.5 / -8.6 / -6.7, 0.0 / -4.3 / -3.9 |
+| feed-forward of even layers only | -14.1 / -7.9 / -5.6 |
+| q k v only / cross q, o only | -10.5 (block 1), -3.6 / -1.7 / -1.8 |
+
+Any third of the model in 4 bit costs 10 - 15 dB; half of the layers back in 8 bit buys 1 - 3 dB. The error is not in one place.
+
+**One layer, real rows** (server CPU, `int8/fix4/` on the data disk): up and down weights give half of the feed-forward error each; the worst quarter of column chunks holds a third of it; the 64 directions of most
+error energy hold 13 - 16 % (256: 35 - 38 %). The mean of 8 neighbouring tokens with exact weights and 4 bit on the differences (+25 % products) takes 30 - 45 % of the error energy: 2 - 3 dB at most.
+
+**Corrections in the directions a pass amplifies** (gradients through the fp32 model, `sens_bp.py`; whole model on the CPU with the kernel's arithmetic, `sim4.py`, which gives the stored reference in mode `exact`
+and the phone's level in mode `plain`). Share of a layer's sensitivity in its top 64 directions: 100 % in layer 29, 91 % in 28, about 50 % in the middle (256: 80 - 99 %). Error of the first pass's output on the
+exact model's input, scene 0009, relative and squared: 4 bit 5.6e-3; the whole feed-forward error removed in 64 / 128 / 256 directions 4.4 / 3.9 / 3.0e-3; what a kernel could add (down weights' error on its own
+hidden values, 256 directions) 4.8e-3, with the up weights through the mean slope 4.1e-3. Not worth a kernel.
+
+**The ranges of the hidden values.** In the same test, exact weights with nothing but the cut at the tile's range give 3.0e-3, and 4 bit with the cut-off part added back 2.5e-3: half of the first pass's error.
+Two reasons: 26 - 43 hidden units per layer in layers 5 - 9 reach 16 - 23 where the largest range ends at 7.48, and 8,239 of the 8,400 tiles end below what their output step covers (median 2.3 - 2.5 of 4.93).
+Both changed in the exporter and run on the phone, 10 scenes, feed-forward in 4 bit, minus the version of step 41:
+
+| | blocks 1 / 2 / 3 |
+|---|---|
+| steps up to 0.1 for the tiles of the largest values, down weights rounded again | -0.7 / -0.8 / -0.8 (+-0.5 / 0.4 / 0.4) |
+| every tile's range as far as its output step reaches (tables only, same weights) | +0.1 / -0.1 / 0.0 (+-0.1 / 0.1 / 0.2) |
+
+No gain: the first has larger steps for some columns of the 4-bit down weights (first pass in the simulation 6.2e-3 against 5.6e-3). The second does lower the first pass's error (4.1e-3, -26 %; the cut alone
+3.0 -> 1.0e-3), but the first pass carries about an eighth of the result's error: 4 bit in one pass alone costs 7.2 / 12.3 / 13.5 dB for passes 1 / 2 / 3 (table above), i.e. 5 / 17 / 22 times the error energy of 8 bit.
+Neither is kept (the exporter is as in step 41). A single layer's error had rated the cut at a thirtieth to a hundredth of the weights' error (`clipstat.py`), the first pass alone at half of everything, the whole run at nothing: only the whole run counts.
+Replacing single hidden units by exact ones makes the result worse (6.1 - 6.8e-3 for 32 - 128 units): the rounded down weights compensate each other.
+
+Why the dB hardly move: by the latents the feed-forward in 4 bit is about as far from the exact run (18.7 dB in block 1, 10 scenes) as the exact model with another noise seed (15.7 dB). In that range halving an error source moves little.
