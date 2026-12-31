@@ -1707,6 +1707,8 @@ Where the 1.7 ms go (`g_wm_ph`, medians of 12, two runs of the same setting):
 - A phone that is asleep caps its CPU at 2.0 of 3.6 GHz, and the NPU's memory traffic gets slower with it: transformer +2 - 3 %, decoder 690 instead of 610 - 650 ms, 0.2 pictures/s less in every variant.
   Two series were lost to that; `tm2.sh` wakes the phone before every run and prints the cap.
 - The 4-bit q k v and cross-attention layers give 46 ms per block, less than the single-layer times say (0.55 ms x 120 passes = 66 ms).
+- With fp16 in the same series (2 runs each, 35 minutes later, battery 34.1 - 34.5 C, everything 2 - 3 % slower than in the table): fp16 2,140 ms, 4.23 pictures/s; all 8 bit 1,650, 5.13; `f4m` 1,375, 5.78;
+  `f4b` 1,326, 5.96. `f4b` takes 0.62 of fp16's time in the transformer and gives 1.41 x its pictures/s; against all 8 bit 0.80 and 1.16 in both series.
 
 Latents, dB minus bf16, blocks 1 / 2 / 3 (scenes 0000, 0005, 0009; all 8 bit on these three: +2.6 .. -4.1 in block 1):
 
@@ -1718,6 +1720,9 @@ Latents, dB minus bf16, blocks 1 / 2 / 3 (scenes 0000, 0005, 0009; all 8 bit on 
 | this kernel with 8-bit weights everywhere | -11.2 / -12.6 / -9.9 |
 | q k v, cross-attention q and o in 4 bit, feed-forward 8 bit (`f4q`) | -11.0 / -12.0 / -9.4 |
 | all of them in 4 bit (`f4b`) | -16.9 / -16.4 / -11.6 |
+
+On 10 scenes (one noise each, +- standard error): `f4m` -16.2 +-1.0 / -15.7 +-1.1 / -11.8 +-1.5; `f4b` -17.0 +-0.9 / -16.6 +-1.0 / -12.7 +-1.4; everything in 4 bit the old way (step 39) -15.7 +-1.0 / -15.7 +-1.0 / -12.1 +-1.3.
+Worst sample of `f4b`: -23.4 / -20.8 / -18.0. None of the 10 is better than bf16 in any block.
 
 - The kernel costs about 1 dB over 4-bit weights done the old way: the weights are the error, not the fixed ranges. With 8-bit weights the fixed ranges are the error (10 dB below the 8-bit kernels) and the time is that of
   the 8-bit kernels (4.0 ms a layer): no use, the option was taken out again.
