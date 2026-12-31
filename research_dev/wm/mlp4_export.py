@@ -70,7 +70,7 @@ def rounded(i):  # down weights of layer i
         s = W.abs().amax(1, keepdim=True) * clip / 7.5; V = W[:, p].clone(); Q = torch.zeros_like(V)
         for a in range(0, K, 128):
             b = min(a + 128, K); D = torch.zeros_like(V[:, a:b])
-            for j in range(a, b): q = (V[:, j:j + 1] / s).round().clamp(-lim - .5, lim - .5); e = (V[:, j:j + 1] - q * s) / U[j, j]; Q[:, j:j + 1] = q; D[:, j - a:j - a + 1] = e; V[:, j:b] -= e @ U[j:j + 1, j:b]
+            for j in range(a, b): q = (V[:, j:j + 1] / s).round().clamp(-8, 7); e = (V[:, j:j + 1] - q * s) / U[j, j]; Q[:, j:j + 1] = q; D[:, j - a:j - a + 1] = e; V[:, j:b] -= e @ U[j:j + 1, j:b]
             V[:, b:] -= D @ U[a:b, b:]
         R = torch.zeros_like(Q); R[:, p] = Q; E = R * s - W; e = ((E @ H) * E).sum(1)
         if best is None: best = [e, R, s]
