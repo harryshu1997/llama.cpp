@@ -1734,6 +1734,9 @@ floor (its positive-only store). Timing probes of that ladder in the layer `mg2_
     median and by more than fp16's headroom of 14 in 5.2 / 0.02 / 2.2 % of the rows, which would need the two-pass path again;
   - the bound from the norms of q and k: 13 - 20 above the maximum in the median (40 - 80 at the 99th percentile), useless.
 - Nothing of this goes into the branch's default. Softmax-side work on Matrix-Game ends here: what is left of the attention is the matrix unit's two products.
+- Which unit waits depends on the block sizes (`steps/blocks_probe_mg.txt`, the self-attention alone, 3 runs, microseconds: attention / softmax phase / matrix unit busy). Default blocks, as in all
+  stand-alone probe files of this section (`tab_*`, `fix_*`, `pre_*`): 4,652 / 4,188 / 3,818, the matrix unit waits for the softmax, which is why the softmax changes showed 5 - 14 % there. The layer's
+  blocks (896 query rows, 1,344 keys; step 27): 3,840 / 3,244 / 3,699, the softmax ends first. Same blocks with probe 66: 3,655 / 2,115 / 3,527. Attention experiments belong at the layer's block sizes.
 
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
