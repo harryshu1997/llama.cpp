@@ -93,6 +93,28 @@ FA_INLINE HVX_Vector fa_exp2_lut(HVX_Vector s, HVX_Vector m, HVX_Vector ta, HVX_
     return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(e, zero_v), Q6_Vh_vaslacc_VhVhR(g, e, 10), zero_v);
 }
 
+// The exponential with s - m as a fixed-point integer of NB fraction bits (experiment 2027-01-01, variants 59 - 61, NB = 0 / 4 / 5):
+// the integer part goes to the exponent field, the fraction picks one of 2^NB mantissas held in a register (vlut16 reads 16 per
+// instruction). No multiply, no interpolation. Simulation (research_dev/wm/exp_fix_sim.py): 5 bits lose little against 11.
+static const uint16_t fa_man32[64] __attribute__((aligned(128))) = { 0, 0, 22, 0, 45, 0, 69, 0, 93, 0, 117, 0, 142, 0, 168, 0, 194, 0, 220, 0, 248, 0, 276, 0, 304, 0, 333, 0, 363, 0, 393, 0, 424, 0, 456, 0, 488, 0, 521, 0, 555, 0, 590, 0, 625, 0, 661, 0, 698, 0, 736, 0, 774, 0, 814, 0, 854, 0, 895, 0, 937, 0, 980, 0 };  // 1024 * (2^(f / 32) - 1)
+static const uint16_t fa_man16[64] __attribute__((aligned(128))) = { 0, 0, 45, 0, 93, 0, 142, 0, 194, 0, 248, 0, 304, 0, 363, 0, 424, 0, 488, 0, 555, 0, 625, 0, 698, 0, 774, 0, 854, 0, 937, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };  // 1024 * (2^(f / 16) - 1)
+FA_INLINE HVX_Vector fa_exp2_fix(HVX_Vector s, HVX_Vector m, int nb, HVX_Vector tab) {
+    const HVX_Vector zero_v = Q6_V_vzero();
+    HVX_Vector d = Q6_Vhf_vsub_VhfVhf(s, m);
+    d            = Q6_Vuh_vmin_VuhVuh(d, Q6_Vh_vsplat_R(0xcbff));
+    d            = Q6_Vh_vadd_VhVh(d, Q6_Vh_vsplat_R((nb + 1) << 10));
+    HVX_Vector t = Q6_Vh_vasr_VhR(Q6_Vh_equals_Vhf(d), 1);  // s - m in steps of 2^-nb, to nearest
+    HVX_Vector e = Q6_Vh_vadd_VhVh(Q6_Vh_vasr_VhR(t, nb), Q6_Vh_vsplat_R(15 + FA_EXP2_UP));
+    HVX_Vector g = zero_v;
+    if (nb == 4) {
+        g = Q6_V_lo_W(Q6_Wh_vlut16_VbVhR(Q6_V_vand_VV(t, Q6_Vh_vsplat_R(15)), tab, 0));
+    } else if (nb == 5) {
+        const HVX_Vector f = Q6_V_vand_VV(t, Q6_Vh_vsplat_R(31));
+        g = Q6_V_lo_W(Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(f, tab, 0), f, tab, 1));  // entries 0 - 15, then 16 - 31
+    }
+    return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(e, zero_v), Q6_Vh_vaslacc_VhVhR(g, e, 10), zero_v);
+}
+
 // Lanes lane_off and lane_off + 1 (lane_off even) of a 64-lane vector, repeated across the vector (even lanes = lane_off).
 FA_INLINE HVX_Vector fa_pair_splat(HVX_Vector lanes, int lane_off) {
     return Q6_V_vsplat_R(Q6_R_vextract_VR(lanes, lane_off * 2));
@@ -389,7 +411,8 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
 
     // mode 16 (grp 4): mode 7 with the exponential from the two register tables (fa_exp2_lut)
     const HVX_Vector lut_a = *(const HVX_Vector *) fa_lut_a, lut_b = *(const HVX_Vector *) fa_lut_b;
-#define FA_EXP7(S, M) (mode == 16 ? fa_exp2_lut(S, M, lut_a, lut_b) : fa_exp2_int(S, M))
+    const HVX_Vector man = *(const HVX_Vector *) (mode == 18 ? fa_man16 : fa_man32);  // modes 17 / 18 / 19: fa_exp2_fix with 0 / 4 / 5 fraction bits
+#define FA_EXP7(S, M) (mode == 16 ? fa_exp2_lut(S, M, lut_a, lut_b) : mode >= 17 ? fa_exp2_fix(S, M, mode == 17 ? 0 : mode == 18 ? 4 : 5, man) : fa_exp2_int(S, M))
     if (mode == 8) {  // timing probe: the row maxima, then P = S (output wrong on purpose)
         for (size_t t = 0; t < n_ct; ++t) {
 #pragma clang loop unroll(full)
@@ -472,7 +495,7 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
                 se[1] = Q6_Vsf_vadd_VsfVsf(se[1], Q6_V_lo_W(w1)), so[1] = Q6_Vsf_vadd_VsfVsf(so[1], Q6_V_hi_W(w1));
                 se[2] = Q6_Vsf_vadd_VsfVsf(se[2], Q6_V_lo_W(w2)), so[2] = Q6_Vsf_vadd_VsfVsf(so[2], Q6_V_hi_W(w2));
                 se[3] = Q6_Vsf_vadd_VsfVsf(se[3], Q6_V_lo_W(w3)), so[3] = Q6_Vsf_vadd_VsfVsf(so[3], Q6_V_hi_W(w3));
-            } else if ((mode == 7 || mode == 16) && grp == 4) {
+            } else if ((mode == 7 || mode >= 16) && grp == 4) {
                 sh[0] = Q6_Vhf_vadd_VhfVhf(sh[0], p0), sh[1] = Q6_Vhf_vadd_VhfVhf(sh[1], p1);
                 sh[2] = Q6_Vhf_vadd_VhfVhf(sh[2], p2), sh[3] = Q6_Vhf_vadd_VhfVhf(sh[3], p3);
             }
@@ -483,7 +506,7 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
     for (int j = 0; j < grp; ++j) {
         const HVX_Vector pv = Q6_V_vmux_QVV(q_tail, FA_EXP7(sl[j], mx[j]), v_zero);
         pl[j]               = pv;
-        if ((mode == 7 || mode == 16) && grp == 4) {
+        if ((mode == 7 || mode >= 16) && grp == 4) {
             HVX_Vector t = Q6_Vhf_vadd_VhfVhf(sh[j], pv);
             for (int r = 64; r >= 4; r >>= 1) {  // steps of two lanes: even lanes end with the even row's total, odd with the odd row's
                 t = Q6_Vhf_vadd_VhfVhf(t, Q6_V_vror_VR(t, r));

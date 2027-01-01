@@ -1678,6 +1678,25 @@ Cross-attention (2,640 x 257): 647 / 1,618 / 647 us. Both tables lose: the gathe
   0.7 / 0.2 / 0.1 % in the 30 KB of |d| < 1, 67.8 / 56.2 / 43.2 % in the 7.75 KB of 1 <= |d| < 15, 31.5 / 43.6 / 56.7 % in the 26.25 KB of zeros; 8,992 / 5,815 / 8,024 of the 32,768 entries are touched at all.
   The 64 lookups of one gather (2 query rows x 32 keys) hit 62 different entries on 20 different 128-byte lines (median, all three layers; tenth to ninetieth percentile 13 - 29 lines): nothing for the hardware to merge.
 
+**s - m as an integer** (question of the user: must s - m be a fraction, is an integer friendlier to the NPU; library L149, `steps/check_fix_mg.txt`, `fix_probe_mg.txt`, `exp_fix_sim.py`, `exp_lut_check.c`).
+The kernel already makes it one: `fa_exp2_int` multiplies s - m by 2048 and converts to an integer; the integer part goes into the exponent field for free, only the 11 fraction bits cost (the cubic, 3 multiplies).
+Variants 59 / 60 / 61 round the fraction to 0 / 4 / 5 bits and take the mantissa from a register table (`vlut16`, 16 entries per instruction; none for 0 bits), no multiply. Phone: stand-alone attention op,
+Matrix-Game self-attention, cold, 3 runs, median, microseconds. Error: probabilities x values against the exact softmax, real scores, layers 4 / 14 / 24 (simulation, same running maximum and zero floor as the kernel).
+
+| fraction bits of s - m | attention | softmax phase | matrix unit busy | error, layers 4 / 14 / 24 |
+|---|---|---|---|---|
+| 11, cubic (variant 37, now) | 4,868 | 4,408 | 3,813 | 0.05 / 0.16 / 0.37 % |
+| 5, 32 mantissas, two lookups (61) | 5,108 (+5 %) | 4,665 | 3,795 | 0.08 / 0.19 / 0.39 % |
+| 4, 16 mantissas, one lookup (60) | 4,636 (-4.7 %) | 4,193 | 3,808 | 0.14 / 0.25 / 0.45 % |
+| 0, integer only: the result is a power of two (59) | 4,426 (-9 %) | 3,982 | 3,816 | 2.1 / 3.2 / 4.2 % |
+
+- Integer only is the fastest form the exponential can take (9 instructions; the softmax phase then sits 0.17 ms above the matrix unit, as without row sums in variant 42), and it costs as much accuracy as
+  8-bit probabilities did (2.6 %). 1 / 2 / 3 bits: 1.1 - 2.1 / 0.5 - 1.1 / 0.27 - 0.63 %; 6 and 7 bits equal the kernel now.
+- One `vlut16` costs 0.21 ms of the softmax phase, the second one (`vlut16or` on the pair) another 0.47 ms, more than the three multiplies it replaces: 5 bits are slower than now.
+- Cross-attention: 663 -> 626 / 634 / 653 us for 0 / 4 / 5 bits. On the check's test inputs (not real scores) the error is 4.9e-4 / 1.7e-4 / 4.3e-5 of the signal against 2.6e-6.
+- Not the default: 4 bits change the result (error 1.2 - 2.8x of the kernel's own in this step), the effect on the pictures is not measured, and in the whole model the matrix unit, not the softmax,
+  limits the attention (3.74 against 3.3 - 3.4 ms), so the gain there is smaller than in the stand-alone op (not measured).
+
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
 - Who is busy in the 8-bit layers alone (`g_wm_ph`): up projection matrix unit 86 %, vector threads 80 %; down 82 / 65 %; q k v 67 / 76 %. Products twice as fast would make a layer at most 1.2 - 1.4x faster (derived).
