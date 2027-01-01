@@ -2049,3 +2049,45 @@ In the pass that decides most of the result the weights are 60 % of the error, s
 Why the dB hardly move: by the latents the feed-forward in 4 bit is about as far from the exact run (18.7 dB in block 1, 10 scenes) as the exact model with another noise seed (15.7 dB). The errors of a pass add up
 (table above), the result does not follow: 4 bit in half of the layers is 0.6 dB better in block 1 than in all of them. The rounding has moved the run to another sample of the same scene, and a part of the error
 taken away does not bring it back; that takes an error about 30 times smaller (8 bit).
+
+## Step 44: 8 bit: what the matrix unit can prepare for the vector threads; the fused feed-forward with 8-bit weights (`htp/wm-mlp4.h` with `bits = 8`, `BITS=8 mlp4_export.py`, `mlp8_err.py`; not the default)
+
+Request of the user: take 8 bit, and let the matrix unit prepare the work of the vector threads. OnePlus 15, layer 16, real rows, single ops (`wm_one`), 2,036 MHz, library L151 / L152.
+
+**Where the 8-bit layer's time is** (step 38's kernels; `g_wm_ph`, one run of 8, us; thread time summed over the 7 vector threads):
+
+| op | time | matrix unit's jobs | its floor | input rows, thread-ms | output tiles, thread-ms |
+|---|---|---|---|---|---|
+| q, k, v | 1,236 | 781 | 700 | 1.71 | 5.18 |
+| cross q | 528 | 297 | 234 | 1.67 | 1.24 |
+| cross o | 445 | 261 | 234 | 0.97 | 1.36 |
+| up + GELU | 1,728 | 1,654 | 1,370 | 1.53 | 9.53 |
+| down | 2,008 | 1,639 | 1,370 | 6.13 | 4.03 |
+| sum | 5,945 | 4,632 | 3,908 | 12.0 | 21.3 |
+
+- Unlike fp16 (above), here the vector threads limit: 33 thread-ms on 7 threads are 4.8 ms, more than the matrix unit's floor of 3.9. In q k v, cross q, cross o and up the op's time is the vector work
+  divided by 7 plus a little; only down follows the matrix unit. 40 - 55 cycles per vector of 64 values on the way out (two byte tiles to 16 bits, to fp16, x row range, x column factor, + bias,
+  GELU as a polynomial), 31 - 54 on the way in (LayerNorm, means, mixing, largest value, range, rounding).
+- What the matrix unit can take: its output converter does a factor and a bias per column, rounding and clipping to u8. 16 bits (two stores) are exact only with factors that are powers of two
+  (step 37), and a factor per row does not exist. So it can take the rounding only where 8 bits with a fixed range per column are enough, and then the vector threads need no fp16 at all: the hidden
+  values of the feed-forward (u8 out of the up products, GELU as a table of 256 bytes, straight into the down products). That is the fused kernel of step 41, which had 4-bit weights only.
+
+**The fused kernel with 8-bit weights** (`m4_ext_t.bits = 8`: a chunk of 64 outputs is two s8 tiles and two products, `m8_mul` / `m8_up` / `m8_down`; tables with the plain exponents; row blocks of 448, 6 weight
+passes). Down weights rounded for the fixed hidden steps by GPTQ as for 4 bit (`BITS=8 mlp4_export.py round 16`: 0.44 % against 4.7 %). First run on the phone correct: kernel against numpy 0.47 %.
+
+| feed-forward of one layer | ms | vector threads, thread-ms | error of its output (numpy, same rows) |
+|---|---|---|---|
+| two 8-bit kernels (step 38) | 3.74 (3.64 - 3.75, 3 runs) | 21.2 | 0.37 % (up alone 0.84 % of the hidden values, down alone 0.23 %) |
+| **fused, 8-bit weights** | **3.36 (3.11 - 3.52, 5 runs)** | **3.9** | **0.99 %** |
+| fused, 8-bit up, 4-bit down (numpy only) | - | | 2.0 % |
+| fused, 4-bit up, 8-bit down (numpy only) | - | | 2.3 % |
+| fused, 4 bit (step 41) | 1.78 - 1.80 | 3.5 | 2.9 % |
+
+- **The matrix unit takes 81 % of the vector threads' work away, and the op gets 10 % faster.** The limit moves to the memory bus: the matrix unit is active 2.60 ms and waits 0.70 ms for weights
+  (up 0.23, down 0.47): both matrices (27.5 MB) are read again for each of the 6 row blocks, 165 MB + 25 MB of rows per call = 2.6 ms at 73.5 GB/s, as long as the products themselves.
+- Buffers (one run each): 2 weight buffers in place of 3 for up or down 3.5 - 4.4 ms; row blocks of 512 or 576 with fewer buffers (all that fits in the 8 MB) 4.2 - 4.4 ms. The exported setting is the best.
+- The error is 2.7 times that of the two kernels: fixed ranges in place of a range per row and slab, u8 hidden values in place of fp16. Up and down weights in 4 bit cost about the same each.
+- Products at the unit's rate would be 2.8 ms for this feed-forward, so 8 bit cannot go below about 0.75 of the two kernels whatever the vector threads do; the 4-bit kernel is fast because it has half the
+  products and half the weight bytes. The 4-bit path of the kernel is unchanged (1.78 - 1.80 ms, same error against numpy).
+- Not done: the whole model with this kernel (30 layers to round, a new tail; at most -0.4 ms of about 10.8 ms per 8-bit layer); q k v and the cross projections with a fixed input range (their
+  LayerNorm rows are alike; saves the pass for the largest value, and one multiply on the way out).

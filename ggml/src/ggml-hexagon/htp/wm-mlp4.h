@@ -12,6 +12,8 @@
 // op params: [0] LayerNorm epsilon (float bits), [1] vector threads, [2] output buffers, [4] weight buffers for down, [9] weight buffers for up, [10] row block, [11] chunks per up job, [12] threads that convert input rows.
 // Profile (g_wm_ph, cycles): 0 input rows, 6 pieces (vector threads, summed); 1 the matrix unit's job, of which it waits 5 for up weights, 2 for down weights (and the residual rows queued before them), 3 for input rows and the table;
 // 4 the main thread waiting for the transfer that is needed next.
+// 8-bit weights (m4_ext_t.bits = 8): a chunk of 64 outputs is two s8 tiles of 1 KB per input tile (outputs 0 - 31 for all input tiles, then 32 - 63) and two products; the same
+// tables with the plain exponents. Twice the weight bytes: smaller row blocks.
 // Tables and weights: research_dev/wm/mlp4_export.py, which also computes the same result in numpy.
 #ifndef WM_MLP4_H
 #define WM_MLP4_H
@@ -24,16 +26,17 @@ typedef struct {  // offsets in bytes from the start, multiples of 128
     int32_t off_td;              // u32 [k / 32][2][64]: high byte, low byte of the down sums
     int32_t off_col, off_bias;   // fp16 [k][2]; column factors 64 times too large
     int32_t off_r;               // fp16 [64]: 1 / step of the mixed inputs
+    int32_t bits;                // of the weights: 8, or 4 (also 0)
 } m4_ext_t;
 #define M4_MAX_G   16
 #define M4_MAX_OUT 8
-#define M4_WT      1024  // bytes of weights per input tile and chunk of 64 outputs
+#define M4_WT      1024  // bytes of weights per input tile and chunk of 64 outputs, 4 bit (8 bit: twice, m4_t.wt)
 #define M4_AT(e, f) ((const uint8_t *) (e) + (e)->f)
 
 typedef struct {
     struct htp_context * ctx;
     const m4_ext_t *     e;
-    uint32_t             K, N, R, n_rt, nb, cu, nu, nd, nj, gq, gp, n_wu, n_wd, n_out, n_in, nw;  // K, N tiles of inputs, hidden units; nj jobs per block, gp pieces per job
+    uint32_t             K, N, R, n_rt, nb, cu, nu, nd, nj, gq, gp, n_wu, n_wd, n_out, n_in, nw, wt;  // K, N tiles of inputs, hidden units; nj jobs per block, gp pieces per job
     float                eps;
     const uint8_t *      x;
     uint8_t *            in, * hid, * wu[8], * wd[4], * out[M4_MAX_OUT], * res[M4_MAX_OUT], * tmp;
@@ -53,12 +56,35 @@ static inline void m4_until(atomic_uint * v, uint32_t least, int slot) {
     }
 }
 
+// 8-bit weights: one tile of 32 outputs at a time. Up: the sums leave as u8 (table t); down: as a high and a low byte (tables t, t + 64), as in l8_group
+static __attribute__((noinline)) void m8_mul(uint32_t x, uint32_t w, uint32_t K) {
+    __builtin_assume(K > 0);
+    Q6_mxclracc();
+    for (uint32_t k = 0, n; k < K; k += n) {
+        n = hex_smin(K - k, 32);
+        Q6_activation_ub_mxmem_RR_deep(x + k * 2048, n * 2048 - 1);
+        Q6_weight_b_mxmem_RR(w + k * 1024, n * 1024 - 1);
+    }
+}
+static __attribute__((noinline)) void m8_up(uint32_t x, uint32_t w, uint32_t K, uint32_t o) {
+    m8_mul(x, w, K);
+    Q6_mxmem_AR_after_retain_sat_ub((void *) o, 0);
+}
+static __attribute__((noinline)) void m8_down(uint32_t x, uint32_t w, uint32_t K, const uint32_t * t, uint32_t o) {
+    Q6_bias_mxmem2_A((void *) t);
+    m8_mul(x, w, K);
+    Q6_mxmem_AR_after_retain_sat_ub((void *) o, 0);
+    Q6_bias_mxmem2_A((void *) (t + 64));
+    Q6_mxmem_AR_after_ub((void *) (o + 4096), 0);
+}
+
 // The products of job J; prev = last output tile written before it, returns its own. A piece is told to the vector threads one piece later: reading its last tile makes sure that the stores
 // are through, and right behind the store that would stall
 static __attribute__((noinline)) uint32_t m4_job(m4_t * a, uint32_t J, uint32_t prev) {
     const uint32_t b = J / a->nj, j = J % a->nj, G = (hex_smin(a->n_rt - b * 2 * a->R, 2 * a->R) + 1) / 2, ku = b * a->nu + j, kd = b * a->nd + j - a->nu;
     const bool     up = j < a->nu;
-    if (!up) {
+    const bool     b8 = a->wt != M4_WT;
+    if (!up && !b8) {
         m4_bias(a->td + (j - a->nu) * 256, 4);
     }
     for (uint32_t q = 0; q < a->gp; ++q) {
@@ -73,6 +99,16 @@ static __attribute__((noinline)) uint32_t m4_job(m4_t * a, uint32_t J, uint32_t 
         }
         for (uint32_t c = 0; up && c < a->cu; ++c) {
             const uint32_t ct = 2 * (j * a->cu + c);
+            for (uint32_t h = 0; b8 && h < 2; ++h) {
+                Q6_bias_mxmem2_A((void *) (a->tu + (ct + h) * 64));
+                for (uint32_t g = g0; g < g1; ++g) {
+                    m8_up((uint32_t) a->in + g * a->K * 2048, (uint32_t) a->wu[ku % a->n_wu] + (2 * c + h) * a->K * M4_WT, a->K, (uint32_t) a->hid + (g * a->N + ct + h) * 2048);
+                }
+            }
+            if (b8 && g0 < g1) {
+                last = (uint32_t) a->hid + ((g1 - 1) * a->N + ct) * 2048;
+                continue;
+            }
             m4_bias(a->tu + ct * 64, 2);
             for (uint32_t g = g0; g < g1; ++g) {
                 const uint32_t x = (uint32_t) a->in + g * a->K * 2048, w = (uint32_t) a->wu[ku % a->n_wu] + c * a->K * M4_WT;
@@ -84,6 +120,11 @@ static __attribute__((noinline)) uint32_t m4_job(m4_t * a, uint32_t J, uint32_t 
         for (uint32_t g = g0; !up && g < g1; ++g) {
             const uint32_t x = (uint32_t) a->hid + g * a->N * 2048, w = (uint32_t) a->wd[kd % a->n_wd];
             last = (uint32_t) a->out[kd % a->n_out] + g * 8192;
+            if (b8) {
+                m8_down(x, w, a->N, a->td + (j - a->nu) * 256, last);
+                m8_down(x, w + a->N * M4_WT, a->N, a->td + (j - a->nu) * 256 + 128, last + 2048);
+                continue;
+            }
             m4_mul(x, w, a->N);
             m4_store16(last, 4096);
         }
@@ -232,17 +273,18 @@ static int wm_mlp4(struct htp_ops_context * octx) {
     static m4_t                     a;  // one op at a time
     memset(&a, 0, sizeof(a));
     a.ctx = ctx, a.e = e, a.K = e->k / 32, a.N = e->n / 32, a.R = octx->op_params[10] / 64, a.cu = octx->op_params[11], a.n_out = octx->op_params[2], a.n_wu = octx->op_params[9], a.n_wd = octx->op_params[4];
+    a.wt = e->bits == 8 ? 2 * M4_WT : M4_WT;
     a.nw = octx->op_params[1], a.n_in = hex_smin(octx->op_params[12], a.nw), a.n_rt = x->ne[1] / 32, a.x = (const uint8_t *) x->data;
     memcpy(&a.eps, &octx->op_params[0], sizeof(float));
     if (a.nw < 1 || a.nw >= octx->n_threads || !a.n_in || x->ne[1] % 32 || dst->ne[1] < x->ne[1] || x->ne[0] != (uint32_t) e->k || dst->ne[0] != x->ne[0] || res->ne[0] != x->ne[0] ||
-        !a.R || a.R > M4_MAX_G || a.K % 16 || a.N % 2 || !a.cu || a.N / 2 % a.cu || a.n_out < 2 || a.n_out > M4_MAX_OUT || a.n_wu < 2 || a.n_wu > 8 || a.n_wd < 2 || a.n_wd > 4 || w->size < (uint64_t) a.N * a.K * M4_WT) {
+        !a.R || a.R > M4_MAX_G || a.K % 16 || a.N % 2 || !a.cu || a.N / 2 % a.cu || a.n_out < 2 || a.n_out > M4_MAX_OUT || a.n_wu < 2 || a.n_wu > 8 || a.n_wd < 2 || a.n_wd > 4 || w->size < (uint64_t) a.N * a.K * a.wt || (e->bits != 8 && e->bits != 4 && e->bits != 0)) {
         WM_FAIL("wm-mlp4: bad shapes or blocks: rows %u k %d n %d groups %u chunks %u", x->ne[1], (int) e->k, (int) e->n, a.R, a.cu);
     }
     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
         return 0;
     }
     a.nb = hmx_ceil_div(a.n_rt, 2 * a.R), a.nu = a.N / 2 / a.cu, a.nd = a.K / 2, a.nj = a.nu + a.nd, a.gq = hex_smin(a.R, 3), a.gp = hmx_ceil_div(a.R, a.gq);
-    const size_t wu_size = (size_t) a.cu * a.K * M4_WT, wd_size = (size_t) a.N * M4_WT, o_size = (size_t) a.R * 8192, tu_size = (size_t) a.N * 256, lut_size = (size_t) a.N * 256, td_size = (size_t) a.K * 512;
+    const size_t wu_size = (size_t) a.cu * a.K * a.wt, wd_size = (size_t) a.N * a.wt, o_size = (size_t) a.R * 8192, tu_size = (size_t) a.N * 256, lut_size = (size_t) a.N * 256, td_size = (size_t) a.K * 512;
     uint8_t *    p = (uint8_t *) ctx->vtcm_base;
     a.hid = vtcm_seq_alloc(&p, (size_t) a.R * a.N * WM_TILE), a.in = vtcm_seq_alloc(&p, (size_t) a.R * a.K * WM_TILE);
     for (uint32_t i = 0; i < a.n_wu; ++i) {
@@ -260,7 +302,7 @@ static int wm_mlp4(struct htp_ops_context * octx) {
         WM_FAIL("wm-mlp4: fast memory overflow: %zu of %zu", (size_t) (p - (uint8_t *) ctx->vtcm_base), (size_t) ctx->vtcm_size);
     }
     wm_dma_t        d  = { ctx->dma[0], 0, 0 };
-    const uint8_t * wu = (const uint8_t *) w->data, * wd = wu + (size_t) a.N / 2 * a.K * M4_WT;
+    const uint8_t * wu = (const uint8_t *) w->data, * wd = wu + (size_t) a.N / 2 * a.K * a.wt;
     const size_t    ot = 2 * WM_TILE, rt = (size_t) a.K * WM_TILE;  // bytes of a job's output, of the whole output, per row tile
     const uint32_t  n_jobs = a.nb * a.nj, n_down = a.nb * a.nd;
     uint32_t        seq[16], nf = 0, go = 0, stored = 0;            // next job to fetch for, jobs with their data there, down jobs whose rows are on their way out
