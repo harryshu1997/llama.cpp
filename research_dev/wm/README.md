@@ -1631,6 +1631,20 @@ largest q . k, so this is a search for the largest inner product. Each estimate 
   (norm, place, a common offset) does not: the most common offset holds for 12 - 13 % of the rows (median over heads and frames).
 - What the places would buy (`int8/a3d/skip.py`): nothing can be left out at rounding level. To keep all but 1e-4 of a row's probability 82 / 75 / 68 % of its keys are needed (1e-3: 60 / 52 / 45 %); of the 32 x 32 tiles, 10 / 4 / 0.7 % can go
   (chosen from the 4-bit estimate with a margin: 7.6 / 2.3 / 0.2 %). The large probabilities are few and easy to find; the cost of the attention is in the many small ones, which can neither be rounded to 0 (the 8-bit error above) nor left out.
+- Can the small ones be merged, as far-field sums are in physics? One score per cell of neighbouring keys, the cell's values summed (`int8/a3d/pool.py`; question of the user: what the softmax is for and whether there
+  is a better algorithm; fp32 simulation, error of probabilities x values, layers 4 / 14 / 24; pairs = scores + exponentials against the full product):
+
+| scores computed | pairs | error |
+|---|---|---|
+| the 128 largest keys only, the rest dropped | 2.4 % | 27 / 22 / 13 % |
+| every key by its 2 x 2 cell | 25 % | 30 / 44 / 82 % |
+| 2 x 2 cells + the 128 largest keys exact, places known (ideal) | 27 % | 3.1 / 4.5 / 3.1 % |
+| 4 x 4 cells + the 128 largest keys exact, places known (ideal) | 9 % | 4.4 / 5.4 / 4.4 % |
+| two stages: 2 x 2 cells, then the 128 best cells of each row exact | 35 % | 2.4 / 12.0 / 21.3 % |
+
+  No: neighbouring keys do not have neighbouring scores. Even the ideal case is no better than plain 8-bit probabilities (1.6 / 3.0 / 4.7 %; 0.2 % with the 32 largest keys in fp16, fp16 0.01 %). No key frame can be
+  left out either: the smallest share of a query frame's probability in one key frame is 3.3 / 5.5 / 7.6 %, the block before gets 13 - 34 / 33 - 43 / 41 - 48 %. What is left for the softmax is its own arithmetic
+  (16 cycles per 64 scores, 13 of them arithmetic) or another function, which needs training.
 
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
