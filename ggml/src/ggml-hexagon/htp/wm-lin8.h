@@ -10,7 +10,7 @@
 //   4-bit weights (param 4 = 4, one slab, no row means): a chunk of column tiles 2 c, 2 c + 1 is one product whose weights lie in the low and high halves of its bytes (wm-mlp4.h), and one
 //                range counts for all input rows (off_r), rounded on the way out of the mixing
 //   fixed range (param 4 = 1): 8-bit weights, but one range for all input rows as in the 4-bit form (off_r): no pass for the largest value of a row, rounded on the way out of the mixing
-// op params: [0] LayerNorm epsilon (float bits), [1] vector threads, [2] output buffers, [3] 1 = add the residual, [4] 4 = 4-bit weights, 1 = fixed range, 2 = fixed range that is in the column factors, with the bias in the matrix unit's tables (no residual), [5] timing probes (bits; the output is wrong): 1 = no norm / rotation, 2 = no output work at all, 4 = every weight buffer is filled once, [6] 2 = GELU, [7] 1 = row means apart, [9] slabs of k, [10] row block (multiple of 64),
+// op params: [0] LayerNorm epsilon (float bits), [1] vector threads, [2] output buffers, [3] 1 = add the residual, [4] 4 = 4-bit weights, 1 = fixed range, 2 = fixed range that is in the column factors, with the bias in the matrix unit's tables (no residual), [5] timing probes (bits; the output is wrong): 1 = no norm / rotation, 2 = no output work at all, 4 = every weight buffer is filled once; 8 = weights are not kept (output right), [6] 2 = GELU, [7] 1 = row means apart, [9] slabs of k, [10] row block (multiple of 64),
 // [11] column block. Tables and weights: research_dev/wm/lin8_export.py, which also computes the same result in numpy.
 // The threads take their work from two counters: rows to convert, output tiles to finish; the matrix unit counts what it has done (prog).
 #ifndef WM_LIN8_H
@@ -29,6 +29,7 @@ typedef struct {  // offsets in bytes from the start, multiples of 128, 0 = not 
     int32_t off_r;                // 4-bit weights, fixed range: fp16 [2][64]: 1 / step of the mixed inputs, their range / 64
 } l8_ext_t;
 #define L8_MAX_OUT 12
+#define L8_MAX_W   8   // weight buffers: 3 in turn, or one for every column job when all weights fit in fast memory (kept, read once)
 #define L8_RING    16  // jobs on their way: more than output buffers
 #define L8_MAX_G   64
 #define L8_MAX_CT  512  // column tiles of the output
@@ -50,7 +51,7 @@ typedef struct l8 {
     float                eps;
     const uint8_t *      x;
     size_t               x_row;                    // bytes from row tile to row tile
-    uint8_t *            in[2], * w[4], * out[L8_MAX_OUT], * res[L8_MAX_OUT], * tmp;
+    uint8_t *            in[2], * w[L8_MAX_W], * out[L8_MAX_OUT], * res[L8_MAX_OUT], * tmp;
     HVX_Vector *         rs[3], * acc;             // row ranges by stream: a stream's output tiles are finished before the third one after it starts
     HVX_Vector *         acc_m;                    // row means: sums of the slabs before; their ranges are at rs[G x 32], 2 vectors per row tile (rows 0, 1 and 2, 3 alternate)
     const uint32_t *     tab;
@@ -819,12 +820,22 @@ static int wm_lin8(struct htp_ops_context * octx) {
     a.acc_m = a.gm && a.ks > 1 ? (HVX_Vector *) vtcm_seq_alloc(&p, (size_t) n_tiles * 2 * a.G * 256) : NULL;
     a.tab = (const uint32_t *) vtcm_seq_alloc(&p, t_size);
     a.tmp = vtcm_seq_alloc(&p, (size_t) nw * a.K * (2 * WM_TILE + 768));
+    uint8_t * const p3 = p;  // all weights beside the rest: every column job keeps its buffer and the bus carries them once, not once per row block
+    for (uint32_t i = a.nwb; a.ks == 1 && a.cnt <= L8_MAX_W && !(a.probe & 8) && i < a.cnt; ++i) {
+        a.w[i] = vtcm_seq_alloc(&p, w_size);
+    }
+    const bool keep = a.ks == 1 && a.cnt >= a.nwb && a.cnt <= L8_MAX_W && !(a.probe & 8) && (size_t) (p - (uint8_t *) ctx->vtcm_base) <= ctx->vtcm_size;
+    if (keep) {
+        a.nwb = a.cnt;
+    } else {
+        p = p3;
+    }
     if ((size_t) (p - (uint8_t *) ctx->vtcm_base) > ctx->vtcm_size) {
         WM_FAIL("wm-lin8: fast memory overflow: %zu of %zu", (size_t) (p - (uint8_t *) ctx->vtcm_base), (size_t) ctx->vtcm_size);
     }
     wm_dma_t        d = { ctx->dma[0], 0, 0 };
     const uint8_t * wd = (const uint8_t *) w->data, * rd = res ? (const uint8_t *) res->data : NULL;
-    uint32_t        w_seq[4], o_seq[L8_RING], r_seq[L8_MAX_OUT] = { 0 }, t_seq[2] = { 0, 0 }, stored = 0;
+    uint32_t        w_seq[L8_MAX_W], o_seq[L8_RING], r_seq[L8_MAX_OUT] = { 0 }, t_seq[2] = { 0, 0 }, stored = 0;
 #define L8_W(j) (w_seq[(j) % a.nwb] = wm_push(&d, a.w[(j) % a.nwb], wd + ((size_t) ((j) % a.cnt) * a.nct * k_tiles + (size_t) ((j) / a.cnt % a.ks) * a.K) * w_tile, (size_t) a.K * w_tile, \
                                                 (size_t) k_tiles * w_tile, (size_t) a.K * w_tile, a.nct))
 #define L8_LAST(j)  ((j) / a.cnt % a.ks == a.ks - 1)
@@ -897,7 +908,7 @@ static int wm_lin8(struct htp_ops_context * octx) {
                 hmx_queue_pop(ctx->hmx_queue);
                 WM_LAP(3);
             }
-            if (!(a.probe & 4) || j + 2 < a.nwb) {
+            if ((!keep && !(a.probe & 4)) || j + 2 < a.nwb) {
                 L8_W(j + 2);
             }
         }

@@ -2139,3 +2139,40 @@ What it means: in fp16 the matrix unit alone limits (step 27 and the probes afte
 15 - 40 % of it. Work moved to the matrix unit shows up in the time only where the bus has room too. Measured gains of steps 44 and 45 for a layer: feed-forward -0.38 ms (at 2.7 times its error); the rest inside the spread.
 Not done: a q k v whose norm factors are applied in the attention (q's in the softmax scale, k's in the column factors of the score product), which would let its tiles leave job by job and its row blocks grow
 (about -0.3 ms per layer, derived; changes two kernels and the key cache).
+
+## Step 46: 8 bit: weights that fit stay in fast memory; what an exact transfer of q k v's and cross q's vector work could still give (`wm-lin8.h`, automatic; probe bit 8 = off)
+
+Direction of the user (2027-01-01): move work between the units by exact transformations, not by lower accuracy. OnePlus 15, layer 16, single ops, 2,036 MHz, libraries L155 / L156, medians of 8 calls.
+
+**Ceilings** (lean forms of step 45, probes of param 5, output wrong on purpose; us; two runs where two numbers):
+
+| | as is | no norm / rotation | weights read once | both | + no output work at all | matrix unit's jobs |
+|---|---|---|---|---|---|---|
+| q k v | 1,226 - 1,270 | 1,232 | 1,082 - 1,118 | 886 - 888 | 873 | 783 |
+| cross q | 605 - 606 | 518 | 500 | 395 - 398 | 384 | 262 |
+
+- The converting pass of the lean form (1.4 thread-ms in q k v) is free: with the weights read once and no norm the ops are within 2 - 3 % of having no output work. What holds them is the weight traffic and
+  the norm over all 1,536 columns (with rotation and transposed key tiles in q k v).
+
+**Kept weights** (the one part of this that is a layout change only). When all weights of an op fit beside its other buffers, every column job gets a weight buffer of its own and the bus carries the
+weights once instead of once per row block (`L8_MAX_W` = 8 column jobs, one slab; decided by what fits, falls back to 3 buffers in turn). Same bytes out as before (cross q and cross o compared whole).
+
+| | weights re-read (probe 8) | kept |
+|---|---|---|
+| cross q, lean, row blocks of 384 | 601 - 613 | **494 - 498** (448 rows: 489; 640 rows: 537) |
+| cross q, range per row | 611 (step 45) | 523 |
+| cross o, row blocks of 640 | 605 | 491 - 492 |
+| cross o, row blocks of 896 (exported; the weights do not fit there) | 442 - 527, two modes | - |
+
+- Cross q: -18 % (-0.11 ms of a layer). Cross o: no gain over its exported blocks (768 rows with 3 output buffers 480, 576 x 256 478): its fp16 rows, residual and result are 24.5 MB on the bus against 2.4 - 7 MB
+  of weights. q k v (7.1 MB of weights), up and down cannot keep theirs in 8 MB.
+- Unchanged with L156: q k v, up, down (same error against numpy as before).
+
+**Left, not built** (derived from the probes):
+- q k v with the weights read once: jobs ordered part by part (the 3 weight buffers hold exactly one part), the u8 rows of the first part staged in normal memory for the other two (+12 MB of traffic
+  against -42 MB): about -0.1 ms.
+- Norm factors of q and k applied in the attention (step 45): q k v at most down to the 886 above minus what the rotation costs, which stays; cross q to about 400. Together about -0.3 ms of a 10.5 ms
+  layer for a change of three kernels and the key cache.
+- Looked at on paper, no: the Hadamard mixing folded into the weights of the op that writes the rows (the per-channel scale of the time embedding lies between and changes with the pass, so it would need
+  a weight set per pass); the rotation folded into the weights (possible for the frame axis only, 44 of 128 columns of a head, so the vector pass stays).
+- In fp16 nothing of this applies: the matrix unit is busy 12.7 of 13.2 ms (step 27), and switching the vector threads' work off gains at most 0.2 ms (above, step 39's section on the softmax).
