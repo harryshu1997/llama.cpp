@@ -2231,11 +2231,39 @@ in numpy followed by the exact attention:
 - **Keys of the self-attention: free in the attention, nothing in q k v.** q k v's vector work falls by 10 %, its wait for weights rises by as much: it re-reads 48 MB of weights per op (step 46).
   The producer's time moves by +-40 us between runs in this context, more than the effect.
 - **Queries of the self-attention: the factor stays in q k v.** The attention's matrix unit is what limits there (step 46), every product added shows: +55 - +59 us, as much as q k v gains.
-- My estimate before the build (-0.3 ms per 8-bit layer) was wrong: it took the probe with the norm work gone AND the weights read once (887 us, step 46). The move removes the wait and one multiply,
-  not the sum of squares or the rotation, and q k v stays bound by its weights. What the move makes possible: a job order with the weights read once (no part has to wait for a row any more).
+- At the old block shape the move gives far less than my estimate before the build (-0.3 ms per 8-bit layer, from the probe with the norm work gone AND the weights read once, 887 us, step 46):
+  it removes the wait and one multiply, not the sum of squares or the rotation, and q k v stays bound by its weights. The three pair rows above are at the old shape.
 - Chip hazard met again (step 29's list): with the rotation in the same loop the 8 qf32 sums did not stay in registers, and 5 % of the partial sums came back as 2^106 (factor 0). The sums and the
   rotation are two loops now (`wm_sq_rope_impl`). The no-rotation form was right, which is how it was found.
 - A view of the producer's rows as the attention's source costs 144 - 240 us a graph: the NPU flushes its cache for every source that no op of the batch wrote (`main.c`), 8 MB each. The pair test
   passes the taller tensors themselves; only the small factor views are flushed.
+**With no part waiting for its rows the row block can grow, and that is where the time is.** The form as before needs an output buffer for every column job of a unit, which fixes
+384 rows a block in 8 MB; cross q as before with 768 rows is slower (545 us). q k v with both factors left out, one op, 8 repetitions, us (all with the same errors against numpy):
+
+| rows a block | columns a job | output buffers | q k v | wait for weights, units | note |
+|---|---|---|---|---|---|
+| 384 | 512 | 6 | 1,094 | 115,000 | the shape as before |
+| 384 | 256 | 8 | 1,094 | 117,000 | |
+| 512 | 256 | 6 | 1,153 | 94,500 | |
+| 640 | 256 | 5 | 1,026 | 36,100 | |
+| 704 | 256 | 5 | 1,006 | 45,500 | |
+| **768** | **256** | **4** | **984 - 1,058** | **19,600** | **`LATE=qk` exports this**; weights read 4 times and not 7; matrix unit busy 869 of 984 us |
+| 768 | 256 | 3 | 1,074 | 23,600 | main waits for output buffers |
+| 768 / 832 / 896 | 256 | 5 / 4 / 3 - 4 | - | - | fast memory overflow |
+| 512 / 640 | 512 | 4 / 3 | - | - | fast memory overflow |
+
+Cross q with its factor left out: 384 rows 439 - 445, 640 rows 439, 832 rows 423, **768 rows with 4 output buffers 403 - 407** (`LATE=q` exports this). The pairs again with these shapes,
+3 runs of 16 repetitions, NPU clock, us:
+
+| pair | as before | factors left out | difference per run | producer | attention |
+|---|---|---|---|---|---|
+| **cross q + cross-attention** | 829, 864, 883 | 770, 777, 777 | **-58, -87, -106** | 476 - 508 -> 404 - 405 | 350 - 370 -> 362 - 366 |
+| **q k v + self-attention (2,640 keys), q and k** | 3,194, 3,297, 3,343 | 3,035, 3,041, 3,049 | **-159, -257, -294** | 1,306 - 1,452 -> 1,088 - 1,098 | 1,884 - 1,892 -> 1,946 - 1,950 |
+
+- Errors against numpy as in the table above (1.44e-02 both; 3.33e-03 -> 3.19e-03).
+- Both pairs: about -0.34 ms per 8-bit layer (medians; -0.22 to -0.40 over the runs). The producers' time as before moves with the state of the bus (q k v 1,206 - 1,452 us over this step's runs);
+  with the factors left out it is steady (1,088 - 1,098 in the pair).
+- So the queries' factor goes to the attention as well, although it costs +58 us there: it is what lets q k v take the large block. q k v alone: 1,206 - 1,279 -> 984 - 1,058 us.
+- The limit now: the matrix unit is busy 88 % of q k v, the vector threads' output work is 4.9 ms of thread time (7 threads: 0.70 ms), and 8 MB of fast memory allow no larger block.
 - Not done: the whole model (no 8-bit layer is in a model program yet; the key cache would have to keep the tables of its keys, and `n_seg == 2` derives the segment size from `k->ne[1]`),
   other layers than 16, the 4-bit and slab forms (refused: `ks > 1`).

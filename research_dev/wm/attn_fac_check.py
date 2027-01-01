@@ -46,7 +46,7 @@ if sys.argv[1] == "pair":
         for n, x in (("kn", tile_t(k)), ("v", tile(v))):
             blob.append(bytes(-at() % 4096)); prog.append(f"T {n} 1 {D} {nkp} W {at()}"); blob.append(x.tobytes())
         a0, a1 = ["r8", "kn", "v"], ["y8", "kn", "v", "dq"]
-    old = ["lin8r", ol[2], "r8"] + ol[4:21] + [dict(y8k="r8k", y8v="r8v", e8="e8r").get(n, n) for n in src]
+    old = ["lin8r", ol[2], "r8"] + re.search(r"^O lin8 .*$", pr, re.M).group(0).split()[4:21] + [dict(y8k="r8k", y8v="r8v", e8="e8r").get(n, n) for n in src]  # REF's own block sizes
     prog += ops(0, kind, nk, a0, ["O " + " ".join(old)]) + ops(1, kind, nk, a1, [" ".join(ol)])
     open(d + "/l8.bin", "wb").write(b"".join(blob)); open(d + "/l8.prog", "w").write("\n".join(prog) + "\n"); open(d + "/kind", "w").write(kind + " " + os.path.abspath(ref))
 elif sys.argv[1] == "export":

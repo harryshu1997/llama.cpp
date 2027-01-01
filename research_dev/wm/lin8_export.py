@@ -122,6 +122,7 @@ if __name__ == "__main__":
         r = Lin8(W / F, Q, None, (mu - sh) * F, (X - sh) * F, 1, gate=gate, bias=wb + W @ sh); a0, a8 = (n1 @ W.T + wb + W @ sh) * gate, r.run(n1 * F); w8, ex = r.files(S * F, parts=parts(2, 4, LATE), **rope(5)); c, s = me.rope(3)
         fin = lambda a: [me.rms(a, l.ux)] if op == "xq" else [me.rot(me.rms(b, u).reshape(M, 12, 128), c[:, None], s[:, None]).reshape(M, D) for b, u in ((a[:, :D], l.uq), (a[:, D:2 * D], l.uk))] + [a[:, 2 * D:]]
         print(f"before the norm {err(a8, a0):.2e}"); (y0, *m0), (y8, *m8) = fin(a0), fin(a8); xt = x16 = act(x, MP); k8 = D; par = {0: fbits(1e-6), 1: nw, 2: 6, 8: 32768, 9: 1, 10: 384, 11: 512 if op == "qkv" else 256}
+        if set(LATE) >= ({"q", "k"} if op == "qkv" else {"q"}): par.update({2: 4, 10: 768, 11: 256})  # no part waits for its rows: larger row blocks (q k v reads its weights 4 times and not 7); best of the shapes that fit 8 MB
         o.weight("w16", tiles(W16), D, n); raw("e16", ext(S=S, bias=b16, parts=parts(3, 4), **rope(5)))
     raw("w8", w8); raw("e8", ex); o.weight("x8", xt, k8, MP); o.weight("x16", x16, k0, MP); no = D if more else n; mc, nc = MC[op]
     for t in ["y8", "y16"]: o.mem(t, no, MP + 64 * (t == "y8" and bool(LATE))); [o.mem(t + c, D, MP + 64 * (t == "y8" and bool(LATE))) for c in more]  # LATE: room for the factors behind the rows
