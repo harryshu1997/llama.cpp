@@ -1661,7 +1661,7 @@ largest q . k, so this is a search for the largest inner product. Each estimate 
 | 64 KB table in fast memory, read by `vgather` and stored straight into P (46; the table of Hao et al., EuroSys '26) | 7,085 (7,001 - 7,144) | 6,647 | 5,344 | the same bits (0 of 4,079,616 differ) |
 | two 16-entry tables in registers (`vlut16`: value and slope of 16 segments, 16 instructions, no memory; 58, `exp_lut_fit.py`) | 5,406 (5,228 - 5,416) | 4,970 | 3,780 | error 2.68e-6 of the signal against 2.63e-6 |
 
-Cross-attention (2,640 x 257): 647 / 1,618 / 647 us. Both tables lose: the gather by 1.46 - 1.54x, the register tables by 11 %.
+Cross-attention (2,640 x 257): 647 / 1,618 / 647 us. Both tables lose: the gather by 1.46 - 1.53x, the register tables by 11 %.
 - The gather is one channel for the whole vector unit and it reads the fast memory. Softmax phase without row sums, 2 / 4 / 8 threads: arithmetic 11,222 / 6,229 / 3,874, gather 13,276 / 7,777 / 6,136 us:
   per thread the gather is 18 % behind, but it stops scaling (one vector per 4.8 cycles for all threads together; 8 threads of arithmetic make one per 3.0). And it takes the matrix unit's memory: its
   busy time goes from 3.81 to 5.38 ms (2 threads: 3.54 -> 4.18), which alone decides the total, so burst sizes were not tuned further.
@@ -1674,6 +1674,9 @@ Cross-attention (2,640 x 257): 647 / 1,618 / 647 us. Both tables lose: the gathe
   permute/shift resource of a packet, which the shifts of the exponential need too). Cross-attention error 5.06e-7 against 3.73e-7. Simulator check of that exponential against pow() over every fp16
   input (`exp_lut_check.c`, built like the other simulator tests): largest error 7.4e-4 (fa_exp2_int 6.1e-4), zero at the same inputs.
 - The simulator cannot check the gather (no fast memory region: exception); it was checked on the phone only. GPU timeouts 0.
+- Where the lookups land (simulation, scene 0005, pass 5, `claude-scratch/wm-fast/tab/page/tabmap.py`; index = fp16 pattern of s - running maximum, 32 rows of 2 KB by the exponent bits): layers 4 / 14 / 24:
+  0.7 / 0.2 / 0.1 % in the 30 KB of |d| < 1, 67.8 / 56.2 / 43.2 % in the 7.75 KB of 1 <= |d| < 15, 31.5 / 43.6 / 56.7 % in the 26.25 KB of zeros; 8,992 / 5,815 / 8,024 of the 32,768 entries are touched at all.
+  The 64 lookups of one gather (2 query rows x 32 keys) hit 62 different entries on 20 different 128-byte lines (median, all three layers; tenth to ninetieth percentile 13 - 29 lines): nothing for the hardware to merge.
 
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
