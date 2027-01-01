@@ -1221,7 +1221,7 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, u
 // Ops of our tile-order kernels, which hand their matrix products to the queue thread and nothing else to the matrix unit
 static inline bool op_keeps_hmx(const struct htp_op_desc * op) {
     return (op->opcode == HTP_OP_MUL_MAT && (op->params[8] & (1 | 2048 | 16384))) ||
-           (op->opcode == HTP_OP_FLASH_ATTN_EXT && op->params[8] >= 37 && op->params[8] <= 63);
+           (op->opcode == HTP_OP_FLASH_ATTN_EXT && op->params[8] >= 37 && op->params[8] <= 66);
 }
 
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100

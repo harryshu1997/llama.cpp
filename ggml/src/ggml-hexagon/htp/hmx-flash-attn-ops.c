@@ -1179,6 +1179,9 @@ static void fa_softmax_tio_18(unsigned int n, unsigned int i, void * data) { fa_
 static void fa_softmax_tio_19(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 19); }
 static void fa_softmax_tio_20(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 20); }
 static void fa_softmax_tio_21(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 21); }
+static void fa_softmax_tio_22(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 22); }
+static void fa_softmax_tio_23(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 23); }
+static void fa_softmax_tio_24(unsigned int n, unsigned int i, void * data) { fa_softmax_tio_impl(n, i, data, 24); }
 #endif
 
 // Serial m/l update + build_D.  Must run after softmax barrier (s_rowmax written by all threads).

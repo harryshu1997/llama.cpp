@@ -1714,6 +1714,27 @@ float accumulators only as fp16, integer output exists only for 8-bit operands).
   phase drops to 2.70 ms. Cross-attention 355 -> 345 / 340 / 320 us. The layer's differences (-0.25 ms at best) are inside its run-to-run spread (0.3 - 0.5 ms).
 - So the exponential is not what limits the attention any more; the two products on the matrix unit are (scores and probabilities x values, 3.7 ms busy). Variants 59 - 63 stay experiments.
 
+**Everything that could be done for the softmax before it runs** (request of the user; library L151, `steps/mg2_fuse14_v64.txt`, `_v65.txt`, `_v66.txt`, `max_ahead_sim.py`). Besides the scale, the one thing
+the softmax computes that is not arithmetic on its own element is the row maximum: a whole extra read of the scores. If it were known before, the matrix unit could also subtract it (its bias table) and cut at the
+floor (its positive-only store). Timing probes of that ladder in the layer `mg2_fuse14` (output wrong on purpose; cold, 3 runs, median, microseconds):
+
+| softmax | self-attention | its softmax phase | matrix unit busy | cross-attention |
+|---|---|---|---|---|
+| now (37) | 3,933 | 3,257 | 3,692 | 356 |
+| row maximum known before: no pass for it (64) | 3,802 | 2,816 | 3,664 | 319 |
+| + scores scaled, 4 fraction bits (65) | 3,815 | 2,596 | 3,612 | 304 |
+| + subtraction and floor by the matrix unit: 8 instructions left (66) | 3,794 | 2,139 | 3,619 | 291 |
+
+- **Ceiling: -0.14 ms of self-attention (-3.5 %) and -0.065 ms of cross-attention, 0.2 ms of the 14.2 ms layer (-1.4 %)**, with a third of the softmax phase gone. The matrix unit's busy time moves from 3.69 to 3.62 ms
+  and sets the attention's time (3.33 ms without any softmax, step 27). The layer's own time (14.21 -> 14.00 / 13.72 / 13.84 ms) does not resolve that inside its spread.
+- And the maximum cannot be had before without error (real scores, pass 5, layers 4 / 14 / 24):
+  - the same row one denoising pass earlier: off by 1.5 / 1.0 / 0.7 in the median but 9.3 / 7.2 / 4.9 at the 99th percentile (largest 17.6 - 19.6); used as the reference it costs 1.3 / 1.5 / 1.2 % of
+    probabilities x values (2 lower: 0.9 / 0.9 / 1.2 %; the kernel's own floor: 0.05 / 0.16 / 0.37 %) and 0.02 - 0.09 % of the rows overflow fp16;
+  - the running maximum of the key blocks before (exact in principle, tried in step 27 without repair): a later block's largest score is above it in 94 / 84 / 77 % of the rows, by 3.9 / 2.3 / 1.6 in the
+    median and by more than fp16's headroom of 14 in 5.2 / 0.02 / 2.2 % of the rows, which would need the two-pass path again;
+  - the bound from the norms of q and k: 13 - 20 above the maximum in the median (40 - 80 at the 99th percentile), useless.
+- Nothing of this goes into the branch's default. Softmax-side work on Matrix-Game ends here: what is left of the attention is the matrix unit's two products.
+
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
 - Who is busy in the 8-bit layers alone (`g_wm_ph`): up projection matrix unit 86 %, vector threads 80 %; down 82 / 65 %; q k v 67 / 76 %. Products twice as fast would make a layer at most 1.2 - 1.4x faster (derived).
