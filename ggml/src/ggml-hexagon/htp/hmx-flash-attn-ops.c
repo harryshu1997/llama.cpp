@@ -1330,6 +1330,7 @@ typedef struct {
     size_t         n_dot_tiles;  // DK / 32
     size_t         n_tiles_per_bc;
     uint8_t *      hmx_scales;
+    const uint8_t * k_scales;    // fa-look.h: a scale table per key tile, or NULL
 } hmx_fa_qk_job_t;
 
 static void hmx_fa_qk_dot_worker(void * data) {

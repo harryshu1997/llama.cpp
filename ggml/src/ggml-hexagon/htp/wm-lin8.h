@@ -27,7 +27,11 @@ typedef struct {  // offsets in bytes from the start, multiples of 128, 0 = not 
         int32_t c0, c1, src, post, nd, off_iw;
     } part[3];
     int32_t off_r;                // 4-bit weights, fixed range: fp16 [2][64]: 1 / step of the mixed inputs, their range / 64
+    float   ks;                   // post & 32: what the scale tables hold besides 1 / rms (the attention's score scale x log2(e))
 } l8_ext_t;
+// post & 16 (with & 1): the norm's row factor 1 / rms is not applied here. The tiles of a column job are finished (rotated, transposed) without waiting for
+// the other jobs of their rows; only the sums of squares wait. The factors leave behind the m rows of the part's output tensor, for the attention's
+// matrix unit (fa-look.h): a 32 x 32 diagonal tile per row tile, or with & 32 a 256-byte output scale table per row tile (whole row blocks of them).
 #define L8_MAX_OUT 12
 #define L8_MAX_W   8   // weight buffers: 3 in turn, or one for every column job when all weights fit in fast memory (kept, read once)
 #define L8_RING    16  // jobs on their way: more than output buffers
@@ -59,6 +63,9 @@ typedef struct l8 {
     uint32_t             j0[3], ju[3];             // a part's first column job; column jobs whose tiles must all be there before its rows can be finished (norm)
     HVX_Vector *         rope[2];                  // tables of the row blocks, by parity
     uint8_t *            to[3];                    // a part's output
+    HVX_Vector *         sq[3];                    // post & 16: sums of squares [block parity][column job of the unit][row tile][4], L8_SQ
+    uint8_t *            fac[3][2];                // and the factors of a row block, by parity: diagonal tiles or scale tables
+    atomic_uint          fin[3][2];                // row groups of that block whose factors are there
     atomic_uint          unit[L8_RING][L8_MAX_G];        // tiles there, by the unit's first job
     l8_job_t             job[L8_RING];
     atomic_uint          next_in, next_out, prog, ready[2][2 * L8_MAX_G], done[L8_RING];
@@ -600,6 +607,64 @@ static __attribute__((noinline)) void l8_post(l8_t * a, uint32_t f, uint32_t g, 
     }
 }
 
+#define L8_SQ(a, q, t, u, r) ((a)->sq[q] + ((size_t) (((t) % 2) * (a)->ju[q] + (u)) * 2 * (a)->G + (r)) * 4)
+// post & 16, the tiles of job j alone, its two row tiles of group g: sums of squares, rotary embedding, transposed tiles
+static __attribute__((noinline)) void l8_sq(l8_t * a, uint32_t j, uint32_t g, uint32_t r0, uint32_t q) {
+    const l8_ext_t * e = a->e;
+    const int32_t    post = e->part[q].post;
+    const uint32_t   nct = a->nct, u = j % a->cnt - a->j0[q], c0 = u * nct, dht = e->dh / 32;  // the unit is the whole part
+    const HVX_Vector * iw = e->part[q].off_iw ? L8_AT(e, part[q].off_iw) + c0 : NULL;
+    for (uint32_t h = 0; h < 2 && r0 + h < a->n_rt; ++h) {
+        HVX_Vector * t[64];
+        for (uint32_t c = 0; c < nct; ++c) {
+            t[c] = (HVX_Vector *) a->out[j % a->n_out] + (size_t) ((2 * g + h) * nct + c) * 16;
+        }
+        wm_sq_rope(t, nct, iw, (post & 2) ? a->rope[j / a->cnt % 2] + (size_t) (2 * g + h) * 2 * dht * 16 : NULL, dht, c0, L8_SQ(a, q, j / a->cnt, u, 2 * g + h));
+        for (uint32_t c = 0; (post & 4) && c < nct; c += 2) {
+            wm_transpose_pair(t[c], t[c]);
+        }
+    }
+}
+
+// post & 16, all column jobs of the unit that starts with job f have left their sums for row group g: the factors of its rows
+static __attribute__((noinline)) void l8_fac(l8_t * a, uint32_t f, uint32_t g, uint32_t r0, uint32_t q) {
+    const l8_ext_t * e   = a->e;
+    const uint32_t   t   = f / a->cnt;
+    const bool       tab = e->part[q].post & 32;
+    const HVX_Vector inv = hvx_vec_inverse_f32(hvx_vec_splat_f32((float) e->part[q].nd)), eps = hvx_vec_splat_f32(1e-6f), ks = hvx_vec_splat_f32(tab ? e->ks : 1.0f);
+    for (uint32_t h = 0; h < 2 && r0 + h < a->n_rt; ++h) {
+        HVX_Vector * const to = (HVX_Vector *) (a->fac[q][t % 2] + (size_t) (2 * g + h) * (tab ? 256 : WM_TILE));
+        uint16_t           f[32];  // of the tile's rows
+        for (uint32_t v = 0; v < 4; ++v) {
+            HVX_Vector s = L8_SQ(a, q, t, 0, 2 * g + h)[v];
+            for (uint32_t u = 1; u < a->ju[q]; ++u) {
+                s = Q6_Vsf_vadd_VsfVsf(s, L8_SQ(a, q, t, u, 2 * g + h)[v]);
+            }
+            const HVX_Vector r = Q6_Vqf32_vmpy_VsfVsf(hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(s, inv), eps))), ks);
+            uint16_t         hf[64] __attribute__((aligned(128)));
+            *(HVX_Vector *) hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(r, r));
+            for (uint32_t m = 0; m < 8; ++m) {
+                f[8 * v + m] = hf[2 * (((m & 1) << 2) | (m & 2) | (m >> 2))];  // wm_sum8 leaves row m in the lanes of its bit-reversed number
+            }
+        }
+        // whole vectors only: the transfer engine does not see what the core's own stores leave in the cache
+        uint32_t w[32] __attribute__((aligned(128)));
+        for (uint32_t v = 0; v < (tab ? 1 : 16); ++v) {
+            for (uint32_t i = 0; i < 32; ++i) {
+                w[i] = tab ? f[i] : 0;
+            }
+            if (!tab) {  // rows 2 v, 2 v + 1 of the diagonal tile: row i, depth i is lane 2 i + i % 2
+                w[2 * v] = f[2 * v], w[2 * v + 1] = (uint32_t) f[2 * v + 1] << 16;
+            }
+            to[v] = *(const HVX_Vector *) w;
+        }
+        if (tab) {
+            to[1] = Q6_V_vzero();
+        }
+    }
+    atomic_fetch_add(&a->fin[q][t % 2], 1);
+}
+
 // What the matrix unit made of the row means, n row tiles from r of job j's row block, its nct column tiles, plus the sums d of the slabs before (add).
 // col: x column factor + bias to v [n][nct][4], a bias for every 8 rows; or else back to d [column tile][row tile][2]
 static __attribute__((noinline)) void l8_mean_out(const l8_t * a, uint32_t j, uint32_t r, uint32_t n, HVX_Vector * d, bool add, const HVX_Vector * col, const HVX_Vector * bias, HVX_Vector * v) {
@@ -693,7 +758,17 @@ static __attribute__((noinline)) void l8_out(l8_t * a, uint32_t p, HVX_Vector * 
     }
 #undef L8_RES
     const uint32_t q = a->part[i], ju = a->ju[q];
-    if (ju == 1) {
+    if (a->sq[q]) {
+        if (g < a->G && r0 < a->n_rt) {
+            const uint32_t f = j - (i - a->j0[q]) % ju;
+            l8_sq(a, j, g, r0, q);
+            if (atomic_fetch_add(&a->unit[f % L8_RING][g], 1) + 1 == ju) {
+                atomic_store(&a->unit[f % L8_RING][g], 0);
+                l8_fac(a, f, g, r0, q);
+            }
+        }
+        atomic_fetch_add(&a->done[j % L8_RING], 1);
+    } else if (ju == 1) {
         if (!(a->probe & 3)) {
             l8_post(a, j, g, r0, q);
         }
@@ -781,8 +856,12 @@ static int wm_lin8(struct htp_ops_context * octx) {
         const uint32_t                  c0 = e->part[q].c0 / 32, c1 = e->part[q].c1 / 32, post = e->part[q].post, nd = e->part[q].nd / 32;
         const struct htp_tensor * const o = e->part[q].src ? octx->src[e->part[q].src] : dst;
         a.j0[q] = c0 / a.nct, a.ju[q] = (post & 1) ? hex_smax(nd / a.nct, 1) : 1, a.to[q] = (uint8_t *) o->data;
+        const uint32_t late = post & 16, nb_ = hmx_ceil_div(m / 32, 2 * a.G);  // late: its factors behind the rows, a whole number of row blocks of them
+        a.sq[q] = late ? (HVX_Vector *) 1 : NULL;                                // set below
         if (c0 % a.nct || c1 % a.nct || c1 > n_tiles || o->ne[0] != 32 * (c1 - c0) || o->ne[1] < m || (post & 8) || ((post & 2) && (!e->rope || !(post & 1))) ||
-            ((post & 1) && (!nd || (a.ju[q] * a.nct) % nd || (c1 - c0) % (a.ju[q] * a.nct))) || ((post & 4) && a.nct % 2) || a.ju[q] > a.n_out) {
+            ((post & 1) && (!nd || (a.ju[q] * a.nct) % nd || (c1 - c0) % (a.ju[q] * a.nct))) || ((post & 4) && a.nct % 2) || (!late && a.ju[q] > a.n_out) ||
+            (late && (!(post & 1) || a.ks > 1 || a.ju[q] > L8_RING / 2 || a.ju[q] * a.nct != c1 - c0 || ((post & 2) && a.nct % (e->dh / 32)) ||
+                      o->size < (size_t) m * (c1 - c0) * 2 + (size_t) nb_ * 2 * a.G * ((post & 32) ? 256 : WM_TILE))) || (!late && (post & 32))) {
             WM_FAIL("wm-lin8: part %d does not fit blocks of %u column tiles", (int) q, a.nct);
         }
         for (uint32_t i = a.j0[q]; i < c1 / a.nct; ++i) {
@@ -820,6 +899,15 @@ static int wm_lin8(struct htp_ops_context * octx) {
     a.acc_m = a.gm && a.ks > 1 ? (HVX_Vector *) vtcm_seq_alloc(&p, (size_t) n_tiles * 2 * a.G * 256) : NULL;
     a.tab = (const uint32_t *) vtcm_seq_alloc(&p, t_size);
     a.tmp = vtcm_seq_alloc(&p, (size_t) nw * a.K * (2 * WM_TILE + 768));
+    for (int32_t q = 0; q < e->n_parts; ++q) {
+        if (a.sq[q]) {
+            const size_t n = (size_t) 2 * a.G * ((e->part[q].post & 32) ? 256 : WM_TILE);
+            a.sq[q] = (HVX_Vector *) vtcm_seq_alloc(&p, (size_t) 2 * a.ju[q] * 2 * a.G * 4 * 128);
+            for (uint32_t i = 0; i < 2; ++i) {
+                a.fac[q][i] = vtcm_seq_alloc(&p, (n + 127) / 128 * 128);
+            }
+        }
+    }
     uint8_t * const p3 = p;  // all weights beside the rest: every column job keeps its buffer and the bus carries them once, not once per row block
     for (uint32_t i = a.nwb; a.ks == 1 && a.cnt <= L8_MAX_W && !(a.probe & 8) && i < a.cnt; ++i) {
         a.w[i] = vtcm_seq_alloc(&p, w_size);
@@ -836,6 +924,22 @@ static int wm_lin8(struct htp_ops_context * octx) {
     wm_dma_t        d = { ctx->dma[0], 0, 0 };
     const uint8_t * wd = (const uint8_t *) w->data, * rd = res ? (const uint8_t *) res->data : NULL;
     uint32_t        w_seq[L8_MAX_W], o_seq[L8_RING], r_seq[L8_MAX_OUT] = { 0 }, t_seq[2] = { 0, 0 }, stored = 0;
+    uint32_t        f_seq[3][2] = { { 0 } }, f_st[3] = { 0, 0, 0 }, f_all = 0;  // post & 16: stores of the factors, row blocks stored, of all parts
+    for (int32_t q = 0; q < e->n_parts; ++q) {
+        f_all += a.sq[q] ? nb : 0;
+    }
+// queues the stores of the factors of the row blocks that are complete
+#define L8_FPOLL()                                                                                                                                   \
+    for (int32_t q_ = 0; q_ < e->n_parts; ++q_) {                                                                                                    \
+        const uint32_t b_ = f_st[q_], rt_ = b_ < nb ? hex_smin(a.n_rt - b_ * 2 * a.G, 2 * a.G) : 0;                                                   \
+        if (a.sq[q_] && b_ < nb && atomic_load(&a.fin[q_][b_ % 2]) == (rt_ + 1) / 2) {                                                               \
+            const size_t one_ = (e->part[q_].post & 32) ? 256 : WM_TILE, n_ = (e->part[q_].post & 32) ? (size_t) 2 * a.G * 256 : WM_TILE;             \
+            f_seq[q_][b_ % 2] = wm_push(&d, a.to[q_] + (size_t) m * (e->part[q_].c1 - e->part[q_].c0) * 2 + (size_t) b_ * 2 * a.G * one_,           \
+                                        a.fac[q_][b_ % 2], n_, n_, n_, (e->part[q_].post & 32) ? 1 : rt_);                                           \
+            atomic_store(&a.fin[q_][b_ % 2], 0);                                                                                                     \
+            ++f_st[q_], --f_all;                                                                                                                     \
+        }                                                                                                                                            \
+    }
 #define L8_W(j) (w_seq[(j) % a.nwb] = wm_push(&d, a.w[(j) % a.nwb], wd + ((size_t) ((j) % a.cnt) * a.nct * k_tiles + (size_t) ((j) / a.cnt % a.ks) * a.K) * w_tile, (size_t) a.K * w_tile, \
                                                 (size_t) k_tiles * w_tile, (size_t) a.K * w_tile, a.nct))
 #define L8_LAST(j)  ((j) / a.cnt % a.ks == a.ks - 1)
@@ -862,7 +966,8 @@ static int wm_lin8(struct htp_ops_context * octx) {
         }                                                                                                                                            \
         atomic_store(&a.done[stored % L8_RING], 0);                                                                                                        \
         ++stored;                                                                                                                                    \
-    }
+    }                                                                                                                                                \
+    L8_FPOLL()
     wm_lap_t = hex_get_cycles();
     wm_push(&d, (void *) a.tab, L8_AT(e, off_tab), t_size, t_size, t_size, 1);
     L8_W(0);
@@ -894,6 +999,15 @@ static int wm_lin8(struct htp_ops_context * octx) {
         if (rope_row && j % a.cnt == 0) {
             wm_wait(&d, t_seq[j / a.cnt % 2]);
         }
+        for (int32_t q = 0; j % a.cnt == 0 && j / a.cnt >= 2 && q < e->n_parts; ++q) {  // the factors of the row block two before are stored: its buffer is written again
+            while (a.sq[q] && f_st[q] + 2 <= j / a.cnt) {
+                L8_POLL();
+                hex_pause();
+            }
+            if (a.sq[q]) {
+                wm_wait(&d, f_seq[q][j / a.cnt % 2]);
+            }
+        }
         if (rope_row && j % a.cnt == a.n_out - 1) {  // the row block before this one is finished: its tables make room for those of the next one
             L8_ROPE(j / a.cnt + 1);
         }
@@ -921,7 +1035,7 @@ static int wm_lin8(struct htp_ops_context * octx) {
         L8_POLL();
     }
     WM_LAP(4);
-    while (stored < a.n_jobs) {
+    while (stored < a.n_jobs || f_all) {
         L8_POLL();
         hex_pause();
     }

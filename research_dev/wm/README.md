@@ -2198,3 +2198,44 @@ cold, 3 runs each, alternating with the default, us (`tab/attn_layer_blocks.txt`
 - Other vector steps and the product behind them, on paper: the division by the softmax's row sums is a factor per row and head, the product behind it (o) has factors per column only; GELU is not linear
   (the fused kernel's table is the only form, step 44); the exponential is not linear; LayerNorm's factor per row is already one with the row range of the 8-bit input.
 
+## Step 47: 8 bit: the norm's row factor of q and k applied by the attention's matrix unit (`wm-lin8.h` post & 16 / 32, `fa-look.h` src[3] / src[4], `lin8_export.py` `LATE=`, `attn_fac_check.py`; opt-in)
+
+RMSNorm is one factor per token: `y = x * rsqrt(mean x^2 + 1e-6) * w`. The score is bilinear, so the factor of a query row and of a key can be applied where the product is made, with no
+change of the mathematics: `score = scale * a_i * b_j * (R_i (w_q x_i)) . (R_j (w_k z_j))`. In the 8-bit layer the factor is what makes a tile wait: the tiles of a row are finished only when all
+column jobs of that row are there (`l8_post`, step 45). With post & 16 the layer finishes every column job by itself (sum of squares of its own tiles, rotary embedding, transposition) and only the
+sums wait; the factors leave behind the m rows of the part's output tensor, whole row blocks of them:
+
+| factor of | what the layer writes | what the attention does with it (`fa-look.h`, tile order) | cost in the attention |
+|---|---|---|---|
+| q (rows of the score) | a 32 x 32 diagonal tile per row tile (src[3], F16) | a matrix job per group in front of its first score job: `Q <- D Q`, in place | cross: 0 - +7 us, same bits as a factor inside q; self: +55 - +59 us |
+| k (columns of the score) | a 256-byte output scale table per key tile = factor x score scale x log2(e) (post & 32; src[4], F32) | loads the table of the key tile in the score job (key tiles are the outer loop since step 46) | self: +1 - +10 us |
+
+OnePlus 15, layer 16, real activations, cold (30 - 31 C, 2,035 - 2,041 MHz), library L163; one op, 8 repetitions, us (`kernel against numpy` of `lin8_export.py check`, which applies the factors it reads behind the rows):
+
+| op | as before | factor left out | output work, units of 16 cycles | error against numpy |
+|---|---|---|---|---|
+| cross q | 494 - 518 (495) | 428 - 458 (439) | 139,000 -> 161,000; main waiting for output buffers 25,100 -> 2,600 | 3.98e-03, 3.98e-03 |
+| q k v, k left out | 1,205 - 1,226 (1,206) | 1,221 - 1,261 (1,222) | 644,000 -> 582,000; waiting for weights 61,000 -> 87,000 | 2.16 / 2.37 / 3.12e-03 -> 2.16 / 2.41 / 3.12e-03 |
+| q k v, q and k left out | the same | 1,090 - 1,243 (1,094) | -> 552,000; waiting for weights -> 115,000; for output buffers 52,600 -> 5,600 | 2.17 / 2.41 / 3.12e-03 |
+
+The pair, producer and its attention in one graph (`attn_fac_check.py pair`), 16 repetitions a run, first start to last end on the NPU's clock, us; the error is against the layer's 8-bit arithmetic
+in numpy followed by the exact attention:
+
+| pair | as before | factors left out | difference per run | attention alone | error against numpy |
+|---|---|---|---|---|---|
+| cross q + cross-attention (257 keys) | 874, 877, 848 | 827, 812, 820 | -47, -65, -29 | 366 -> 372, 367 -> 364, 353 -> 370 | 1.44e-02 both; one against the other 2.47e-03 |
+| q k v + self-attention (2,640 keys), k | 3,291, 3,309, 3,240, 3,283 | 3,277, 3,262, 3,314, 3,226 | -14, -47, +74, -56 | 1,886 - 1,898 -> 1,889 - 1,908 | 3.33e-03 -> 3.18e-03 |
+| the same, q and k | 3,334, 3,326, 3,232 | 3,282, 3,319, 3,287 | -52, -7, +56 | 1,887 - 1,890 -> 1,945 - 1,946 | 3.33e-03 -> 3.19e-03 |
+
+- **Cross q: a gain of 30 - 65 us per layer (3 - 7 % of the pair), rounding-level difference.** Its attention has room on the matrix unit (busy 23,400 -> 31,800 units, time unchanged).
+- **Keys of the self-attention: free in the attention, nothing in q k v.** q k v's vector work falls by 10 %, its wait for weights rises by as much: it re-reads 48 MB of weights per op (step 46).
+  The producer's time moves by +-40 us between runs in this context, more than the effect.
+- **Queries of the self-attention: the factor stays in q k v.** The attention's matrix unit is what limits there (step 46), every product added shows: +55 - +59 us, as much as q k v gains.
+- My estimate before the build (-0.3 ms per 8-bit layer) was wrong: it took the probe with the norm work gone AND the weights read once (887 us, step 46). The move removes the wait and one multiply,
+  not the sum of squares or the rotation, and q k v stays bound by its weights. What the move makes possible: a job order with the weights read once (no part has to wait for a row any more).
+- Chip hazard met again (step 29's list): with the rotation in the same loop the 8 qf32 sums did not stay in registers, and 5 % of the partial sums came back as 2^106 (factor 0). The sums and the
+  rotation are two loops now (`wm_sq_rope_impl`). The no-rotation form was right, which is how it was found.
+- A view of the producer's rows as the attention's source costs 144 - 240 us a graph: the NPU flushes its cache for every source that no op of the batch wrote (`main.c`), 8 MB each. The pair test
+  passes the taller tensors themselves; only the small factor views are flushed.
+- Not done: the whole model (no 8-bit layer is in a model program yet; the key cache would have to keep the tables of its keys, and `n_seg == 2` derives the segment size from `k->ne[1]`),
+  other layers than 16, the 4-bit and slab forms (refused: `ks > 1`).

@@ -92,6 +92,9 @@ static __attribute__((noinline)) void fa_look_qk_deep(const hmx_fa_qk_job_t * jo
     __builtin_assume(n_dot_tiles > 0);
     hmx_job_begin(job->hmx_scales);
     for (size_t c = 0; c < n_col_tiles; ++c) {
+        if (job->k_scales) {  // the keys' own factors (fa_look_qs_job_t): a table per key tile, free in this loop order
+            Q6_bias_mxmem2_A((void *) (job->k_scales + c * 256));
+        }
         for (size_t r = 0; r < n_row_tiles; ++r) {
             const __fp16 * row_tiles = job->q_tiles + r * n_dot_tiles * HMX_FP16_TILE_N_ELMS;
             const __fp16 * col_tiles = job->k_tiles + c * n_dot_tiles * HMX_FP16_TILE_N_ELMS;
@@ -281,6 +284,34 @@ static void fa_look_on_worker(void * data) {
     }
 }
 
+// Row factors that the layer before left out of q and k (wm-lin8.h, post & 16: the 1 / rms of the q / k norm). Both are
+// applied by the matrix unit, the vector threads do nothing for them:
+//   q: src[3], F16, a 32 x 32 diagonal tile for every row tile of q (all heads): Q <- D Q in place, one job per group
+//   k: src[4], F32, a 256-byte output scale table for every row tile of k: factor x score scale x log2(e), loaded per
+//      key tile by the score job
+// Against q and k that carry their factors: one more rounding to fp16 (q: the product; k: the table entry).
+typedef struct {
+    __fp16 *       q_tiles;  // [row tile][depth tile]
+    const __fp16 * d_tiles;  // of the group's first row tile; the heads of a group share them
+    uint8_t *      hmx_scales;
+    size_t         n_row_tiles, rt, n_dot_tiles;
+} fa_look_qs_job_t;
+
+static void fa_look_qs_worker(void * data) {
+    const fa_look_qs_job_t * job = (const fa_look_qs_job_t *) data;
+    const uint64_t           t0  = hex_get_cycles();
+    hmx_job_begin(job->hmx_scales);
+    for (size_t r = 0; r < job->n_row_tiles; ++r) {
+        for (size_t k = 0; k < job->n_dot_tiles; ++k) {
+            __fp16 * const t = job->q_tiles + (r * job->n_dot_tiles + k) * HMX_FP16_TILE_N_ELMS;
+            Q6_activation_hf_mxmem_RR((unsigned int) (job->d_tiles + (r % job->rt) * HMX_FP16_TILE_N_ELMS), 2047);
+            Q6_weight_hf_mxmem_RR((unsigned int) t, 2047);
+            hmx_store_hf(t);
+        }
+    }
+    g_look_mx_busy += hex_get_cycles() - t0;
+}
+
 // Fused pass (variant 11): one worker dispatch per key block runs softmax(b), the V pack of block b and the K pack of
 // block b + 2, in place of three dispatches.
 typedef struct {
@@ -405,6 +436,14 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     }
     const size_t   g_br  = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
     const uint32_t seg_blk = (nek1 + Bc - 1) / Bc, n_blk = seg_blk + (nek2 + Bc - 1) / Bc;
+    const struct htp_tensor * const fq = tio && octx->src[3] && octx->src[3]->data ? octx->src[3] : NULL;  // fa_look_qs_job_t
+    const struct htp_tensor * const fk = tio && octx->src[4] && octx->src[4]->data ? octx->src[4] : NULL;
+    const size_t   n_qrt = hex_align_up(neq1, 32) / 32, n_krt = n_seg == 1 ? hmx_ceil_div(nek1, 32) : seg_rt + hmx_ceil_div(nek2, 32);
+    const size_t   ks_bytes = hex_align_up(n_krt * 256, HMX_FP16_TILE_SIZE);  // fetched in rows of a tile's size
+    if ((fq || fk) && (!pipe || (fq && fq->size < n_qrt * HMX_FP16_TILE_SIZE) || (fk && fk->size < ks_bytes))) {
+        FARF(ERROR, "fa-look: row factors need the pipelined path and a tile / a table per row tile");
+        return HTP_STATUS_INVAL_PARAMS;
+    }
     const uint32_t mask_h = tio && octx->op_params[15] > 1 ? (uint32_t) octx->op_params[15] : 0;  // 1 = byte counts in the profile (main.c)
     // every row needs a visible key in the first key block: a block of hidden keys only would give P = 1 there
     if ((n_blk < 2 && !one_blk) || (tio && Br % 32) || (mask_h && (mask_h % 32 || neq1 % 64 || mask_h >= Bc))) {
@@ -461,6 +500,8 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
         sp_tiles[i]           = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, s_tile_bytes);
         d_tiles[i]            = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, d_tile_bytes);
     }
+    __fp16 * const dq = fq ? (__fp16 *) vtcm_seq_alloc(&vtcm_cur, hex_align_up(n_qrt * HMX_FP16_TILE_SIZE, 4096)) : NULL;  // all of q's diagonal tiles
+    uint8_t * const ks = fk ? vtcm_seq_alloc(&vtcm_cur, hex_align_up(ks_bytes, 4096)) : NULL;  // all of k's scale tables
     // tiles for the matrix unit go before the row vectors: everything up to here is a multiple of 4096 bytes, so they are
     // tile-aligned for every block size (after the vectors they were not, and four block sizes returned NaN)
     __fp16 * const l_tiles   = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, d_tile_bytes);
@@ -513,7 +554,9 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     hvx_splat_u8_a(d_tiles[1], 0, d_tile_bytes);
 
     hmx_fa_qk_job_t  qk_job[2];
+    fa_look_qs_job_t qs_job[2];
     fa_look_ou_job_t ou_job[2];
+    memset(qk_job, 0, sizeof(qk_job));  // k_scales: set on the pipelined path only
     fa_look_on_job_t on_job;
     for (int i = 0; i < 16; ++i) {  // weight tile: vector j = key rows 2j, 2j+1 interleaved, so lanes 0, 1 = output column 0
         ((HVX_Vector *) ones_tile)[i] = Q6_V_vmux_QVV(Q6_Q_vsetq_R(2 * sizeof(__fp16)), Q6_Vh_vsplat_R(0x3c00), Q6_V_vzero());
@@ -568,6 +611,11 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
 #define PG_PUSH_QK(u, b, g)                                                                  \
     do {                                                                                     \
         hmx_fa_qk_job_t * j_ = &qk_job[(g) & 1];                                             \
+        if (fq && (b) == 0) { /* a new group: its Q tiles take their factors first */        \
+            qs_job[(u) & 1] = (fa_look_qs_job_t) { q_buf[(u) & 1], dq + (size_t) (PG_Q0(u) / 32) * HMX_FP16_TILE_N_ELMS, factx.vtcm_hmx_scales_id, G * PG_QRT(u), PG_QRT(u), DK / 32 }; \
+            hmx_queue_push(hq, hmx_queue_make_desc(fa_look_qs_worker, &qs_job[(u) & 1]));    \
+        }                                                                                    \
+        j_->k_scales         = fk ? ks + PG_KRT(b) * 256 : NULL;                             \
         j_->q_tiles          = q_buf[(u) & 1];                                               \
         j_->k_tiles          = k_tiles[(g) & 1];                                             \
         j_->s_tiles          = sp_tiles[(g) & 1];                                            \
@@ -580,6 +628,14 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     } while (0)
 
         const uint32_t u_1 = 1 / n_blk, b_1 = 1 % n_blk;  // block 1: of the first group, or the second group when all keys are one block
+        if (fq) {
+            dma_queue_push(dma, dma_make_ptr(dq, (const uint8_t *) fq->data), HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, n_qrt);
+            dma_queue_pop(dma);
+        }
+        if (fk) {
+            dma_queue_push(dma, dma_make_ptr(ks, (const uint8_t *) fk->data), HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, ks_bytes / HMX_FP16_TILE_SIZE);
+            dma_queue_pop(dma);
+        }
         PG_Q_FETCH(0);
         PG_K_FETCH(0, 0, 0);
         for (uint32_t h = 0; h < G + 1; ++h) {
@@ -607,6 +663,9 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
             if (b == 0) {  // a new group: its running maximum and sum (the normalisation of the group before has its 1 / l)
                 hvx_splat_u8_a(factx.vtcm_l_vec, 0, col_vec_bytes);
                 hvx_splat_u16_a(factx.vtcm_m_vec, 0xfbff, col_vec_bytes / 2);
+            }
+            if (fq && b == 0) {
+                hmx_queue_pop(hq);  // the group's Q factors, queued in front of its first scores
             }
             hmx_queue_pop(hq);  // QK(g)
             if (mask_h) {  // hidden keys of each query group inside this key block, whole score tiles

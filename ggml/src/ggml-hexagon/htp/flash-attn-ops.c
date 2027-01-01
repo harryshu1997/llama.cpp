@@ -635,7 +635,8 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     }
 
     // HMX path: head_dim multiple of 64, F16 KV, and no sinks
-    if (k->type == HTP_TYPE_F16 && v->type == HTP_TYPE_F16 && k->ne[0] % 64 == 0 && v->ne[0] % 64 == 0 && octx->src[4] == NULL) {
+    if (k->type == HTP_TYPE_F16 && v->type == HTP_TYPE_F16 && k->ne[0] % 64 == 0 && v->ne[0] % 64 == 0 &&
+        (octx->src[4] == NULL || octx->op_params[8] >= 26)) {  // tile order (fa-look.h): no sinks, src[4] = the keys' scale tables
         int ret = hmx_flash_attn_ext(octx);
         if (ret == HTP_STATUS_OK) {
             return ret;

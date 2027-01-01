@@ -168,6 +168,64 @@ static __attribute__((noinline)) void wm_norm_rope(HVX_Vector * const * t, uint3
     }
 }
 
+// The norm without its row factor, for the tiles t[] of one column job (rows of one row tile, column tiles c0 .. of the part): the sums of squares go to
+// sum[4] (8 rows each, as wm_sum8 leaves them), then the rotary embedding is applied. The factor 1 / rms is applied by the attention's
+// matrix unit (wm-lin8.h: post & 16; fa-look.h), so no tile waits for the other column jobs of its rows.
+static __attribute__((always_inline)) inline void wm_sq_rope_impl(HVX_Vector * const * t, uint32_t nct, const HVX_Vector * iw, const HVX_Vector * rope, uint32_t dht, uint32_t c0,
+                                                                  HVX_Vector * sum, const bool has_iw, const bool has_rope) {
+    const HVX_Vector swap = Q6_V_vsplat_R(0x04040404), zero = Q6_V_vzero();  // vdelta control: exchange neighbouring words
+    for (uint32_t j = 0; j < 16; j += 4) {
+        HVX_Vector s[8];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            s[i] = zero;
+        }
+        for (uint32_t c = 0; c < nct; ++c) {
+            const HVX_Vector * x = t[c] + j;
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                HVX_VectorPair q;
+                if (has_iw) {
+                    const HVX_Vector y = Q6_Vqf16_vmpy_VhfVhf(x[i], iw[c]);  // the values before w
+                    q = Q6_Wqf32_vmpy_Vqf16Vqf16(y, y);
+                } else {
+                    q = Q6_Wqf32_vmpy_VhfVhf(x[i], x[i]);
+                }
+                s[2 * i]     = Q6_Vqf32_vadd_Vqf32Vqf32(s[2 * i], Q6_V_lo_W(q));
+                s[2 * i + 1] = Q6_Vqf32_vadd_Vqf32Vqf32(s[2 * i + 1], Q6_V_hi_W(q));
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            s[i] = Q6_Vsf_equals_Vqf32(s[i]);
+        }
+        sum[j / 4] = wm_sum8(s);
+        // A loop of its own: with the rotation beside them the 8 sums do not stay in registers, and on the v81 chip a qf32 sum that went through the
+        // stack can come back as 2^106.
+        for (uint32_t c = 0; has_rope && c < nct; ++c) {
+            HVX_Vector *       x  = t[c] + j;
+            const HVX_Vector * co = rope + ((c0 + c) % dht) * 16 + j, * si = co + dht * 16;
+#pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                const HVX_Vector     v = x[i];
+                const HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(v, co[i]), r = Q6_Wqf32_vmpy_VhfVhf(Q6_V_vdelta_VV(v, swap), si[i]);
+                x[i] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(p), Q6_V_hi_W(r)), Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_lo_W(r))));
+            }
+        }
+    }
+}
+static __attribute__((noinline)) void wm_sq_rope(HVX_Vector * const * t, uint32_t nct, const HVX_Vector * iw, const HVX_Vector * rope, uint32_t dht, uint32_t c0, HVX_Vector * sum) {
+    if (iw && rope) {
+        wm_sq_rope_impl(t, nct, iw, rope, dht, c0, sum, true, true);
+    } else if (rope) {
+        wm_sq_rope_impl(t, nct, iw, rope, dht, c0, sum, false, true);
+    } else if (iw) {
+        wm_sq_rope_impl(t, nct, iw, rope, dht, c0, sum, true, false);
+    } else {
+        wm_sq_rope_impl(t, nct, iw, rope, dht, c0, sum, false, false);
+    }
+}
+
 // The same for a head of 64 columns in two transposed tiles x[32] (a vector: 2 columns of 32 rows): one sum and one root for all 32 rows.
 // The rotary tables are transposed as well: rope[0 .. 31] cosines, [32 .. 63] sines
 static __attribute__((noinline)) void wm_norm_rope_t(HVX_Vector * x, const HVX_Vector * rope) {

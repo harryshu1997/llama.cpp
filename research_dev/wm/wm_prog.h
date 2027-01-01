@@ -81,8 +81,8 @@ struct wm_prog {
                 memcpy(x->op_params, par, sizeof(par));
                 ggml_set_name(x, n.c_str());
                 for (int i = 0; i < ns; i++) {
-                    if (!(is >> s) || !t.count(s)) { fail(line); }
-                    x->src[i] = t[s];
+                    if (!(is >> s) || (s != "-" && !t.count(s))) { fail(line); }
+                    x->src[i] = s == "-" ? nullptr : t[s];  // "-": no tensor at this place
                 }
                 if (split) { graphs.back().gf.push_back(ggml_new_graph_custom(ctx, 8, false)); }
                 ggml_graph_add_node(graphs.back().gf.back(), x);
