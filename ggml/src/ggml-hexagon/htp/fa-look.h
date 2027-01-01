@@ -300,7 +300,9 @@ static void fa_look_fused_thread(unsigned int n, unsigned int i, void * data) {
             // 37: one pipeline across heads; timing probes on it (output wrong on purpose): 38 no softmax, 39 dispatch only,
             // 40 copy only, 41 maxima + copy, 42 no row sums, 43 the exponentials and sums on register values (no memory access)
             // 44 = 43 with qf16 sums, 45 = 43 with eight exponentials per step
-            (var == 33 || var == 42 ? fa_softmax_tio_5 : var == 40 ? fa_softmax_tio_9 : var == 41 ? fa_softmax_tio_8 : var == 43 ? fa_softmax_tio_10 : var == 44 ? fa_softmax_tio_11 : var == 45 ? fa_softmax_tio_12 :
+            // 46: the exponential from a 64 KB table by vgather (same bits); 47 - 57: timing probes of it (fa-softmax-tile.h)
+            // 58: the exponential from two 16-entry tables held in registers (not the bits of 37: another rounding)
+            (var == 33 || var == 42 ? fa_softmax_tio_5 : var == 40 ? fa_softmax_tio_9 : var == 41 ? fa_softmax_tio_8 : var == 43 ? fa_softmax_tio_10 : var == 44 ? fa_softmax_tio_11 : var == 45 ? fa_softmax_tio_12 : var == 46 ? fa_softmax_tio_13 : var == 47 ? fa_softmax_tio_14 : var == 58 ? fa_softmax_tio_16 : var >= 48 ? fa_softmax_tio_15 :
                                                                                                                                       fa_softmax_tio_7)(a->n_sm, i, a->sm);
             return;
         }
@@ -385,7 +387,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     size_t Br, Bc;
     const bool   fused   = octx->op_params[8] >= 11;  // variant 11: softmax and both packs in one worker dispatch
     // variant 37: one pipeline across heads and query blocks (below); needs the tile-order sources of one batch entry
-    const bool   pipe    = octx->op_params[8] >= 37 && octx->op_params[8] <= 45 && neq3 == 1;  // 38 - 45: timing probes
+    const bool   pipe    = octx->op_params[8] >= 37 && octx->op_params[8] <= 58 && neq3 == 1;  // 38 - 45, 47 - 57: timing probes
     const size_t br_want = (size_t) octx->op_params[12], bc_want = (size_t) octx->op_params[13];
     const bool   one_blk = pipe && bc_want >= nek1 && br_want && hmx_ceil_div(neq1, br_want) * n_kv_heads > 1;  // all keys in one block
     if (br_want && bc_want && br_want % hmx_ceil_div(HMX_FP16_TILE_N_ROWS, G) == 0 && bc_want % 64 == 0 && (bc_want < nek1 || one_blk) &&
@@ -475,6 +477,16 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     __fp16 * o_spare = NULL;
     if (pipe && hex_align_up((size_t) (vtcm_cur - ctx->vtcm_base), 4096) + o_tile_bytes <= ctx->vtcm_size) {
         o_spare = (__fp16 *) (ctx->vtcm_base + hex_align_up((size_t) (vtcm_cur - ctx->vtcm_base), 4096));
+    }
+    if (octx->op_params[8] >= 46 && octx->op_params[8] <= 57) {  // the exponential's table, behind everything else: the block sizes stay those of variant 37
+        const size_t used = hex_align_up((size_t) (vtcm_cur - ctx->vtcm_base), 4096) + (o_spare ? o_tile_bytes : 0);
+        if (hex_align_up(used, FA_TAB_BYTES) + FA_TAB_BYTES > ctx->vtcm_size) {
+            return -1;
+        }
+        if (!(octx->flags & HTP_OPFLAGS_SKIP_COMPUTE)) {
+            fa_exp_tab_fill((__fp16 *) (ctx->vtcm_base + hex_align_up(used, FA_TAB_BYTES)));
+            g_fa_tp = octx->op_params[8] >= 48 && octx->op_params[8] <= 57 ? octx->op_params[8] - 48 : 0;
+        }
     }
 
     hmx_init_column_scales(factx.vtcm_hmx_scales_id, Q6_V_vsplat_R(0x3c00));  // 1.0

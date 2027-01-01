@@ -1652,6 +1652,29 @@ largest q . k, so this is a search for the largest inner product. Each estimate 
   error of 0.05 / 0.16 / 0.37 % in probabilities x values: the "fp16 0.01 %" of the tables above is the rounding of the product's operands only, the kernel's own reference is this. The zeros are scattered (all-zero
   2 x 32 vectors 17 / 9.5 / 3.6 %, all-zero 32 x 32 tiles 5.6 / 1.6 / 0.0 %), so skipping them with the same bits saves little, as on 2026-12-14 in the other model (12 % of the vectors, rejected).
 
+**The exponential from a table, on the phone** (question of the user: the range is small, so look it up, with the table stored the way this NPU likes; library L148, `steps/check_tab_mg.txt`,
+`tab_probe_mg.txt`, `tab_addr_mg.txt`; the stand-alone attention op, Matrix-Game self-attention 2,640 x 5,280, cold, 3 runs, median and range, microseconds). The default stays variant 37.
+
+| exponential | attention | softmax phase | matrix unit busy | output |
+|---|---|---|---|---|
+| 16 integer instructions (variant 37) | 4,864 (4,657 - 4,870) | 4,408 | 3,814 | reference |
+| 64 KB table in fast memory, read by `vgather` and stored straight into P (46; the table of Hao et al., EuroSys '26) | 7,085 (7,001 - 7,144) | 6,647 | 5,344 | the same bits (0 of 4,079,616 differ) |
+| two 16-entry tables in registers (`vlut16`: value and slope of 16 segments, 16 instructions, no memory; 58, `exp_lut_fit.py`) | 5,406 (5,228 - 5,416) | 4,970 | 3,780 | error 2.68e-6 of the signal against 2.63e-6 |
+
+Cross-attention (2,640 x 257): 647 / 1,618 / 647 us. Both tables lose: the gather by 1.46 - 1.54x, the register tables by 11 %.
+- The gather is one channel for the whole vector unit and it reads the fast memory. Softmax phase without row sums, 2 / 4 / 8 threads: arithmetic 11,222 / 6,229 / 3,874, gather 13,276 / 7,777 / 6,136 us:
+  per thread the gather is 18 % behind, but it stops scaling (one vector per 4.8 cycles for all threads together; 8 threads of arithmetic make one per 3.0). And it takes the matrix unit's memory: its
+  busy time goes from 3.81 to 5.38 ms (2 threads: 3.54 -> 4.18), which alone decides the total, so burst sizes were not tuned further.
+- A thread waits for its gather: one gather per four vectors with arithmetic for the other three (56) is the slowest mix, 7,881 us with 8 threads and 27,315 with 2 (derived from the 2-thread times: a burst of four gathers
+  costs a thread 83 cycles, a single gather followed by arithmetic about 118; the manual gives 24 - 48 packets of latency). Two per four (57): 7,170 / 23,503.
+- Where the entries lie matters a lot, but nothing beats the plain 64 KB table with the real offsets (47: 6,136 us with 8 threads, 13,276 with 2). Every lane the same address (49): 167,733 / 167,741. The 64 lanes of
+  one 128-byte line (50): 23,099 / 25,110. Spread evenly over 128 bytes (55): 23,855 / 28,548; over 512 bytes (54): 8,418 / 16,586; over 2 KB (53): 6,320 / 16,588; over 64 KB (52): 9,689 / 21,127. One 8-byte slot per
+  lane, which the manual calls conflict-free: fixed (51) 7,691 / 16,534, with 7 data bits above (48) 6,424 / 16,620. So a table stored once per lane, or a small dense one, would be no faster.
+- The register tables avoid the memory and keep the matrix unit at its speed, but the same 16 instructions take 11 - 12 % longer than with three multiplies (likely cause, not measured: `vlut16` uses the
+  permute/shift resource of a packet, which the shifts of the exponential need too). Cross-attention error 5.06e-7 against 3.73e-7. Simulator check of that exponential against pow() over every fp16
+  input (`exp_lut_check.c`, built like the other simulator tests): largest error 7.4e-4 (fa_exp2_int 6.1e-4), zero at the same inputs.
+- The simulator cannot check the gather (no fast memory region: exception); it was checked on the phone only. GPU timeouts 0.
+
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
 - Who is busy in the 8-bit layers alone (`g_wm_ph`): up projection matrix unit 86 %, vector threads 80 %; down 82 / 65 %; q k v 67 / 76 %. Products twice as fast would make a layer at most 1.2 - 1.4x faster (derived).

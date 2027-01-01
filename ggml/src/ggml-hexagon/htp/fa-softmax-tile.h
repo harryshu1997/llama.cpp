@@ -71,6 +71,28 @@ FA_INLINE HVX_Vector fa_exp2_int(HVX_Vector s, HVX_Vector m) {
     return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(e, zero_v), Q6_Vh_vaslacc_VhVhR(g, e, 10), zero_v);
 }
 
+// Two-level table held in registers (experiment 2027-01-01, variant 58; research_dev/wm/exp_lut_fit.py): the integer part of s - m goes to the exponent
+// field as in fa_exp2_int; the top 4 bits of the fraction pick one of 16 segments (vlut16: a value and a slope), the low 7 bits
+// interpolate.  16 instructions, as fa_exp2_int, one multiply where that has three; no memory access.
+// largest error 0.834 mantissa steps (fa_exp2_int: 0.62)
+static const uint16_t fa_lut_a[64] __attribute__((aligned(128))) = { 0, 0, 45, 0, 93, 0, 142, 0, 194, 0, 248, 0, 304, 0, 363, 0, 424, 0, 488, 0, 555, 0, 625, 0, 698, 0, 774, 0, 854, 0, 937, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static const uint16_t fa_lut_b[64] __attribute__((aligned(128))) = { 11544, 0, 12122, 0, 12454, 0, 13191, 0, 13612, 0, 14183, 0, 14961, 0, 15531, 0, 16387, 0, 17173, 0, 17888, 0, 18668, 0, 19484, 0, 20480, 0, 21198, 0, 22176, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+FA_INLINE HVX_Vector fa_exp2_lut(HVX_Vector s, HVX_Vector m, HVX_Vector ta, HVX_Vector tb) {
+    const HVX_Vector zero_v = Q6_V_vzero();
+    HVX_Vector d   = Q6_Vhf_vsub_VhfVhf(s, m);
+    d              = Q6_Vuh_vmin_VuhVuh(d, Q6_Vh_vsplat_R(0xcbff));
+    d              = Q6_Vh_vadd_VhVh(d, Q6_Vh_vsplat_R(0x2c00));
+    HVX_Vector t   = Q6_Vh_equals_Vhf(d);
+    HVX_Vector k   = Q6_Vh_vasr_VhR(t, 11);
+    HVX_Vector seg = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(t, 7), Q6_Vh_vsplat_R(15));
+    HVX_Vector r   = Q6_V_vand_VV(t, Q6_Vh_vsplat_R(127));
+    HVX_Vector a   = Q6_V_lo_W(Q6_Wh_vlut16_VbVhR(seg, ta, 0));  // the low byte of each halfword is the index
+    HVX_Vector b   = Q6_V_lo_W(Q6_Wh_vlut16_VbVhR(seg, tb, 0));
+    HVX_Vector g   = Q6_Vh_vadd_VhVh(a, Q6_Vh_vmpy_VhVh_s1_rnd_sat(b, r));
+    HVX_Vector e   = Q6_Vh_vadd_VhVh(k, Q6_Vh_vsplat_R(15 + FA_EXP2_UP));
+    return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(e, zero_v), Q6_Vh_vaslacc_VhVhR(g, e, 10), zero_v);
+}
+
 // Lanes lane_off and lane_off + 1 (lane_off even) of a 64-lane vector, repeated across the vector (even lanes = lane_off).
 FA_INLINE HVX_Vector fa_pair_splat(HVX_Vector lanes, int lane_off) {
     return Q6_V_vsplat_R(Q6_R_vextract_VR(lanes, lane_off * 2));
@@ -207,6 +229,39 @@ FA_INLINE void fa_softmax_rowpair_tile(const HVX_Vector * s,
     }
 }
 
+// Table form of the exponential (experiment 2027-01-01, variants 46 - 48; question of the user: the input range is small, can it be a table?).
+// 2^(s - m) is read from a table in the fast memory with vgather, and the gather's store is the P store (the softmax works in place).
+// Table: fa_exp2_int of every fp16 pattern with the sign bit set, 32,768 entries = 64 KB, byte offset = pattern << 1 (the layout of
+// Hao et al., EuroSys '26), so mode 13 gives the bits of mode 7.  HVX manual for v81: a gather moves 1/2 vector per packet when its
+// elements do not collide in address bits [10:3], 1/6 with random addresses; latency 24 / 48 packets; bursts of at most four.
+#define FA_TAB_BYTES 65536
+static const __fp16 * g_fa_exp_tab;
+// Address probes of the gather (variants 48 - 57, mode 15, output wrong on purpose): offset = ((pattern of s - m) << shift) & mask | lanes,
+// gathers per four vectors (0 = all; the others keep fa_exp2_int).  { shift, mask, lanes: 0 none / 1 lane * 2 / 2 lane * 8, gathers }
+static int       g_fa_tp;
+static const int fa_tp_cfg[10][4] = {
+    { 6, 0xfe00, 2, 0 },  // 48: a row of 512 bytes by 7 data bits, one 8-byte slot per lane (no two lanes share address bits [10:3])
+    { 1, 0x0000, 0, 0 },  // 49: every lane the same address
+    { 1, 0x0000, 1, 0 },  // 50: the 64 lanes of one 128-byte line (a plain copy)
+    { 1, 0x0000, 2, 0 },  // 51: one 8-byte slot per lane, the same 512 bytes every time
+    { 6, 0xffc0, 0, 0 },  // 52: spread evenly over the 64 KB
+    { 1, 0x07fe, 0, 0 },  // 53: spread evenly over 2 KB
+    { 1, 0x01fe, 0, 0 },  // 54: over 512 bytes
+    { 1, 0x007e, 0, 0 },  // 55: over 128 bytes
+    { 1, 0xfffe, 0, 1 },  // 56: the real offsets, one gather per four vectors
+    { 1, 0xfffe, 0, 2 },  // 57: the real offsets, two gathers per four vectors
+};
+static const uint16_t fa_lanes[64] __attribute__((aligned(128))) = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63 };
+static const uint16_t fa_lane8[64] __attribute__((aligned(128))) = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 264, 272, 280, 288, 296, 304, 312, 320, 328, 336, 344, 352, 360, 368, 376, 384, 392, 400, 408, 416, 424, 432, 440, 448, 456, 464, 472, 480, 488, 496, 504 };
+static __attribute__((noinline)) void fa_exp_tab_fill(__fp16 * tab) {
+    const HVX_Vector lanes = *(const HVX_Vector *) fa_lanes;
+    for (int i = 0; i < FA_TAB_BYTES / 128; ++i) {
+        ((HVX_Vector *) tab)[i] = fa_exp2_int(Q6_Vh_vadd_VhVh(lanes, Q6_Vh_vsplat_R(0x8000 + 64 * i)), Q6_V_vzero());
+    }
+    __asm__ __volatile__("" ::: "memory");  // the gathers read the table through an integer address
+    g_fa_exp_tab = tab;
+}
+
 // Strip-major softmax numerator (experiment 2026-12-14, variants 18-22): grp row pairs (4, 8 or 16) of one row tile at a
 // time. Both passes walk the column tiles in address order and touch grp neighbouring vectors in each, where the
 // row-pair loop above touches one vector per tile, 2 KB apart. The grp row maxima stay in registers between the passes.
@@ -332,6 +387,9 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
         m_out[j] = mx[j];
     }
 
+    // mode 16 (grp 4): mode 7 with the exponential from the two register tables (fa_exp2_lut)
+    const HVX_Vector lut_a = *(const HVX_Vector *) fa_lut_a, lut_b = *(const HVX_Vector *) fa_lut_b;
+#define FA_EXP7(S, M) (mode == 16 ? fa_exp2_lut(S, M, lut_a, lut_b) : fa_exp2_int(S, M))
     if (mode == 8) {  // timing probe: the row maxima, then P = S (output wrong on purpose)
         for (size_t t = 0; t < n_ct; ++t) {
 #pragma clang loop unroll(full)
@@ -341,16 +399,67 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
         }
         return;
     }
+    // mode 13 (grp 4): P by gather from the 64 KB table, row sums in fp16 from P read back FA_TAB_LAG tiles later (same order of adds as mode 7).
+    // mode 14: timing probe, mode 13 without the row sums.  mode 15: timing probes of the gather's addresses (fa_tp_cfg above).
+    if (mode >= 13 && mode <= 15) {
+        enum { FA_TAB_LAG = 4 };
+        const size_t     tab   = (size_t) g_fa_exp_tab;
+        const int * const cfg  = fa_tp_cfg[g_fa_tp];
+        const int         n_g  = mode == 15 && cfg[3] ? cfg[3] : 4;
+        const HVX_Vector  v_nan = Q6_Vh_vsplat_R(0xfffe), v_and = Q6_Vh_vsplat_R(cfg[1]);
+        const HVX_Vector  v_or  = cfg[2] == 1 ? Q6_Vh_vasl_VhR(*(const HVX_Vector *) fa_lanes, 1) : cfg[2] == 2 ? *(const HVX_Vector *) fa_lane8 : v_zero;
+        HVX_Vector       a[4]  = { v_zero, v_zero, v_zero, v_zero };
+        for (size_t t = 0; t < n_ct; ++t) {
+            const HVX_Vector * const st = s + t * 16;
+            HVX_Vector * const       pt = p + t * 16;
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                if (j >= n_g) {
+                    pt[j] = fa_exp2_int(st[j], mx[j]);
+                    continue;
+                }
+                HVX_Vector off = Q6_Vh_vasl_VhR(Q6_Vhf_vsub_VhfVhf(st[j], mx[j]), mode == 15 ? cfg[0] : 1);
+                if (mode == 15) {
+                    off = Q6_V_vor_VV(Q6_V_vand_VV(off, v_and), v_or);
+                } else if (t + 1 == n_ct) {
+                    off = Q6_V_vmux_QVV(q_tail, off, v_nan);  // tail lanes: the entry of a NaN pattern, which is 0
+                }
+                Q6_vgather_ARMVh(&pt[j], tab, FA_TAB_BYTES - 1, off);
+            }
+            if (mode == 13 && t >= FA_TAB_LAG) {
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    a[j] = Q6_Vhf_vadd_VhfVhf(a[j], *(volatile HVX_Vector *) &p[(t - FA_TAB_LAG) * 16 + j]);
+                }
+            }
+        }
+        for (size_t t = n_ct > FA_TAB_LAG ? n_ct - FA_TAB_LAG : 0; t < n_ct; ++t) {  // a load of a gather's result waits for it
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                const HVX_Vector pv = *(volatile HVX_Vector *) &p[t * 16 + j];
+                a[j]                = mode == 13 ? Q6_Vhf_vadd_VhfVhf(a[j], pv) : a[j];
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            HVX_Vector t = a[j];
+            for (int r = 64; r >= 4; r >>= 1) {
+                t = Q6_Vhf_vadd_VhfVhf(t, Q6_V_vror_VR(t, r));
+            }
+            sum_out[j] = mode == 13 ? t : Q6_Vh_vsplat_R(0x3c00);
+        }
+        return;
+    }
 
     for (size_t t = 0; t + 1 < n_ct; ++t) {
         const HVX_Vector * const st = s + t * 16;
         HVX_Vector * const       pt = p + t * 16;
 #pragma clang loop unroll(full)
         for (int j = 0; j < grp; j += 4) {      // four independent exp chains per step, as in the row-pair loop
-            const HVX_Vector p0 = fa_exp2_int(st[j + 0], mx[j + 0]);
-            const HVX_Vector p1 = fa_exp2_int(st[j + 1], mx[j + 1]);
-            const HVX_Vector p2 = fa_exp2_int(st[j + 2], mx[j + 2]);
-            const HVX_Vector p3 = fa_exp2_int(st[j + 3], mx[j + 3]);
+            const HVX_Vector p0 = FA_EXP7(st[j + 0], mx[j + 0]);
+            const HVX_Vector p1 = FA_EXP7(st[j + 1], mx[j + 1]);
+            const HVX_Vector p2 = FA_EXP7(st[j + 2], mx[j + 2]);
+            const HVX_Vector p3 = FA_EXP7(st[j + 3], mx[j + 3]);
             pt[j + 0]           = p0;
             pt[j + 1]           = p1;
             pt[j + 2]           = p2;
@@ -363,7 +472,7 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
                 se[1] = Q6_Vsf_vadd_VsfVsf(se[1], Q6_V_lo_W(w1)), so[1] = Q6_Vsf_vadd_VsfVsf(so[1], Q6_V_hi_W(w1));
                 se[2] = Q6_Vsf_vadd_VsfVsf(se[2], Q6_V_lo_W(w2)), so[2] = Q6_Vsf_vadd_VsfVsf(so[2], Q6_V_hi_W(w2));
                 se[3] = Q6_Vsf_vadd_VsfVsf(se[3], Q6_V_lo_W(w3)), so[3] = Q6_Vsf_vadd_VsfVsf(so[3], Q6_V_hi_W(w3));
-            } else if (mode == 7 && grp == 4) {
+            } else if ((mode == 7 || mode == 16) && grp == 4) {
                 sh[0] = Q6_Vhf_vadd_VhfVhf(sh[0], p0), sh[1] = Q6_Vhf_vadd_VhfVhf(sh[1], p1);
                 sh[2] = Q6_Vhf_vadd_VhfVhf(sh[2], p2), sh[3] = Q6_Vhf_vadd_VhfVhf(sh[3], p3);
             }
@@ -372,9 +481,9 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
     HVX_Vector * const pl = p + (n_ct - 1) * 16;
 #pragma clang loop unroll(full)
     for (int j = 0; j < grp; ++j) {
-        const HVX_Vector pv = Q6_V_vmux_QVV(q_tail, fa_exp2_int(sl[j], mx[j]), v_zero);
+        const HVX_Vector pv = Q6_V_vmux_QVV(q_tail, FA_EXP7(sl[j], mx[j]), v_zero);
         pl[j]               = pv;
-        if (mode == 7 && grp == 4) {
+        if ((mode == 7 || mode == 16) && grp == 4) {
             HVX_Vector t = Q6_Vhf_vadd_VhfVhf(sh[j], pv);
             for (int r = 64; r >= 4; r >>= 1) {  // steps of two lanes: even lanes end with the even row's total, odd with the odd row's
                 t = Q6_Vhf_vadd_VhfVhf(t, Q6_V_vror_VR(t, r));
@@ -396,5 +505,6 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
         }
     }
 }
+#undef FA_EXP7
 
 #endif
