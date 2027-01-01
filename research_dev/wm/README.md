@@ -1594,6 +1594,21 @@ mean of the values apart and a range per row and frame 10.5 / 8.4. As costly as 
 
 Page with 3D figures of one real row and of two operand tiles: artifact f639b1a8 (`int8/a3d/fig.py`, `page.html`, `make.py`; looked at once with the headless Chromium of the Playwright cache).
 
+**Can the values that set a row's range be known before the multiply?** (question of the user; `int8/a3d/pred.py` on `RAWP=4,5,6,9 A3TAG=_p cap.py 0005 9 4,13,14,24`: the three denoising passes of block 2 and the second of block 3. Layers 4 / 14 / 24,
+pass 5; the listed values of each row stay in fp16, the rest gets its own 8-bit range; simulation, one scene.)
+
+| operand | largest against typical | 8 bit, and with the largest apart (places exact) | places predicted |
+|---|---|---|---|
+| probabilities, one row of 5280 | max / mean 146 / 455 / 1127 | 1.6 / 3.0 / 4.7 %; 8 keys apart 0.46 / 0.63 / 0.68 %; 32 keys 0.18 / 0.20 / 0.12 %; 128 keys 0.05 % | the row's 128 largest keys one denoising pass earlier hold 74 / 70 / 80 % of its 32 largest now: 0.44 / 1.23 / 2.80 % (one missed key keeps the range). Layer before 50 %: 1.44 %. 128 fixed keys 1.43 / 2.36 / 2.67 %. 5 x 5 places around the query in each frame 0.85 / 2.48 / 4.21 %. From the block before: 64 / 41 / 22 % |
+| input of the output projection, 1536 per token | max / rms 4.6 / 4.4 / 4.9 (bell curve of 1536 numbers: 3.5) | 0.79 / 0.97 / 0.95 % (inputs alone); 16 apart 0.53 / 0.66 / 0.63 %; 64 apart 0.38 / 0.48 / 0.44 % | the token's 64 largest one pass earlier hold 73 / 84 / 74 % of its 16 largest: 0.61 / 0.69 / 0.72 %. 64 fixed channels 0.64 / 0.80 / 0.89 % |
+| input of cross-attention q | max / rms 23 / 22 / 24; the largest value alone is 34 / 32 / 38 % of the token's energy | 1.65 / 2.96 / 4.09 %; the largest apart 0.64 / 1.07 / 1.57 % | one fixed channel is the largest in 98.4 / 99.7 / 93.7 % of the tokens: 0.64 / 1.07 / 1.58 %. 256 fixed channels 0.22 / 0.48 / 0.53 % |
+
+- Probabilities: no prediction is needed, the softmax has written the row before the product and a compare finds the large keys (above max / 16: 122 / 31 / 9 per row, median). Prediction before the scores is not good enough, because the row's range
+  is set by whatever large key the list misses. Without places: every probability as its part under max / 16 (fine step) plus the rest (coarse step), both u8: 0.60 / 0.48 / 1.01 %, for two products = the cost of the fp16 one.
+  The 32 keys in fp16 are 0.6 % of the multiplies, but as gathers on the vector threads, which the softmax already fills (derived, not timed); the bound of about 13 ms per pass for both products stays. Not built.
+- Output projection: there are no large values to predict; even 64 exact places per token only halve the input's share, and the weights' share (0.7 %) stays.
+- Cross-attention q: predictable without looking at the data, which is what the wide channels of step 37 and the mixing of step 38 use.
+
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
 - Who is busy in the 8-bit layers alone (`g_wm_ph`): up projection matrix unit 86 %, vector threads 80 %; down 82 / 65 %; q k v 67 / 76 %. Products twice as fast would make a layer at most 1.2 - 1.4x faster (derived).
