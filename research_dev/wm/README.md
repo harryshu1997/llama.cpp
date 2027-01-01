@@ -1608,6 +1608,29 @@ pass 5; the listed values of each row stay in fp16, the rest gets its own 8-bit 
   The 32 keys in fp16 are 0.6 % of the multiplies, but as gathers on the vector threads, which the softmax already fills (derived, not timed); the bound of about 13 ms per pass for both products stays. Not built.
 - Output projection: there are no large values to predict; even 64 exact places per token only halve the input's share, and the weights' share (0.7 %) stays.
 - Cross-attention q: predictable without looking at the data, which is what the wide channels of step 37 and the mixing of step 38 use.
+- Page with the three ways computed step by step on one real row (flow diagrams, the sorted row, the rows a list fails on): artifact 564e7473 (`int8/a3d/fig2.py`, `miss.py`, `page2.html`, `make2.py`). Over the layer, the list of the pass
+  before misses one of the row's 4 largest keys in 41 % of the rows, and these rows hold 89 % of the error that is left.
+
+**Where the largest probabilities will be, from the inputs of the score product alone** (question of the user: a simpler mathematical or physical equivalent; `int8/a3d/mips.py`, layers 4 / 14 / 24, pass 5. The largest probability sits at the
+largest q . k, so this is a search for the largest inner product. Each estimate names its 128 best keys per row; simulation.)
+
+| estimate from q and the keys | multiplies against the full product | of the row's 32 largest keys found | the largest one found |
+|---|---|---|---|
+| norm of the key alone | none | 8 / 18 / 16 % | 12 / 29 / 28 % |
+| 5 x 5 places around the query's place in every frame | none | 34 / 29 / 20 % | 54 / 37 / 38 % |
+| the same, moved by the most common offset of each head and frame | none | 36 / 38 / 28 % | 56 / 58 / 65 % |
+| signs of q and k only | none (bit counts) | 51 / 54 / 55 % | 74 / 70 / 82 % |
+| first 8 of the 128 directions of the keys | 1/16 | 73 / 71 / 49 % | 88 / 89 / 71 % |
+| first 16 | 1/8 | 94 / 92 / 70 % | 98.7 / 99.3 / 86 % |
+| first 32 | 1/4 | 99 / 99 / 84 % | 100 / 100 / 89 % |
+| keys averaged over 4 x 4 places / 2 x 2 places | 1/16, 1/4 | 71 / 56 / 38 %, 90 / 70 / 59 % | 86 / 73 / 50 %, 96 / 85 / 78 % |
+| queries averaged over 2 x 2 places | 1/4 | 97 / 90 / 77 % | 99.7 / 98 / 97 % |
+| the same product in 4 bit | all (a quarter of the fp16 time in the kernel's forms, derived) | 99.9 / 100 / 100 % | 100 % |
+
+- The product itself at low precision is the estimate that works: 4 bit finds the places (score error 0.37 - 0.53 as a standard deviation, against a score span of about 21, median over the layers). Fewer directions work in the early layers only. What comes from the picture
+  (norm, place, a common offset) does not: the most common offset holds for 12 - 13 % of the rows (median over heads and frames).
+- What the places would buy (`int8/a3d/skip.py`): nothing can be left out at rounding level. To keep all but 1e-4 of a row's probability 82 / 75 / 68 % of its keys are needed (1e-3: 60 / 52 / 45 %); of the 32 x 32 tiles, 10 / 4 / 0.7 % can go
+  (chosen from the 4-bit estimate with a margin: 7.6 / 2.3 / 0.2 %). The large probabilities are few and easy to find; the cost of the attention is in the many small ones, which can neither be rounded to 0 (the 8-bit error above) nor left out.
 
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
