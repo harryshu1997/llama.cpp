@@ -303,7 +303,8 @@ static void fa_look_fused_thread(unsigned int n, unsigned int i, void * data) {
             // 46: the exponential from a 64 KB table by vgather (same bits); 47 - 57: timing probes of it (fa-softmax-tile.h)
             // 58: the exponential from two 16-entry tables held in registers (not the bits of 37: another rounding)
             // 59 / 60 / 61: s - m as a fixed-point integer with 0 / 4 / 5 fraction bits, mantissa from a register table, no multiply
-            (var == 33 || var == 42 ? fa_softmax_tio_5 : var == 40 ? fa_softmax_tio_9 : var == 41 ? fa_softmax_tio_8 : var == 43 ? fa_softmax_tio_10 : var == 44 ? fa_softmax_tio_11 : var == 45 ? fa_softmax_tio_12 : var == 46 ? fa_softmax_tio_13 : var == 47 ? fa_softmax_tio_14 : var == 61 ? fa_softmax_tio_19 : var == 60 ? fa_softmax_tio_18 : var == 59 ? fa_softmax_tio_17 : var == 58 ? fa_softmax_tio_16 : var >= 48 ? fa_softmax_tio_15 :
+            // 62 / 63: timing probes of 59 / 60 on scores the matrix unit has scaled before (output wrong)
+            (var == 33 || var == 42 ? fa_softmax_tio_5 : var == 40 ? fa_softmax_tio_9 : var == 41 ? fa_softmax_tio_8 : var == 43 ? fa_softmax_tio_10 : var == 44 ? fa_softmax_tio_11 : var == 45 ? fa_softmax_tio_12 : var == 46 ? fa_softmax_tio_13 : var == 47 ? fa_softmax_tio_14 : var == 63 ? fa_softmax_tio_21 : var == 62 ? fa_softmax_tio_20 : var == 61 ? fa_softmax_tio_19 : var == 60 ? fa_softmax_tio_18 : var == 59 ? fa_softmax_tio_17 : var == 58 ? fa_softmax_tio_16 : var >= 48 ? fa_softmax_tio_15 :
                                                                                                                                       fa_softmax_tio_7)(a->n_sm, i, a->sm);
             return;
         }
@@ -388,7 +389,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     size_t Br, Bc;
     const bool   fused   = octx->op_params[8] >= 11;  // variant 11: softmax and both packs in one worker dispatch
     // variant 37: one pipeline across heads and query blocks (below); needs the tile-order sources of one batch entry
-    const bool   pipe    = octx->op_params[8] >= 37 && octx->op_params[8] <= 61 && neq3 == 1;  // 38 - 45, 47 - 57: timing probes
+    const bool   pipe    = octx->op_params[8] >= 37 && octx->op_params[8] <= 63 && neq3 == 1;  // 38 - 45, 47 - 57: timing probes
     const size_t br_want = (size_t) octx->op_params[12], bc_want = (size_t) octx->op_params[13];
     const bool   one_blk = pipe && bc_want >= nek1 && br_want && hmx_ceil_div(neq1, br_want) * n_kv_heads > 1;  // all keys in one block
     if (br_want && bc_want && br_want % hmx_ceil_div(HMX_FP16_TILE_N_ROWS, G) == 0 && bc_want % 64 == 0 && (bc_want < nek1 || one_blk) &&

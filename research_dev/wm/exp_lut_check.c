@@ -13,7 +13,7 @@ static int check_fix(int nb, HVX_Vector tab) {
     double worst = 0; long n = 0, bad = 0;
     for (unsigned b = 0x8000; b <= 0xcc20; b += 64) {
         for (int i = 0; i < 64; i++) in.u[i] = (unsigned short) (b + i);
-        o.v = fa_exp2_fix(in.v, Q6_V_vzero(), nb, tab);
+        o.v = fa_exp2_fix(in.v, Q6_V_vzero(), nb, tab, false);
         for (int i = 0; i < 64; i++) {
             const double d = (double) in.f[i];
             if (o.u[i] == 0) { bad += d > -15.0; continue; }  // the floor: rounded s - m below -15, as fa_exp2_int

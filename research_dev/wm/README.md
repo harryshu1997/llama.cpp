@@ -1697,6 +1697,23 @@ Matrix-Game self-attention, cold, 3 runs, median, microseconds. Error: probabili
 - Not the default: 4 bits change the result (error 1.2 - 2.8x of the kernel's own in this step), the effect on the pictures is not measured, and in the whole model the matrix unit, not the softmax,
   limits the attention (3.74 against 3.3 - 3.4 ms), so the gain there is smaller than in the stand-alone op (not measured).
 
+**Scores scaled by the matrix unit, integer taken directly in the softmax** (idea of the user; library L150, `steps/pre_probe_mg.txt`, `mg2_fuse14_v60.txt`, `_v63.txt`, `_v62.txt`). The scale costs nothing: the scores
+leave the matrix unit through its scale table (`hmx_init_column_scales`), so times 2^n is another constant there (exact in fp16 up to n = 8, above that the largest scores overflow), and the half step of the
+rounding can ride on the row maximum. That removes two instructions per vector from variants 59 / 60 (the exponent add and the rounding shift; the fp16 -> integer convert stays: the matrix unit stores
+float accumulators only as fp16, integer output exists only for 8-bit operands). Variants 62 / 63 are timing probes of exactly that loop (7 and 10 instructions, output wrong on purpose).
+
+| softmax | stand-alone attention op, 4 runs | in the layer `mg2_fuse14`: self-attention / its softmax phase / matrix unit busy | layer, 3 runs |
+|---|---|---|---|
+| now (37) | 4,655 - 4,872 | 3,919 / 3,261 / 3,701 | 14.15 ms (14.14 - 14.68) |
+| 4 fraction bits (60) | -3.3 to -4.4 % | 3,914 / 3,173 / 3,709 | 14.33 (14.10 - 14.44) |
+| 4 bits on scaled scores (63, probe) | -4.6 to -6.6 % | 3,903 / 3,158 / 3,715 | 13.90 (13.52 - 14.38) |
+| integer only on scaled scores (62, probe) | -10.9 to -14.3 % | 3,911 / 2,703 / 3,724 | 13.92 (13.88 - 14.05) |
+
+- The softmax itself gets faster as expected (in the stand-alone op the integer probe's softmax phase, 3.60 - 3.69 ms, falls below the matrix unit's 3.80 ms).
+- **In the layer it gives nothing**: with the tuned block sizes the softmax phase (3.26 ms) already ends before the matrix unit (3.70 ms), and the self-attention stays at 3.90 - 3.93 ms even when the softmax
+  phase drops to 2.70 ms. Cross-attention 355 -> 345 / 340 / 320 us. The layer's differences (-0.25 ms at best) are inside its run-to-run spread (0.3 - 0.5 ms).
+- So the exponential is not what limits the attention any more; the two products on the matrix unit are (scores and probabilities x values, 3.7 ms busy). Variants 59 - 63 stay experiments.
+
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
 - Who is busy in the 8-bit layers alone (`g_wm_ph`): up projection matrix unit 86 %, vector threads 80 %; down 82 / 65 %; q k v 67 / 76 %. Products twice as fast would make a layer at most 1.2 - 1.4x faster (derived).

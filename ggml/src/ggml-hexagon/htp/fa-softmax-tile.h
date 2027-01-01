@@ -98,12 +98,17 @@ FA_INLINE HVX_Vector fa_exp2_lut(HVX_Vector s, HVX_Vector m, HVX_Vector ta, HVX_
 // instruction). No multiply, no interpolation. Simulation (research_dev/wm/exp_fix_sim.py): 5 bits lose little against 11.
 static const uint16_t fa_man32[64] __attribute__((aligned(128))) = { 0, 0, 22, 0, 45, 0, 69, 0, 93, 0, 117, 0, 142, 0, 168, 0, 194, 0, 220, 0, 248, 0, 276, 0, 304, 0, 333, 0, 363, 0, 393, 0, 424, 0, 456, 0, 488, 0, 521, 0, 555, 0, 590, 0, 625, 0, 661, 0, 698, 0, 736, 0, 774, 0, 814, 0, 854, 0, 895, 0, 937, 0, 980, 0 };  // 1024 * (2^(f / 32) - 1)
 static const uint16_t fa_man16[64] __attribute__((aligned(128))) = { 0, 0, 45, 0, 93, 0, 142, 0, 194, 0, 248, 0, 304, 0, 363, 0, 424, 0, 488, 0, 555, 0, 625, 0, 698, 0, 774, 0, 854, 0, 937, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };  // 1024 * (2^(f / 16) - 1)
-FA_INLINE HVX_Vector fa_exp2_fix(HVX_Vector s, HVX_Vector m, int nb, HVX_Vector tab) {
+FA_INLINE HVX_Vector fa_exp2_fix(HVX_Vector s, HVX_Vector m, int nb, HVX_Vector tab, bool pre) {
     const HVX_Vector zero_v = Q6_V_vzero();
     HVX_Vector d = Q6_Vhf_vsub_VhfVhf(s, m);
     d            = Q6_Vuh_vmin_VuhVuh(d, Q6_Vh_vsplat_R(0xcbff));
-    d            = Q6_Vh_vadd_VhVh(d, Q6_Vh_vsplat_R((nb + 1) << 10));
-    HVX_Vector t = Q6_Vh_vasr_VhR(Q6_Vh_equals_Vhf(d), 1);  // s - m in steps of 2^-nb, to nearest
+    HVX_Vector t;
+    if (pre) {  // timing probe (variants 62, 63; output wrong): what is left when the matrix unit's scale table delivers the scores times 2^nb and the maximum carries the half step of the rounding
+        t = Q6_Vh_equals_Vhf(d);
+    } else {
+        d = Q6_Vh_vadd_VhVh(d, Q6_Vh_vsplat_R((nb + 1) << 10));
+        t = Q6_Vh_vasr_VhR(Q6_Vh_equals_Vhf(d), 1);  // s - m in steps of 2^-nb, to nearest
+    }
     HVX_Vector e = Q6_Vh_vadd_VhVh(Q6_Vh_vasr_VhR(t, nb), Q6_Vh_vsplat_R(15 + FA_EXP2_UP));
     HVX_Vector g = zero_v;
     if (nb == 4) {
@@ -411,8 +416,8 @@ FA_INLINE void fa_softmax_strip_tile(const HVX_Vector * restrict s,
 
     // mode 16 (grp 4): mode 7 with the exponential from the two register tables (fa_exp2_lut)
     const HVX_Vector lut_a = *(const HVX_Vector *) fa_lut_a, lut_b = *(const HVX_Vector *) fa_lut_b;
-    const HVX_Vector man = *(const HVX_Vector *) (mode == 18 ? fa_man16 : fa_man32);  // modes 17 / 18 / 19: fa_exp2_fix with 0 / 4 / 5 fraction bits
-#define FA_EXP7(S, M) (mode == 16 ? fa_exp2_lut(S, M, lut_a, lut_b) : mode >= 17 ? fa_exp2_fix(S, M, mode == 17 ? 0 : mode == 18 ? 4 : 5, man) : fa_exp2_int(S, M))
+    const HVX_Vector man = *(const HVX_Vector *) (mode == 18 || mode == 21 ? fa_man16 : fa_man32);  // modes 17 / 18 / 19: fa_exp2_fix with 0 / 4 / 5 fraction bits; 20 / 21: probes, 0 / 4 bits on scores scaled before
+#define FA_EXP7(S, M) (mode == 16 ? fa_exp2_lut(S, M, lut_a, lut_b) : mode >= 17 ? fa_exp2_fix(S, M, mode == 17 || mode == 20 ? 0 : mode == 19 ? 5 : 4, man, mode >= 20) : fa_exp2_int(S, M))
     if (mode == 8) {  // timing probe: the row maxima, then P = S (output wrong on purpose)
         for (size_t t = 0; t < n_ct; ++t) {
 #pragma clang loop unroll(full)
