@@ -83,14 +83,16 @@ static bool g_look_deep;  // variants 23, 24: the matrix-unit jobs load runs of 
 
 // S = Q K^T with one activation / weight pair per output tile: the depth tiles of a row tile of Q and of a column tile
 // of K are back to back, so one pair of instructions covers them (up to 32 tiles).
+// Key tiles in the outer loop: the same weight tiles for a whole run of outputs (measured: the matrix unit is 3.8 % less
+// busy in the self-attention than with the row tiles outside; same bits).
 static __attribute__((noinline)) void fa_look_qk_deep(const hmx_fa_qk_job_t * job) {
     const size_t n_row_tiles = job->n_row_tiles, n_col_tiles = job->n_col_tiles, n_dot_tiles = job->n_dot_tiles;
     __builtin_assume(n_row_tiles > 0);
     __builtin_assume(n_col_tiles > 0);
     __builtin_assume(n_dot_tiles > 0);
     hmx_job_begin(job->hmx_scales);
-    for (size_t r = 0; r < n_row_tiles; ++r) {
-        for (size_t c = 0; c < n_col_tiles; ++c) {
+    for (size_t c = 0; c < n_col_tiles; ++c) {
+        for (size_t r = 0; r < n_row_tiles; ++r) {
             const __fp16 * row_tiles = job->q_tiles + r * n_dot_tiles * HMX_FP16_TILE_N_ELMS;
             const __fp16 * col_tiles = job->k_tiles + c * n_dot_tiles * HMX_FP16_TILE_N_ELMS;
             for (size_t k = 0, kb; k < n_dot_tiles; k += kb) {

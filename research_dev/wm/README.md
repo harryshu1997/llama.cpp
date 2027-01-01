@@ -2176,3 +2176,25 @@ weights once instead of once per row block (`L8_MAX_W` = 8 column jobs, one slab
 - Looked at on paper, no: the Hadamard mixing folded into the weights of the op that writes the rows (the per-channel scale of the time embedding lies between and changes with the pass, so it would need
   a weight set per pass); the rotation folded into the weights (possible for the frame axis only, 44 of 128 columns of a head, so the vector pass stays).
 - In fp16 nothing of this applies: the matrix unit is busy 12.7 of 13.2 ms (step 27), and switching the vector threads' work off gains at most 0.2 ms (above, step 39's section on the softmax).
+
+**Can the product behind a vector step take its work? The score product and a factor per key** (second request of the user the same day: move work to the matrix op that follows). The one case with room is
+the norm of q and k in front of the attention; the score product would have to apply a factor per key through its scale table. fp16 self-attention with the layer's blocks (896 query rows, 1,344 keys),
+cold, 3 runs each, alternating with the default, us (`tab/attn_layer_blocks.txt` on the data disk; the table loaded was the same one, so the output is right):
+
+| score product `fa_look_qk_deep` | self-attention | matrix unit busy |
+|---|---|---|
+| default: row tiles outside, key tiles inside, one scale table per job (L156) | 3,858 - 3,891 | 3,697 - 3,738 |
+| a scale table for every output tile (probe L157) | 4,034 - 4,074 | 3,924 - 3,952 |
+| key tiles outside, a scale table for every key tile (probe L158) | 3,762 - 3,800 | 3,587 - 3,595 |
+| **key tiles outside, nothing else (L159, in the branch now)** | **3,776 - 3,845** | **3,586 - 3,595** |
+
+- A table per output tile costs 0.19 ms, as much as the norm it would save. With the key tiles in the outer loop it is one load per 28 outputs and costs nothing that shows.
+- **The loop order alone is a gain, in fp16 and with the same bits**: inside the layer `mg2_fuse14` (4 alternating runs) the self-attention goes from 3,888 - 3,944 to 3,798 - 3,868 us (median -0.11 ms, -2.8 %),
+  the matrix unit's busy time from 3,689 - 3,744 to 3,547 - 3,637 (-0.17 ms). Cross-attention: busy 194 - 198 -> 184 - 189, its time stays (its softmax limits). All 8 step outputs of the layer have the
+  same md5 with both libraries (`dumpsum.sh`). The layer's own time (13.87 - 14.56 against 13.86 - 14.62 ms, phone at 40 - 42 C) does not resolve it.
+- It is about 1.7 cycles per output tile (derived from the busy time: 164,000 score tiles per layer): consecutive products with the same weight address are cheaper than with the same activation address.
+  The cause inside the unit is not isolated. Where an output has many tile pairs it does not count: the same swap in probabilities x values (42 pairs per output) gives 3,742 - 3,798 against 3,768 - 3,832,
+  nothing (two builds of the same source differ by as much); not kept. Linear layers (48 - 280 pairs per output): about 0.07 ms per layer (derived), not tried.
+- Other vector steps and the product behind them, on paper: the division by the softmax's row sums is a factor per row and head, the product behind it (o) has factors per column only; GELU is not linear
+  (the fused kernel's table is the only form, step 44); the exponential is not linear; LayerNorm's factor per row is already one with the row range of the 8-bit input.
+
