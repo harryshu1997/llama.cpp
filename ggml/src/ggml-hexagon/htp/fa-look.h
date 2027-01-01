@@ -438,10 +438,15 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
     const uint32_t seg_blk = (nek1 + Bc - 1) / Bc, n_blk = seg_blk + (nek2 + Bc - 1) / Bc;
     const struct htp_tensor * const fq = tio && octx->src[3] && octx->src[3]->data ? octx->src[3] : NULL;  // fa_look_qs_job_t
     const struct htp_tensor * const fk = tio && octx->src[4] && octx->src[4]->data ? octx->src[4] : NULL;
-    const size_t   n_qrt = hex_align_up(neq1, 32) / 32, n_krt = n_seg == 1 ? hmx_ceil_div(nek1, 32) : seg_rt + hmx_ceil_div(nek2, 32);
-    const size_t   ks_bytes = hex_align_up(n_krt * 256, HMX_FP16_TILE_SIZE);  // fetched in rows of a tile's size
-    if ((fq || fk) && (!pipe || (fq && fq->size < n_qrt * HMX_FP16_TILE_SIZE) || (fk && fk->size < ks_bytes))) {
-        FARF(ERROR, "fa-look: row factors need the pipelined path and a tile / a table per row tile");
+    const size_t   n_qrt = hex_align_up(neq1, 32) / 32;
+    // fetched in rows of a tile's size. Two runs of keys: the tables of each run stand behind its rows inside k, src[4] = the first run's
+    const size_t   ks1_bytes = hex_align_up((size_t) hmx_ceil_div(nek1, 32) * 256, HMX_FP16_TILE_SIZE);
+    const size_t   ks2_bytes = n_seg > 1 ? hex_align_up((size_t) hmx_ceil_div(nek2, 32) * 256, HMX_FP16_TILE_SIZE) : 0;
+    const size_t   k_run = (size_t) seg_rt * 32 * k->nb[1], k_pad1 = (size_t) hex_align_up(nek1, 32) * k->nb[1];
+    if ((fq || fk) && (!pipe || (fq && fq->size < n_qrt * HMX_FP16_TILE_SIZE) || (fk && fk->size < ks1_bytes) ||
+                       (fk && n_seg > 1 && ((size_t) fk->data != (size_t) k->data + k_pad1 || k_pad1 + ks1_bytes > k_run ||
+                                            k->size < k_run + (size_t) hex_align_up(nek2, 32) * k->nb[1] + ks2_bytes)))) {
+        FARF(ERROR, "fa-look: row factors need the pipelined path and a tile / a table per row tile; two runs of keys: the tables behind each run's rows");
         return HTP_STATUS_INVAL_PARAMS;
     }
     const uint32_t mask_h = tio && octx->op_params[15] > 1 ? (uint32_t) octx->op_params[15] : 0;  // 1 = byte counts in the profile (main.c)
@@ -501,7 +506,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
         d_tiles[i]            = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, d_tile_bytes);
     }
     __fp16 * const dq = fq ? (__fp16 *) vtcm_seq_alloc(&vtcm_cur, hex_align_up(n_qrt * HMX_FP16_TILE_SIZE, 4096)) : NULL;  // all of q's diagonal tiles
-    uint8_t * const ks = fk ? vtcm_seq_alloc(&vtcm_cur, hex_align_up(ks_bytes, 4096)) : NULL;  // all of k's scale tables
+    uint8_t * const ks = fk ? vtcm_seq_alloc(&vtcm_cur, hex_align_up(ks1_bytes + ks2_bytes, 4096)) : NULL;  // all of k's scale tables, run after run
     // tiles for the matrix unit go before the row vectors: everything up to here is a multiple of 4096 bytes, so they are
     // tile-aligned for every block size (after the vectors they were not, and four block sizes returned NaN)
     __fp16 * const l_tiles   = (__fp16 *) vtcm_seq_alloc(&vtcm_cur, d_tile_bytes);
@@ -615,7 +620,7 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
             qs_job[(u) & 1] = (fa_look_qs_job_t) { q_buf[(u) & 1], dq + (size_t) (PG_Q0(u) / 32) * HMX_FP16_TILE_N_ELMS, factx.vtcm_hmx_scales_id, G * PG_QRT(u), PG_QRT(u), DK / 32 }; \
             hmx_queue_push(hq, hmx_queue_make_desc(fa_look_qs_worker, &qs_job[(u) & 1]));    \
         }                                                                                    \
-        j_->k_scales         = fk ? ks + PG_KRT(b) * 256 : NULL;                             \
+        j_->k_scales         = !fk ? NULL : (b) < seg_blk ? ks + (size_t) (b) * (Bc / 32) * 256 : ks + ks1_bytes + (size_t) ((b) - seg_blk) * (Bc / 32) * 256; \
         j_->q_tiles          = q_buf[(u) & 1];                                               \
         j_->k_tiles          = k_tiles[(g) & 1];                                             \
         j_->s_tiles          = sp_tiles[(g) & 1];                                            \
@@ -633,8 +638,13 @@ static int hmx_fa_look(struct htp_ops_context * octx) {
             dma_queue_pop(dma);
         }
         if (fk) {
-            dma_queue_push(dma, dma_make_ptr(ks, (const uint8_t *) fk->data), HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, ks_bytes / HMX_FP16_TILE_SIZE);
+            dma_queue_push(dma, dma_make_ptr(ks, (const uint8_t *) fk->data), HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, ks1_bytes / HMX_FP16_TILE_SIZE);
             dma_queue_pop(dma);
+            if (n_seg > 1) {
+                dma_queue_push(dma, dma_make_ptr(ks + ks1_bytes, (const uint8_t *) fk->data + k_run), HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE, HMX_FP16_TILE_SIZE,
+                               ks2_bytes / HMX_FP16_TILE_SIZE);
+                dma_queue_pop(dma);
+            }
         }
         PG_Q_FETCH(0);
         PG_K_FETCH(0, 0, 0);

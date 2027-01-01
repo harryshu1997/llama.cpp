@@ -2235,8 +2235,8 @@ in numpy followed by the exact attention:
   it removes the wait and one multiply, not the sum of squares or the rotation, and q k v stays bound by its weights. The three pair rows above are at the old shape.
 - Chip hazard met again (step 29's list): with the rotation in the same loop the 8 qf32 sums did not stay in registers, and 5 % of the partial sums came back as 2^106 (factor 0). The sums and the
   rotation are two loops now (`wm_sq_rope_impl`). The no-rotation form was right, which is how it was found.
-- A view of the producer's rows as the attention's source costs 144 - 240 us a graph: the NPU flushes its cache for every source that no op of the batch wrote (`main.c`), 8 MB each. The pair test
-  passes the taller tensors themselves; only the small factor views are flushed.
+- `wm_one`'s graph time (host clock) differed by +144 - +240 us between the two graphs in the first pair run and by -15 - +175 in the next, with nothing like it between the ops on the NPU's clock
+  (3 - 6 us from one op's end to the next op's start). Not explained; every pair and layer number here is on the NPU's clock.
 **With no part waiting for its rows the row block can grow, and that is where the time is.** The form as before needs an output buffer for every column job of a unit, which fixes
 384 rows a block in 8 MB; cross q as before with 768 rows is slower (545 us). q k v with both factors left out, one op, 8 repetitions, us (all with the same errors against numpy):
 
@@ -2265,5 +2265,24 @@ Cross q with its factor left out: 384 rows 439 - 445, 640 rows 439, 832 rows 423
   with the factors left out it is steady (1,088 - 1,098 in the pair).
 - So the queries' factor goes to the attention as well, although it costs +58 us there: it is what lets q k v take the large block. q k v alone: 1,206 - 1,279 -> 984 - 1,058 us.
 - The limit now: the matrix unit is busy 88 % of q k v, the vector threads' output work is 4.9 ms of thread time (7 threads: 0.70 ms), and 8 MB of fast memory allow no larger block.
-- Not done: the whole model (no 8-bit layer is in a model program yet; the key cache would have to keep the tables of its keys, and `n_seg == 2` derives the segment size from `k->ne[1]`),
-  other layers than 16, the 4-bit and slab forms (refused: `ks > 1`).
+**The whole layer with its 5,280 keys** (`attn_fac_check.py layer`, library L166): q k v, self-attention over two runs of 2,640 keys, o, cross q, cross-attention, cross o, up, down in one graph,
+in both forms. An extra q k v in front writes the first run of keys and values, as the step before would; with the factors left out every run has its tables behind its rows inside the key tensor
+(`fa-look.h`: src[4] = the first run's, the second run's stand one run further). o is fp16 and stands in with cross o's weights; only q k v -> attention and cross q -> attention pass data on,
+the other ops read their own real inputs. Every key is there twice, so the exact attention over the keys once is the reference. 6 runs of 16 repetitions, 3 with each form first; medians, us:
+
+| | q k v | self-attention | o | cross q | cross-attention | cross o | up | down | q k v start to down end (6 runs) |
+|---|---|---|---|---|---|---|---|---|---|
+| as before | 1,541 | 4,019 | 709 | 605 | 455 | 620 | 1,814 | 2,306 | 11,908 - 12,327 (mean 12,084) |
+| factors left out | 1,199 | 4,178 | 712 | 463 | 458 | 621 | 1,822 | 2,300 | 11,614 - 11,946 (mean 11,782) |
+| difference | -342 | +159 | | -142 | +3 | | | | per run -384, -386, -141, -404, +34, -532 |
+
+- **The layer: 12.08 -> 11.78 ms, -0.30 ms (-2.5 %)**; the form that runs second in a program is the slower one by about 0.14 ms (as before first: -164 on average, factors first: -441).
+- Errors against numpy: self-attention 3.46e-03 as before, 3.32e-03 with the factors left out (one against the other 1.27e-03); cross-attention 1.44e-02 both.
+- The queries' factor costs more with 5,280 keys than in the pair (+159 against +58 us): the matrix unit's own time rises as before (453,700 -> 462,300 units, +67 us), the rest is waiting
+  (key fetches 55,000 -> 63,500 units in the run looked at).
+- **A parameter clash, found through this test and fixed**: the attention's op param 14 is the second run's key count in the two-run form (`fa-look.h`) and was also read as the switch of the
+  level governors of 2026-12-13 (`main.c`). With 2,640 there a governor ran after every attention and lowered the matrix unit's level: its time +6.6 % (453,900 -> 484,300 units), and the ops
+  after it slower as well (up +109 us). `main.c` ignores the governor switch in the two-run form now. The whole-model programs pass a key count there in the short fifth pass of later blocks
+  (`model_export.py`: `keys2`), so they ran into it; whether that cost time in whole-model runs is not measured.
+- Not done: the factors in the whole-model programs (`lin8_model.py` builds them with 8-bit linear layers, without `LATE`; the key and value caches there have no room behind a run yet),
+  other layers than 16, the 4-bit and slab forms (refused: `ks > 1`), o in 8 bit, data passed on between all ops.

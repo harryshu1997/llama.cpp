@@ -1128,7 +1128,7 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, u
     g_fa_corun_reps    = (octx->op_params[8] >= 5 && octx->op_params[8] <= 7) ? octx->op_params[8] - 4 : 0;
     if (op->opcode == HTP_OP_FLASH_ATTN_EXT) {
         fa_power_knobs(octx->ctx, octx->op_params[9], octx->op_params[10]);
-        g_fa_gov     = octx->op_params[14];
+        g_fa_gov     = octx->op_params[3] == 2 ? 0 : octx->op_params[14];  // two runs of keys (fa-look.h): param 14 is the second run's length, not a governor
         if (g_fa_gov == 6) {
             g_fa_th_set_mc = octx->op_params[11];
         } else {
