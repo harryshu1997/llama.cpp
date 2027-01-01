@@ -1645,6 +1645,12 @@ largest q . k, so this is a search for the largest inner product. Each estimate 
   No: neighbouring keys do not have neighbouring scores. Even the ideal case is no better than plain 8-bit probabilities (1.6 / 3.0 / 4.7 %; 0.2 % with the 32 largest keys in fp16, fp16 0.01 %). No key frame can be
   left out either: the smallest share of a query frame's probability in one key frame is 3.3 / 5.5 / 7.6 %, the block before gets 13 - 34 / 33 - 43 / 41 - 48 %. What is left for the softmax is its own arithmetic
   (16 cycles per 64 scores, 13 of them arithmetic) or another function, which needs training.
+- Range of the exponential's input d = s - m (`int8/a3d/srange.py`; base 2 as in the kernel, pass 5, layers 4 / 14 / 24, passes 4 and 6 about the same): scores -69 .. 72 / -62 .. 38 / -34 .. 29, row maximum
+  17.7 / 16.2 / 17.9 (median), d from 0 down to -128 / -77 / -55, median -12.6 / -15.1 / -17.4. Share of the pairs (of the probability) by band: 0 .. -1: 0.2 / 0.07 / 0.05 % (27 / 23 / 44 %); -1 .. -4: 8.6 / 1.2 / 0.2 %
+  (45 / 37 / 25 %); -4 .. -8: 21.9 / 10.7 / 2.9 % (25 / 32 / 19 %); -8 .. -15: 27.3 / 37.3 / 30.9 % (3.7 / 7.7 / 11.1 %); below -15: 42 / 51 / 66 % (0.05 / 0.13 / 0.40 %).
+  The kernel's exponential returns 0 below -15, against the running maximum of the key blocks so far: it writes 31.5 / 43.6 / 56.6 % of the pairs as 0, with 0.03 / 0.10 / 0.26 % of the probability. That floor alone is an
+  error of 0.05 / 0.16 / 0.37 % in probabilities x values: the "fp16 0.01 %" of the tables above is the rounding of the product's operands only, the kernel's own reference is this. The zeros are scattered (all-zero
+  2 x 32 vectors 17 / 9.5 / 3.6 %, all-zero 32 x 32 tiles 5.6 / 1.6 / 0.0 %), so skipping them with the same bits saves little, as on 2026-12-14 in the other model (12 % of the vectors, rejected).
 
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
