@@ -1738,6 +1738,24 @@ floor (its positive-only store). Timing probes of that ladder in the layer `mg2_
   stand-alone probe files of this section (`tab_*`, `fix_*`, `pre_*`): 4,652 / 4,188 / 3,818, the matrix unit waits for the softmax, which is why the softmax changes showed 5 - 14 % there. The layer's
   blocks (896 query rows, 1,344 keys; step 27): 3,840 / 3,244 / 3,699, the softmax ends first. Same blocks with probe 66: 3,655 / 2,115 / 3,527. Attention experiments belong at the layer's block sizes.
 
+**What else the matrix unit could take over from the vector threads** (question of the user; `steps/mg2_fuse14_nogelu.txt`, `_nonorm.txt`, `_novec.txt`: switches of the step file only, outputs
+wrong on purpose; layer `mg2_fuse14`, cold, 3 runs, median and range, microseconds). In the default the matrix unit already does the score scale and the gates (its scale table), the biases and the
+fp16 residual (one more product each, step 27); its row sums were tried and are not faster. Left on the vector threads: the norms on the way in, GELU, the softmax, and in the real model the q / k norm
+and the rotary embedding. None of these is a product or a factor per column (a statistic of the row, a non-linear function, a rotation that depends on the token). What they cost at most:
+
+| switched off | step | with it | without it |
+|---|---|---|---|
+| GELU | up | 3,003 (2,980 - 3,550) | 3,024 (2,955 - 3,042) |
+| norm on the way in | q, k, v | 1,523 (1,522 - 1,534) | 1,597 (1,530 - 1,627) |
+| | cross q | 568 (553 - 586) | 544 (530 - 546) |
+| softmax down to 8 instructions (probe 66) | self-attention | 3,922 (3,867 - 3,949) | 3,821, 3,854 |
+| | cross-attention | 363 (355 - 364) | 292, 293 |
+
+- GELU and the norms cost nothing that can be measured: they run in the shadow of the matrix unit. Only the softmax shows (0.1 + 0.07 ms). The layer's own time does not resolve any of it: 13.76 / 13.97 /
+  15.14 ms with everything, 13.94 / 14.27 with all of it switched off (up and down move by 0.3 - 0.5 ms between runs). One run was not started (another user's process on the phone); the 15.14 came right after.
+- So in the fp16 layer this idea is used up: floor 11.54 of 13.21 ms (step 27), the rest is the matrix unit below its rate (1.19: memory shared with the softmax, weights at the bus's rate) and idle (0.48).
+- Where the vector threads do limit: the decoder at 96 channels (norm + SiLU add 47 % to the bare convolution, step 24; both non-linear) and q, k, v with 8- or 4-bit products (step 42: up to 43 ms per pass).
+
 **One 8-bit product as two 4-bit ones** (question of the user; weight = 16 x high half + low half, the same result bit for bit). The two 4-bit products cost 5.39 cycles per input tile, the 8-bit one 5.06: the unit has twice the 4-bit
 products because it is the same hardware. (Later found: a plain store after `weight.n=mxmem():2x` gives low + 16 x high, which is exactly the 8-bit product; `cvt.ub=acc():sc0` / `:sc1` take the two halves apart, see step 41.)
 - Who is busy in the 8-bit layers alone (`g_wm_ph`): up projection matrix unit 86 %, vector threads 80 %; down 82 / 65 %; q k v 67 / 76 %. Products twice as fast would make a layer at most 1.2 - 1.4x faster (derived).
