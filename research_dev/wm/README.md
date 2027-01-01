@@ -2091,3 +2091,51 @@ passes). Down weights rounded for the fixed hidden steps by GPTQ as for 4 bit (`
   products and half the weight bytes. The 4-bit path of the kernel is unchanged (1.78 - 1.80 ms, same error against numpy).
 - Not done: the whole model with this kernel (30 layers to round, a new tail; at most -0.4 ms of about 10.8 ms per 8-bit layer); q k v and the cross projections with a fixed input range (their
   LayerNorm rows are alike; saves the pass for the largest value, and one multiply on the way out).
+
+## Step 45: 8 bit, the other linear layers: the vector threads' work moved to the matrix unit, and why the time does not follow (`wm-lin8.h` param 4 = 1 / 2, param 5 probes; `FIXED=1/2 lin8_export.py`, `lin8_fixed_err.py`; not the default)
+
+Continues step 44 for q k v, cross q and up. OnePlus 15, layer 16, single ops, 2,036 MHz, libraries L153 - L155; every number a median of 8 calls, each setting run 2 - 5 times today (spread 3 - 5 %).
+
+**Two changes, both checked against numpy on the phone** (kernel against numpy 0.22 - 0.43 %, as before):
+
+- Fixed range (`FIXED=1`, param 4 = 1): one range for all input rows, as the 4-bit form has it: no pass for the largest value of a row. Its step covers all but 1e-4 of the mixed inputs of six scenes
+  (`CUT`; of 1e-6 .. 1e-2 the best in layers 4 and 16).
+- Lean output (`FIXED=2`, param 4 = 2): with a fixed range the range is a constant, so it goes into the column factors, and the bias goes into the sums of the matrix unit (its tables add a whole number per
+  column; the headroom of 16 stays for the sums alone). The vector threads only join the two bytes, convert and multiply once. Same numbers as the fixed form (error 0.665 % against 0.666 %).
+
+| layer 16 | input rows, thread-ms | output tiles, thread-ms | op, us | error of the output |
+|---|---|---|---|---|
+| q k v, range per row (step 38) | 1.68 | 5.65 | 1,279 - 1,309 | q 0.49 %, k 0.53 %, v 0.70 % |
+| q k v, fixed range, lean | 1.20 | 4.96 | 1,288 - 1,291 | 0.67 %, 0.72 %, 0.95 % |
+| cross q, range per row | 1.61 | 1.25 | 611 (540 with row blocks of 448) | 0.75 % |
+| cross q, fixed range, lean | 1.16 | 1.08 | 549 - 606 (513 with row blocks of 768) | 1.03 % |
+| up + GELU, range per row | 1.59 | 9.76 | 1,754 - 1,772 | 0.86 % |
+| up + GELU, fixed range, lean | 1.13 | 8.48 | 1,688 - 1,703 | 1.26 % |
+
+- **A third less input work and 12 - 15 % less output work, and the ops are not faster** (q k v 0, cross q inside the spread, up -4 %), for 1.4 times the error. Cross o loses too much with a fixed range
+  (0.9 -> 3.9 %: its rows use 12 - 46 % of it) and is left out.
+- 72 % of the output work of q k v is the norm over the 1,536 columns with the rotation and the transposed key tiles (3.5 of 4.96 thread-ms); the matrix unit cannot take it: the rotation depends on the token.
+
+**Why: three limits at the same place** (timing probes, param 5; the output is wrong on purpose; us):
+
+| layer 16 | as is | no output work | each weight buffer filled once | both | time of the matrix unit's jobs |
+|---|---|---|---|---|---|
+| q k v | 1,279 | 1,246 | 1,225 | **877** | 785 |
+| cross q | 540 | 505 (lean form, from 606) | 532 | **388** | 290 |
+| cross o | 515 | - | 449 | 439 | 260 |
+| up + GELU | 1,772 | 1,684 | 1,755 | 1,676 | 1,618 |
+| down | 2,018 | - | 1,841 | 1,895 | 1,638 |
+
+- q k v and cross q are held by the vector threads and by the memory bus at once: taking either away changes nothing, both together give -31 % and -28 %, down to the matrix unit's own time. With no
+  output work the main thread waits for weight transfers 86 % of the op.
+- The bus: the 8 MB of fast memory hold row blocks of 384 - 448 rows, so the 7.1 MB of q k v weights are read 7 times: 50 MB, with rows and results 82 MB per call = 1.1 ms at 73.5 GB/s, against 0.79 ms of
+  products. For the five ops of a layer 156 MB of weights (4 passes on average) and 193 MB of fp16 rows and results: 4.75 ms of bus for 5.95 ms of ops.
+- Row blocks of q k v cannot grow: the norm needs all 48 column tiles of a part before a row tile is finished, so 6 output buffers stay in fast memory (2.4 MB at 384 rows). With a norm over one
+  head (wrong, a probe: tiles are finished job by job) and row blocks of 896 - 1,024 the weight wait is gone (8 % of the op) and the op waits for the vector threads (1,301 - 1,334 us).
+- Up and down follow the matrix unit already (its jobs are 1.62 - 1.64 ms of 1.77 - 2.02).
+- All limits taken away at once: 5.28 ms for the five ops against 6.12 (-14 %); the jobs of the matrix unit are 4.59 ms.
+
+What it means: in fp16 the matrix unit alone limits (step 27 and the probes after it); in 8 bit its products are 2.2 times faster and the vector threads, the bus and the fast memory all come within
+15 - 40 % of it. Work moved to the matrix unit shows up in the time only where the bus has room too. Measured gains of steps 44 and 45 for a layer: feed-forward -0.38 ms (at 2.7 times its error); the rest inside the spread.
+Not done: a q k v whose norm factors are applied in the attention (q's in the softmax scale, k's in the column factors of the score product), which would let its tiles leave job by job and its row blocks grow
+(about -0.3 ms per layer, derived; changes two kernels and the key cache).
