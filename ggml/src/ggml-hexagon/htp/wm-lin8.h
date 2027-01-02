@@ -10,7 +10,7 @@
 //   4-bit weights (param 4 = 4, one slab, no row means): a chunk of column tiles 2 c, 2 c + 1 is one product whose weights lie in the low and high halves of its bytes (wm-mlp4.h), and one
 //                range counts for all input rows (off_r), rounded on the way out of the mixing
 //   fixed range (param 4 = 1): 8-bit weights, but one range for all input rows as in the 4-bit form (off_r): no pass for the largest value of a row, rounded on the way out of the mixing
-// op params: [0] LayerNorm epsilon (float bits), [1] vector threads, [2] output buffers, [3] 1 = add the residual, [4] 4 = 4-bit weights, 1 = fixed range, 2 = fixed range that is in the column factors, with the bias in the matrix unit's tables (no residual), [5] timing probes (bits; the output is wrong): 1 = no norm / rotation, 2 = no output work at all, 4 = every weight buffer is filled once; 8 = weights are not kept (output right), [6] 2 = GELU, [7] 1 = row means apart, [9] slabs of k, [10] row block (multiple of 64),
+// op params: [0] LayerNorm epsilon (float bits), [1] vector threads, [2] output buffers + 16 x weight buffers (3 if 0) + 4096 x residual buffers with slabs (2 if 0; more of both is for jobs of a few us; main.c has other uses for params 12 - 15), [3] 1 = add the residual, [4] 4 = 4-bit weights, 1 = fixed range, 2 = fixed range that is in the column factors, with the bias in the matrix unit's tables (no residual), [5] timing probes (bits; the output is wrong): 1 = no norm / rotation, 2 = no output work at all, 4 = every weight buffer is filled once; 8 = weights are not kept (output right), 16 = the rows arrive as bytes with no input work, 32 = phases 2 - 4 are the matrix unit's idle time before a stream's first job / a job of a last slab / any other job (output right), [6] 2 = GELU, [7] 1 = row means apart, [9] slabs of k, [10] row block (multiple of 64),
 // [11] column block. Tables and weights: research_dev/wm/lin8_export.py, which also computes the same result in numpy.
 // The threads take their work from two counters: rows to convert, output tiles to finish; the matrix unit counts what it has done (prog).
 #ifndef WM_LIN8_H
@@ -69,6 +69,8 @@ typedef struct l8 {
     atomic_uint          unit[L8_RING][L8_MAX_G];        // tiles there, by the unit's first job
     l8_job_t             job[L8_RING];
     atomic_uint          next_in, next_out, prog, ready[2][2 * L8_MAX_G], done[L8_RING];
+    const uint8_t *      rd;                       // with slabs: the residual, fetched by the vector threads
+    atomic_uint          st_job[L8_RING], r_job[16];  // with slabs: job + 1 whose result is stored / whose residual is in its buffer
 } l8_t;
 
 // ---- input rows ----
@@ -470,11 +472,14 @@ static __attribute__((noinline)) uint32_t l8_means(const l8_t * a, uint32_t t, u
     return last;
 }
 
+static uint64_t l8_end, l8_idle[3];  // probe 32: when the matrix unit's last job ended; its idle time before a stream's first job, a job of a last slab, any other job
+
 static void __attribute__((noinline)) l8_job(void * data) {
     const l8_job_t * q  = (const l8_job_t *) data;
     l8_t *           a  = q->a;
     const uint32_t   j  = q->j, t = j / a->cnt, i = j % a->cnt, G = a->G, K = a->K, nct = a->nct;
     const uint64_t   t0 = hex_get_cycles();
+    l8_idle[!i ? 0 : t % a->ks == a->ks - 1 ? 1 : 2] += l8_end ? t0 - l8_end : 0;
     const uint32_t   w = (uint32_t) a->w[j % a->nwb], o = (uint32_t) a->out[j % a->n_out];
     const uint32_t * tab = a->tab + (size_t) (t % a->ks * a->cnt + i) * nct * 128;
     uint32_t prev = 0, last = o;
@@ -517,7 +522,8 @@ static void __attribute__((noinline)) l8_job(void * data) {
         (void) *(volatile uint8_t *) l8_means(a, t, w, o, tab);
         atomic_store(&a->prog, (j + 1) * a->gp);
     }
-    g_wm_ph[1] += hex_get_cycles() - t0;
+    l8_end = hex_get_cycles();
+    g_wm_ph[1] += l8_end - t0;
 }
 
 // ---- output tiles ----
@@ -692,7 +698,7 @@ static __attribute__((noinline)) void l8_mean_out(const l8_t * a, uint32_t j, ui
     }
 }
 
-static __attribute__((noinline)) void l8_out(l8_t * a, uint32_t p, HVX_Vector * tm) {
+static __attribute__((noinline)) bool l8_out(l8_t * a, uint32_t p, HVX_Vector * tm) {
 #define L8_RES(h) (a->n_res ? (const HVX_Vector *) a->res[j % a->n_res] + ((size_t) (2 * g + (h)) * nct + c) * 16 : NULL)
     const uint64_t t0 = hex_get_cycles();
     const uint32_t j = p / a->gp, g = p % a->gp, t = j / a->cnt, i = j % a->cnt, s = t % a->ks, r0 = 2 * (t / a->ks * a->G + g), nct = a->nct;
@@ -758,6 +764,7 @@ static __attribute__((noinline)) void l8_out(l8_t * a, uint32_t p, HVX_Vector * 
     }
 #undef L8_RES
     const uint32_t q = a->part[i], ju = a->ju[q];
+    bool           fin = false;
     if (a->sq[q]) {
         if (g < a->G && r0 < a->n_rt) {
             const uint32_t f = j - (i - a->j0[q]) % ju;
@@ -772,7 +779,7 @@ static __attribute__((noinline)) void l8_out(l8_t * a, uint32_t p, HVX_Vector * 
         if (!(a->probe & 3)) {
             l8_post(a, j, g, r0, q);
         }
-        atomic_fetch_add(&a->done[j % L8_RING], 1);
+        fin = atomic_fetch_add(&a->done[j % L8_RING], 1) + 1 == a->gp;
     } else {
         const uint32_t f = j - (i - a->j0[q]) % ju;
         if (atomic_fetch_add(&a->unit[f % L8_RING][g], 1) + 1 == ju) {  // the last tiles of these rows: this thread finishes them
@@ -786,38 +793,75 @@ static __attribute__((noinline)) void l8_out(l8_t * a, uint32_t p, HVX_Vector * 
         }
     }
     g_wm_ph[6] += hex_get_cycles() - t0;
+    return fin;  // the job's last piece (told for jobs whose tiles are finished piece by piece)
 }
 
 static __attribute__((noinline)) void l8_work(unsigned int n, unsigned int i, void * data) {
     l8_t *         a   = (l8_t *) data;
     const uint32_t P   = a->n_jobs * a->gp, C = a->n_t * 2 * a->G;
     const size_t   row = (size_t) a->K * WM_TILE;
-    dma_queue *    q   = a->ctx->dma[i];
+    wm_dma_t       dq  = { a->ctx->dma[i], 0, 0 };
     HVX_Vector *   x[2] = { (HVX_Vector *) (a->tmp + (size_t) (i - 1) * 2 * row), (HVX_Vector *) (a->tmp + (size_t) (i - 1) * 2 * row + row) };
     uint32_t       own[2];  // row tiles this thread has taken: own[k] is next, the other one is on its way
+    // With slabs the thread that finishes a job stores its result and fetches the residual of the job n_res later, on its own engine: the main
+    // thread's engine would have to carry weights, residual and result of every job of a last slab (590 KB in 5 us), and the matrix unit waited.
+    // tag: what is there when the transfer is through: 0 input rows, 2 j + 1 the result of job j is stored, 2 j + 2 the residual of job j
+    uint32_t       xs[2] = { 0, 0 }, tag[256], n_tag = 0;
+#define L8_PUSH(t, ...) (tag[dq.pushed & 255] = (t), n_tag += (t) != 0, wm_push(&dq, __VA_ARGS__))
+// pops the transfers that are through, or all up to seq, and says what came with them
+#define L8_REAP(wait, seq)                                                                                                                                  \
+    while (dq.popped != dq.pushed && ((wait) ? (int32_t) (dq.popped - (seq)) <= 0 : (dmpoll(), dq.q->desc[dq.q->pop_idx].done))) {                          \
+        const uint32_t t_ = tag[dq.popped & 255];                                                                                                           \
+        dma_queue_pop(dq.q);                                                                                                                                \
+        dq.popped++, n_tag -= t_ != 0;                                                                                                                      \
+        if (t_ & 1) {                                                                                                                                       \
+            atomic_store(&a->st_job[t_ / 2 % L8_RING], t_ / 2 + 1);                                                                                         \
+        } else if (t_) {                                                                                                                                    \
+            atomic_store(&a->r_job[(t_ / 2 - 1) % a->n_res], t_ / 2);                                                                                       \
+        }                                                                                                                                                   \
+    }
+    const uint32_t pb = (a->probe & 16) ? 1 : 0;  // timing probe: the rows arrive as bytes and ready (half the transfer, no input work); the output is wrong
     int            k = 0;
     HVX_Vector *   tm = (HVX_Vector *) (a->tmp + (size_t) a->nw * 2 * row) + (size_t) (i - 1) * 6 * a->K;  // row means of the row tile at work
 #define L8_TAKE(slot)                                                                                                                                       \
     do {                                                                                                                                                    \
         own[slot] = atomic_fetch_add(&a->next_in, 1);                                                                                                       \
         if (own[slot] < C && L8_ROW(a, own[slot]) < a->n_rt) {                                                                                               \
-            dma_queue_push(q, dma_make_ptr(x[slot], a->x + L8_ROW(a, own[slot]) * a->x_row + own[slot] / (2 * a->G) % a->ks * row), row, row, row, 1);         \
+            xs[slot] = L8_PUSH(0, x[slot], a->x + L8_ROW(a, own[slot]) * a->x_row + own[slot] / (2 * a->G) % a->ks * row, row >> pb, row >> pb, row >> pb, 1); \
         }                                                                                                                                                   \
     } while (0)
     L8_TAKE(0);
     L8_TAKE(1);
+    const uint32_t n_tiles = a->cnt * a->nct, rg = 2 * a->G;
+#define L8_SLAB_LAST(j_) ((j_) / a->cnt % a->ks == a->ks - 1)
+#define L8_BLOCK(j_)     ((j_) / a->cnt / a->ks)
     for (;;) {
+        if (n_tag) {
+            L8_REAP(false, 0);
+        }
         const uint32_t prog = atomic_load(&a->prog), t = own[k] / (2 * a->G);
         unsigned int   p    = atomic_load(&a->next_out);
         if (p < P && prog > p) {
-            if (atomic_compare_exchange_strong(&a->next_out, &p, p + 1)) {
-                l8_out(a, p, tm);
+            if (atomic_compare_exchange_strong(&a->next_out, &p, p + 1) && l8_out(a, p, tm) && a->ks > 1) {
+                const uint32_t f = p / a->gp, jr = f + a->n_res;
+                if (L8_SLAB_LAST(f)) {
+                    L8_PUSH(2 * f + 1, a->to[0] + ((size_t) L8_BLOCK(f) * rg * n_tiles + f % a->cnt * a->nct) * WM_TILE, (const uint8_t *) a->acc + (size_t) (f % a->cnt) * rg * a->nct * WM_TILE,
+                            (size_t) n_tiles * WM_TILE, (size_t) a->nct * WM_TILE, (size_t) a->nct * WM_TILE, hex_smin(a->n_rt - L8_BLOCK(f) * rg, rg));
+                }
+                if (a->rd && jr < a->n_jobs && L8_SLAB_LAST(jr)) {
+                    L8_PUSH(2 * jr + 2, a->res[jr % a->n_res], a->rd + ((size_t) L8_BLOCK(jr) * rg * n_tiles + jr % a->cnt * a->nct) * WM_TILE, (size_t) a->nct * WM_TILE,
+                            (size_t) n_tiles * WM_TILE, (size_t) a->nct * WM_TILE, hex_smin(a->n_rt - L8_BLOCK(jr) * rg, rg));
+                }
             }
         } else if (own[k] < C && (t < 2 || prog >= (t - 1) * a->cnt * a->gp)) {  // the matrix unit is through with the stream before the last one
             if (L8_ROW(a, own[k]) < a->n_rt) {
-                dma_queue_pop(q);
+                L8_REAP(true, xs[k]);
             }
-            l8_in(a, own[k], x[k], tm);
+            if (pb) {
+                atomic_store(&a->ready[t % 2][own[k] % (2 * a->G)], t + 1);
+            } else {
+                l8_in(a, own[k], x[k], tm);
+            }
             L8_TAKE(k);
             k ^= 1;
         } else if (p >= P) {
@@ -826,7 +870,14 @@ static __attribute__((noinline)) void l8_work(unsigned int n, unsigned int i, vo
             hex_pause();
         }
     }
+    if (dq.pushed) {
+        L8_REAP(true, dq.pushed - 1);
+    }
 #undef L8_TAKE
+#undef L8_PUSH
+#undef L8_REAP
+#undef L8_SLAB_LAST
+#undef L8_BLOCK
     (void) n;
 }
 
@@ -844,10 +895,10 @@ static int wm_lin8(struct htp_ops_context * octx) {
     a.lean  = octx->op_params[4] == 2;
     a.fr    = a.b4 || a.lean || octx->op_params[4] == 1;
     a.probe = octx->op_params[5];
-    a.n_out = octx->op_params[2], a.K = k_tiles / a.ks, a.cnt = n_tiles / a.nct, a.n_rt = m / 32, a.nwb = 3;
+    a.n_out = octx->op_params[2] & 15, a.K = k_tiles / a.ks, a.cnt = n_tiles / a.nct, a.n_rt = m / 32, a.nwb = hex_smax(octx->op_params[2] >> 4 & 15, 3);
     if (nw < 1 || nw >= octx->n_threads || m % 32 || dst->ne[1] < m || x->ne[0] != (uint32_t) e->k || (!e->n_parts && dst->ne[0] != (uint32_t) e->n) || !a.G || a.G > L8_MAX_G || k_tiles % a.ks ||
-        a.K % e->mix || (e->mix != 16 && e->mix != 32) || n_tiles % a.nct || a.n_out < 2 || a.n_out > L8_MAX_OUT || n_tiles > L8_MAX_CT ||
-        (a.ks > 1 && (a.act || e->off_s || e->n_parts || a.cnt <= a.n_out)) || (res && (a.act || e->n_parts || res->ne[0] != dst->ne[0])) || a.nct > 64 || (e->n_parts && a.cnt < a.n_out) || (a.gm && 4 * a.nct > 3 * a.K) ||
+        a.K % e->mix || (e->mix != 16 && e->mix != 32) || n_tiles % a.nct || a.n_out < 2 || a.n_out > L8_MAX_OUT || a.nwb > L8_MAX_W || n_tiles > L8_MAX_CT ||
+        (a.ks > 1 && (a.act || e->off_s || e->n_parts || a.cnt <= a.n_out || a.cnt > L8_RING || (octx->op_params[2] >> 12 & 15) > a.cnt)) || (res && (a.act || e->n_parts || res->ne[0] != dst->ne[0])) || a.nct > 64 || (e->n_parts && a.cnt < a.n_out) || (a.gm && 4 * a.nct > 3 * a.K) ||
         (a.fr && (a.ks > 1 || a.gm || e->mix != 16 || !e->off_r)) || (a.b4 && a.nct % 2) || (a.lean && res)) {
         WM_FAIL("wm-lin8: bad shapes or blocks: m %u k %d n %d slabs %u groups %u column tiles %u", m, e->k, e->n, a.ks, a.G, a.nct);
     }
@@ -888,7 +939,8 @@ static int wm_lin8(struct htp_ops_context * octx) {
     for (uint32_t i = 0; i < a.n_out; ++i) {
         a.out[i] = vtcm_seq_alloc(&p, o_size + o_gm);
     }
-    a.n_res = !res ? 0 : a.ks == 1 ? a.n_out : 2;
+    a.n_res = !res ? 0 : a.ks == 1 ? a.n_out : hex_smax(octx->op_params[2] >> 12 & 15, 2);
+    a.rd    = res ? (const uint8_t *) res->data : NULL;
     for (uint32_t i = 0; i < a.n_res; ++i) {
         a.res[i] = vtcm_seq_alloc(&p, o_size);
     }
@@ -955,8 +1007,8 @@ static int wm_lin8(struct htp_ops_context * octx) {
 // queues the stores of the jobs whose tiles are finished
 #define L8_POLL()                                                                                                                                    \
     while (stored < a.n_jobs && atomic_load(&a.next_out) > stored * a.gp && atomic_load(&a.done[stored % L8_RING]) == a.gp) {                                 \
-        if (L8_LAST(stored)) {                                                                                                                       \
-            const uint8_t * from = a.ks == 1 ? a.out[stored % a.n_out] : (const uint8_t *) a.acc + (stored % a.cnt) * o_size;                         \
+        if (a.ks == 1) {  /* with slabs the vector threads store (l8_work) */                                                                       \
+            const uint8_t * from = a.out[stored % a.n_out];                                                                                           \
             const uint32_t  i_ = stored % a.cnt, q_ = a.part[i_], row_ = e->n_parts ? (e->part[q_].c1 - e->part[q_].c0) / 32 : n_tiles;               \
             uint8_t *       to = a.to[q_] + ((size_t) (stored / a.cnt / a.ks) * 2 * a.G * row_ + (i_ - a.j0[q_]) * a.nct) * WM_TILE;                  \
             o_seq[stored % L8_RING] = wm_push(&d, to, from, (size_t) row_ * WM_TILE, (size_t) a.nct * WM_TILE,                                              \
@@ -970,14 +1022,17 @@ static int wm_lin8(struct htp_ops_context * octx) {
     L8_FPOLL()
     wm_lap_t = hex_get_cycles();
     wm_push(&d, (void *) a.tab, L8_AT(e, off_tab), t_size, t_size, t_size, 1);
-    L8_W(0);
-    if (a.n_jobs > 1) {
-        L8_W(1);
+    // The weights of job j + lead are asked for when job j - 1 is done and leaves its buffer. Jobs of a few us need more than 2 of lead, or the
+    // matrix unit waits for the bus. (More jobs queued with the matrix unit changed nothing.)
+    const uint32_t lead = keep ? 2 : a.nwb - 1;
+    for (uint32_t i = 0; i < hex_smin(a.n_jobs, lead); ++i) {
+        L8_W(i);
     }
     L8_ROPE(0);
     if (rd && a.ks == 1) {
         L8_FETCH_RES(0);
     }
+    l8_end = l8_idle[0] = l8_idle[1] = l8_idle[2] = 0;
     worker_pool_start(ctx->worker_pool, l8_work, &a, nw + 1);
     for (uint32_t j = 0; j < a.n_jobs; ++j) {
         WM_LAP(4);
@@ -989,12 +1044,17 @@ static int wm_lin8(struct htp_ops_context * octx) {
         }
         if (j >= a.n_out && a.ks == 1) {
             wm_wait(&d, o_seq[(j - a.n_out) % L8_RING]);
-        } else if (j >= a.cnt && j / a.cnt % a.ks == 0) {
-            wm_wait(&d, o_seq[(j - a.cnt) % L8_RING]);
+        }
+        while (a.ks > 1 && j >= a.cnt && j / a.cnt % a.ks == 0 && atomic_load(&a.st_job[(j - a.cnt) % L8_RING]) != j - a.cnt + 1) {
+            hex_pause();
         }
         WM_LAP(4);
-        if (rd && L8_LAST(j)) {
+        if (rd && a.ks == 1) {
             wm_wait(&d, r_seq[j % a.n_res]);
+        }
+        while (rd && a.ks > 1 && L8_LAST(j) && atomic_load(&a.r_job[j % a.n_res]) != j + 1) {
+            L8_POLL();
+            hex_pause();
         }
         if (rope_row && j % a.cnt == 0) {
             wm_wait(&d, t_seq[j / a.cnt % 2]);
@@ -1016,17 +1076,15 @@ static int wm_lin8(struct htp_ops_context * octx) {
         a.job[j % L8_RING] = (l8_job_t) { &a, j };
         hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(l8_job, &a.job[j % L8_RING]));
         L8_POLL();
-        if (j + 2 < a.n_jobs) {
-            if (j) {  // job j - 1 is done: its weights make room for those of job j + 2
-                WM_LAP(4);
-                hmx_queue_pop(ctx->hmx_queue);
-                WM_LAP(3);
-            }
-            if ((!keep && !(a.probe & 4)) || j + 2 < a.nwb) {
-                L8_W(j + 2);
-            }
+        if (j + 2 < a.n_jobs && j) {  // job j - 1 is done: its weights make room for those of job j + lead
+            WM_LAP(4);
+            hmx_queue_pop(ctx->hmx_queue);
+            WM_LAP(3);
         }
-        if (rd && j + 1 < a.n_jobs && L8_LAST(j + 1)) {  // the residual of the next job, once the tiles of the job that used the buffer are finished
+        if (j + lead < a.n_jobs && ((!keep && !(a.probe & 4)) || j + lead < a.nwb)) {
+            L8_W(j + lead);
+        }
+        if (rd && a.ks == 1 && j + 1 < a.n_jobs) {  // the residual of the next job, once the tiles of the job that used the buffer are finished
             while (j + 1 >= a.n_res && stored <= j + 1 - a.n_res) {
                 L8_POLL();
             }
@@ -1046,6 +1104,9 @@ static int wm_lin8(struct htp_ops_context * octx) {
     WM_LAP(3);
     wm_drain(&d);
     WM_LAP(2);
+    for (int i = 0; (a.probe & 32) && i < 3; ++i) {
+        g_wm_ph[2 + i] = l8_idle[i];
+    }
     if (!g_hmx_hold) {
         hmx_queue_suspend(ctx->hmx_queue);
     }

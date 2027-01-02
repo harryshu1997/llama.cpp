@@ -108,7 +108,7 @@ if __name__ == "__main__":
         o.weight("w16", tiles(W), D, FF); raw("e16", ext(S=S, bias=p["b2"])); par = {0: fbits(1e-6), 1: nw, 2: 3, 6: 2, 8: 32768, 9: 1, 10: 896, 11: NC}; k8 = D; x16 = xt
     elif op == "dn":
         x = f16(X)[idx]; r = Lin8(W, Q, q, mu, x[:len(X)], 9, gate=p["g2"], bias=l.bdn); res = f16(rng.standard_normal((M, D))); y0 = res + p["g2"] * (x @ W.T + l.bdn); y8 = res + r.run(x); w8, ex = r.files(); n = D
-        o.weight("w16", tiles(W), FF, D); raw("e16", ext(bias=l.bdn, gate=p["g2"])); k8 = 9216; xt = act(np.concatenate([x, np.zeros((M, 256))], 1)[:, q.numpy()], MP); x16 = act(x, MP); par = {1: nw, 2: 3, 3: 1, 8: 32768, 9: 9, 10: 896, 11: NC}
+        o.weight("w16", tiles(W), FF, D); raw("e16", ext(bias=l.bdn, gate=p["g2"])); k8 = 9216; xt = act(np.concatenate([x, np.zeros((M, 256))], 1)[:, q.numpy()], MP); x16 = act(x, MP); par = {1: nw, 2: 3 + 16 * 4 + 4096 * 4, 3: 1, 8: 32768, 9: 9, 10: 896, 11: NC}
     elif op == "xo":
         x = f16(X)[idx]; r = Lin8(W, Q, None, mu, x[:len(X)], 1, bias=l.bxo); res = f16(rng.standard_normal((M, D))); y0 = res + x @ W.T + l.bxo; y8 = res + r.run(x); w8, ex = r.files(); n = D
         o.weight("w16", tiles(W), D, D); raw("e16", ext(bias=l.bxo)); k8 = D; xt = x16 = act(x, MP); par = {1: nw, 2: 4, 3: 1, 8: 32768, 9: 1, 10: 896, 11: 192}

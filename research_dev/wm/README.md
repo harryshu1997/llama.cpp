@@ -2286,3 +2286,73 @@ the other ops read their own real inputs. Every key is there twice, so the exact
   (`model_export.py`: `keys2`), so they ran into it; whether that cost time in whole-model runs is not measured.
 - Not done: the factors in the whole-model programs (`lin8_model.py` builds them with 8-bit linear layers, without `LATE`; the key and value caches there have no room behind a run yet),
   other layers than 16, the 4-bit and slab forms (refused: `ks > 1`), o in 8 bit, data passed on between all ops.
+
+## Step 48: 8 bit, the feed-forward: where up and down wait, transfers of the last slab on the vector threads' engines, and the phone's memory clock (`wm-lin8.h` param 2 fields, probes 16 / 32; `lin8_export.py` dn)
+
+Request of the user: 8 bit, the feed-forward first; exact changes, no accuracy given away. OnePlus 15, layer 16, real rows, 2,036 MHz, libraries L167 - L175 (L175 = the source). Every change of this step
+leaves the numbers as they are: kernel against numpy as before (down 1.13e-03, up 4.27e-03, cross o 2.98e-04, q k v 2.16 - 3.12e-03, cross q 3.98e-03, both attentions of the layer test).
+
+**How it was measured.** The same op and setting gives times up to 10 % apart in runs ten minutes apart (the two states below). So the settings of one comparison are graphs of one program and run
+in turn (`int8/fr8/multi.py`, `int8/ab8.sh` on the data disk), 8 calls each, every setting twice. Numbers of different runs are not set against each other.
+
+**Where the two ops wait** (phases; probe 32 = the matrix unit's idle time by the kind of job that follows):
+
+| us | op | matrix unit's jobs | idle before a stream's first job | before the 36 jobs of the last slabs | before the other 288 jobs |
+|---|---|---|---|---|---|
+| down, 3 weight buffers | 2,129 | 1,646 | 11 | 239 | 179 |
+| down, 6 weight buffers | 2,012 | 1,655 | 19 | 230 | 54 |
+| up | 1,703 | 1,555 | - | - | - |
+
+- Up follows the matrix unit (91 % busy); its main thread waits for output buffers, that is for the GELU of the vector threads.
+- Down: a job is 5 us (14 row groups x 4 column tiles x 32 input tiles), and 9 slabs of 12 jobs make a row block. In the last slab every job needs its residual (229 KB) and leaves its result
+  (229 KB) beside its weights (131 KB): 590 KB per 5 us on the main thread's engine = 118 GB/s, and 146 GB/s for the bus with the input rows of the next stream, against about 73.5 GB/s.
+
+**What was tried on down** (us, medians of 8, one run per block of lines):
+
+| setting | slow state | fast state |
+|---|---|---|
+| as before: 3 weight buffers, asked for 2 jobs ahead | 2,048 - 2,154 | 1,898 - 1,910 |
+| 6 weight buffers, 5 ahead | 1,990 - 2,012 | 1,914 |
+| and 3 or 4 jobs queued with the matrix unit | 1,982 - 1,990 | |
+| 4 residual buffers, fetched 2 ahead by the main thread | 1,976 - 1,998 | |
+| **results stored and residuals fetched by the vector threads, 4 weight + 4 residual buffers** (kept) | **1,978 - 1,983** | **1,866** |
+| probe: no result stores after the first row block | 1,933 (idle before last-slab jobs 157) | |
+| probe: no residual fetches after the first row block | 1,914 (96) | |
+| probe: the rows arrive as bytes, no input work (16); and every weight buffer filled once (20) | 2,048; 1,825 (from 2,128) | |
+
+- The thread that finishes a job's last piece stores the result and fetches the residual of the job `n_res` later on its own engine, and says so when the transfer is through (`st_job`, `r_job`);
+  the main thread's engine carries weights only. That takes the queue away, not the bytes: idle before last-slab jobs 230 -> 190 us (fast state 172 -> 130). The two probes show the rest is
+  the bus itself.
+- More jobs queued with the matrix unit: nothing; the switch is gone again.
+- In the layer (8 ops, 5,280 keys, `lyN` / `lyNS`: the old and the new setting of down in the two graphs, six runs): 2,248 -> 2,164, 2,287 -> 2,116, 2,267 -> 2,140, 1,974 -> 1,926,
+  2,198 -> 2,061, 1,980 -> 1,930: **-103 us on average (-4.7 % of down, -0.9 % of the layer)**.
+- Up with column jobs of 256: alone 1,703 -> 1,624 and 1,710 -> 1,660, in the layer +11, -12, +61, -8 us: not changed. More weight buffers for up: nothing (1,712).
+- Op param 2 now holds three counts (output buffers + 16 x weight buffers + 4096 x residual buffers with slabs): `main.c` has other uses for params 12 - 15 of every op that is not the
+  attention (12 an old ablation switch, 13 / 14 power levels, 15 = run the op that many times; found by a down that took 6.0 ms).
+
+**The two states, and the phone's memory clock.** The NPU's clock is 2,036 MHz in both; the difference is in the transfers (main thread waits for weights 440 against 1,290 us).
+
+| what ran on the phone's CPU beside the NPU | down alone, us | whole layer (factors left out), us |
+|---|---|---|
+| nothing | 1,970 - 2,066 mostly; 1,866 - 1,931 for some seconds now and then | 11,731; 11,573; 11,617 |
+| a tight loop reading `/sys/devices/system/cpu/bus_dcvs/DDR/cur_freq` (readable without root) | 1,915 - 1,921, and 1,906 - 1,931 in the run after it | **10,542; 10,590 (-10.1 %, -8.5 %)** |
+| a loop that spins without system calls | 2,014 - 2,112 | |
+| a tight loop reading `/proc/uptime` | 1,855 - 1,865 (the run before it was fast too) | 11,355 |
+| the DDR node read every 1 ms / 10 ms | 2,028 - 2,035 / 2,001 - 2,009 | |
+| a memory copy (`dd bs=64M`) | 2,196 - 2,347 | |
+
+- With the loop every op of the layer is faster: q k v 1,175 - 1,255 -> 1,043 - 1,046, self-attention 4,215 - 4,224 -> 3,900 - 3,929, cross o 642 - 644 -> 505 - 511, up 1,778 - 1,798 -> 1,697 - 1,702,
+  down 2,140 - 2,164 -> 1,926 - 1,930. In the fast state 3 and 6 weight buffers are alike: the waits of the table above are waits for a slow bus.
+- The phone's DDR governor (`bus_dcvs/DDR`, read only): 547 MHz idle, its traffic monitor goes up to 3,187 MHz, the hardware to 5,333 MHz. The vote the loop saw during a plain run of down:
+  547 MHz 28 %, 3,187 MHz 50 %, between them 22 %; with the memory copy 3,187 MHz 98 % (and the NPU slower: the copy takes the bus).
+- What the NPU can ask for itself (experiment in `main.c`, taken out again): a bus bandwidth request (`HAP_power_set_mips_bw`) of 30 - 1,000 GB/s gives 2,134 - 2,145 us against 2,065 with
+  no request in the same run, 10 GB/s gives 3,254, **0 bytes gives 13.4 ms** (transfers 20 times slower: such a request is not "no request"). The compute-engine bus at its top corner
+  (`HAP_power_set_CENG_bus`): 1,909 once, 2,086 and 2,118 in the two repeats against 2,088 - 2,109: no effect that holds. The session's own votes (bus corner at the top) are what the NPU gets.
+- So the transfers of the NPU run at a memory clock that Android sets from the CPUs' traffic, and a layer is 8.5 - 10 % faster when that clock is up. Which knob it is exactly is not shown:
+  the vote above is the CPU side's; the clock itself cannot be read here. Not done: the clock held up by a root write to the governor's lowest frequency (a kernel setting: the user's word).
+
+**Where the 8-bit layer stands** (whole-layer test, 5,280 keys; runs of different days are not exact to each other): 12.08 ms before step 47, 11.78 with the norm factors in the attention,
+11.55 - 11.63 today with down's new setting, 10.54 - 10.59 with the memory clock up. Matrix unit's jobs in up + down: 3.2 ms of 3.6 - 3.9 ms; the rest is the bus.
+
+Not done: the whole model (these are op settings of `lin8_export.py`; `lin8_model.py` has its own lines for down), other layers than 16, a down whose rows arrive as bytes (the vector work would
+move to up, which has none to spare: its threads are 82 % busy).
