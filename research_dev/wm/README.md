@@ -2332,6 +2332,9 @@ in turn (`int8/fr8/multi.py`, `int8/ab8.sh` on the data disk), 8 calls each, eve
 
 **The two states, and the phone's memory clock.** The NPU's clock is 2,036 MHz in both; the difference is in the transfers (main thread waits for weights 440 against 1,290 us).
 
+**Corrected by step 49:** the fast state is the WiFi chip's PCIe link being awake. The loop rows of the table below were chance (programs in their first seconds, where the fast
+state is frequent), and the reading "a memory clock that Android sets from the CPUs' traffic" is withdrawn: the DDR governor held at 3,187 MHz changes nothing.
+
 | what ran on the phone's CPU beside the NPU | down alone, us | whole layer (factors left out), us |
 |---|---|---|
 | nothing | 1,970 - 2,066 mostly; 1,866 - 1,931 for some seconds now and then | 11,731; 11,573; 11,617 |
@@ -2356,3 +2359,63 @@ in turn (`int8/fr8/multi.py`, `int8/ab8.sh` on the data disk), 8 calls each, eve
 
 Not done: the whole model (these are op settings of `lin8_export.py`; `lin8_model.py` has its own lines for down), other layers than 16, a down whose rows arrive as bytes (the vector work would
 move to up, which has none to spare: its threads are 82 % busy).
+
+## Step 49: the fast state of the bus is the WiFi chip's PCIe link being awake; the DDR governor's floor does nothing (`int8/cond8.sh`, `tl8.sh`, `tl8.py`, `ev9.sh` on the data disk; no source change)
+
+Request of the user: can the memory frequency be set and held; try it. Approved for the measurement: the lowest frequency of the DDR governor 547 -> 3,187 MHz as root, written back after.
+OnePlus 15, 8-bit layer 16 with 5,280 keys (`lyN` / `lyNS`, library L175), 2,035 MHz, battery 100 %, 29.6 - 33.1 C. Cross o is the same op in both graphs of the program and shows the
+state: 495 - 530 us in the fast state, 590 - 640 in the slow one, nothing between.
+
+**1. The approved setting holds and does nothing.** `bus_dcvs/DDR/31091000.qcom,bwmon-ddr/min_freq` = 3187000: the governor's vote and the CPU side's DDR vote read 3,187 MHz in
+348 of 348 samples of three runs; 547000 written back and read back after every script.
+
+| layer, us (16 calls, 300 ms of rest) | as before | factors out |
+|---|---|---|
+| plain, two runs before | 10,974; 12,047 | 11,415; 10,630 |
+| lowest DDR frequency 3,187 MHz, four runs | 11,058; 12,127; 11,938; 12,087 | 11,467; 11,412; 11,476; 10,580 |
+
+The fast state comes as often as without (the 10.6 ms runs are graphs in the first seconds of a program). DDR sensor 33.3 -> 35.2 C over the four runs, 32.5 -> 34.5 C over the plain ones.
+
+**2. Step 48's CPU loop does not hold either.** The loop beside one graph only, from the program's start, from before the pushes, or only until the start: the graphs it ran beside were fast
+in 1 of 12. None of the loops raises the CPU side's DDR or LLCC vote (547 / 282 MHz in 50 of 50 samples each). The CPU side's DDR vote is 547 MHz in over 90 % of the samples of fast seconds too.
+
+**3. What it is.** One program of 460 calls in 52 s, the time of every op of every call, and beside it the phone's kernel counters read 5 times a second (`tl8.sh`, `tl8.py`; read only):
+
+- the state flips inside a call (the first ops slow, the next ones fast) and lasts from 5 ms to seconds; after the first 12 s of a program it is slow but for single calls;
+- of all interrupt, memory, storage and CPU counters only the WiFi chip's interrupts (`pci0_wlan_ce_*`) separate fast seconds from slow ones: 16 - 30 per s against 0.
+  Calls with a WiFi interrupt in the second before: fast 45 of 70 and 50 of 65; without one: 26 of 385 and 24 of 390 (two runs);
+- shown by doing it (`ev9.sh`: a phone shell command for 10 s in the middle of the 52 s):
+
+| beside the NPU for 10 s | fast calls in the window |
+|---|---|
+| pings to the phone's own WiFi gateway every 0.2 s | **61 of 61** |
+| pings every 1 s | 66 of 80 (fast for 0.7 s after each ping, then slow) |
+| nothing (the rest of those runs after second 12) | 14 of 216, 25 of 206 |
+| a stream of reads from storage | 1 of 63 |
+| screen captures one after another | 46 of 88, in the blocks where WiFi interrupts came |
+| a wake key event; a 190 MB push over USB | none in the 10 s after each |
+
+- the chip is a PCI device (`0000:01:00.0`, driver `cnss_pci`) with runtime power management `auto` and 500 ms of autosuspend: `suspended` when idle, `active` while pinging, `suspended` again
+  0.5 - 1 s after the last packet. While it is awake the NPU's transfers are faster. Which vote of its driver does it (bus bandwidth of the PCIe path, a rail, the memory clock) is not shown.
+
+Slow over fast by op (51 fast and 179 slow calls of one program): q k v 1.12 - 1.14, attention 1.03, o 1.04, cross q 1.10, cross-attention 1.11, cross o 1.21, up 1.03, down 1.10; the layer 1.077.
+The ops that follow the matrix unit change least.
+
+**4. With the link held awake** (`ping -i 0.2` from a shell on the phone beside the run; no root, no setting; 0.5 s and 1 s between pings do the same for the medians):
+
+| | plain | with pings | |
+|---|---|---|---|
+| layer (factors out), us, graph 2 of the program | 11,498; 11,634; 11,341; 11,789 | 10,659; 10,688; 10,665; 10,706; 10,703 | **-7.6 %** |
+| whole model, all 8 bit: transformer, ms per block of 4 passes (`model/lim.sh`) | 1,679.0; 1,664.9; 1,692.6; 1,686.6 | 1,595.0; 1,594.7; 1,596.9; 1,596.8 | **-5.0 %** (420.2 -> 399.0 ms per pass) |
+| decoder, ms per block | 662.5; 657.5; 661.2; 664.9 | 617.4; 613.3; 620.8; 620.8 | -6.6 % |
+| pictures per second | 5.08; 5.11; 5.05; 5.06 | 5.37; 5.39; 5.36; 5.37 | +5.8 % |
+
+The spread between runs goes from 28 ms to 2 ms per block: much of the run-to-run difference of earlier steps was this.
+
+**What follows.**
+- Measuring: hold the link awake (or write down its state) in every comparison. Numbers of earlier steps that come from different programs carry up to 8 % of it; comparisons inside one
+  program carry less, but the state flips inside programs too.
+- Use: a packet every 0.5 s from the app holds it without root. The direct way is the device's `power/control` set to `on` (a root write to another system setting: not done, the user's word),
+  or to find the vote and ask for it.
+- Not measured: what the awake link costs in power; a phone with WiFi off or not connected (no packet to send: only the switch would do); other phones. Not explained: the fast state in a
+  program's first seconds comes partly with no WiFi interrupt.
